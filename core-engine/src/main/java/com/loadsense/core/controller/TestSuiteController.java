@@ -35,6 +35,18 @@ public class TestSuiteController {
         return suites.createAndGenerate(UUID.fromString(jwt.getSubject()), input);
     }
 
+    @PostMapping("/autonomous")
+    @ResponseStatus(HttpStatus.ACCEPTED)
+    public TestSuiteView startAutonomous(@AuthenticationPrincipal Jwt jwt, @Valid @RequestBody StartAutonomousSuiteRequest input) {
+        suiteLimiter.checkOrThrow(jwt.getSubject(), "SUITE_RATE_LIMITED", "Thao tác khởi chạy kiểm thử tự hành quá nhanh; hãy thử lại sau");
+        return suites.startAutonomousSuite(UUID.fromString(jwt.getSubject()), input);
+    }
+
+    @PostMapping("/{id}/stop")
+    public TestSuiteView stopAutonomous(@AuthenticationPrincipal Jwt jwt, @PathVariable UUID id) {
+        return suites.stopAutonomousSuite(UUID.fromString(jwt.getSubject()), id);
+    }
+
     @GetMapping("/{id}")
     public TestSuiteView get(@AuthenticationPrincipal Jwt jwt, @PathVariable UUID id) {
         return suites.get(UUID.fromString(jwt.getSubject()), id);

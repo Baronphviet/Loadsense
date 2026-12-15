@@ -1,165 +1,166 @@
 import assert from 'node:assert/strict'
+import http from 'node:http'
 import { mkdir } from 'node:fs/promises'
 import { fileURLToPath } from 'node:url'
+
 const { chromium } = await import(process.env.PLAYWRIGHT_MODULE || '../frontend/node_modules/playwright/index.mjs')
-const browser = await chromium.launch({ headless: true, ...(process.env.CHROME_EXECUTABLE ? { executablePath: process.env.CHROME_EXECUTABLE } : {}), args: ['--no-sandbox'] })
+const browser = await chromium.launch({
+  headless: true,
+  ...(process.env.CHROME_EXECUTABLE ? { executablePath: process.env.CHROME_EXECUTABLE } : {}),
+  args: ['--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage'],
+})
+
 const screenshots = process.env.SCREENSHOT_DIR || fileURLToPath(new URL('../output/screenshots', import.meta.url))
 await mkdir(screenshots, { recursive: true })
-const context = await browser.newContext({ viewport: { width: 1440, height: 1080 }, acceptDownloads: true })
+
+// Embedded realistic test website with 400 Bad Request + insecure cookie + slow endpoint
+let targetServer = null
+let targetPort = 0
+if (!process.env.TARGET_URL) {
+  targetServer = http.createServer((req, res) => {
+    if (req.url === '/api/order') {
+      const body = JSON.stringify({ error: 'Missing required field customerId' })
+      res.writeHead(400, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) })
+      res.end(body)
+      return
+    }
+    if (req.url === '/api/login' && req.method === 'POST') {
+      const body = JSON.stringify({ error: 'Invalid email format' })
+      res.writeHead(400, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) })
+      res.end(body)
+      return
+    }
+    const html = `<!doctype html>
+<html>
+<head><title>LoadSense Smoke Target</title></head>
+<body>
+  <h1>Portal Demo</h1>
+  <form id="login-form" action="/api/login" method="POST">
+    <input name="email" type="email" placeholder="Email" />
+    <input name="password" type="password" placeholder="Password" />
+    <button type="submit">Đăng nhập</button>
+  </form>
+  <button id="order-btn" type="button" onclick="fetch('/api/order')">Tạo đơn hàng</button>
+  <a href="/about">Giới thiệu</a>
+</body>
+</html>`
+    res.writeHead(200, {
+      'Content-Type': 'text/html; charset=utf-8',
+      'Set-Cookie': 'session_id=smoke123; Path=/',
+      'X-Powered-By': 'Express',
+      'Content-Length': Buffer.byteLength(html),
+    })
+    res.end(html)
+  })
+  await new Promise(resolve => targetServer.listen(0, '127.0.0.1', resolve))
+  targetPort = targetServer.address().port
+}
+
+const targetUrl = process.env.TARGET_URL || `http://127.0.0.1:${targetPort}/`
+const context = await browser.newContext({ viewport: { width: 1440, height: 900 }, acceptDownloads: true })
 const page = await context.newPage()
 const errors = []
-page.on('pageerror', error => errors.push(error.message))
-const user = `browser${Date.now()}`
+page.on('pageerror', err => errors.push(err.message))
+const user = `smoke${Date.now()}`
+
 async function noOverflow() {
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true, 'Page overflows viewport')
 }
+
+async function noForbiddenText() {
+  const hasCongTac = await page.evaluate(() => document.body.innerText.toLowerCase().includes('công tắc'))
+  assert.equal(hasCongTac, false, 'Forbidden phrase found in UI')
+}
+
 try {
   await page.goto(process.env.BASE_URL || 'http://localhost:5173')
   await page.getByRole('heading', { name: 'Chào mừng trở lại' }).waitFor()
-  await page.screenshot({ path: `${screenshots}/01-login.png`, fullPage: true })
+  await noOverflow()
+  await page.screenshot({ path: `${screenshots}/01-auth-light.png`, fullPage: true })
+
+  // Test Bright -> Dark -> Bright toggle on Auth
+  await page.getByRole('button', { name: 'Chuyển chế độ Sáng hoặc Tối' }).click()
+  assert.equal(await page.evaluate(() => document.documentElement.dataset.theme), 'dark')
+  await page.screenshot({ path: `${screenshots}/01b-auth-dark.png`, fullPage: true })
+  await page.getByRole('button', { name: 'Chuyển chế độ Sáng hoặc Tối' }).click()
+  assert.equal(await page.evaluate(() => document.documentElement.dataset.theme), 'light')
+
+  // Register new user
   await page.getByRole('button', { name: 'Đăng ký', exact: true }).click()
   await page.getByLabel('Tên đăng nhập').fill(user)
-  await page.getByLabel('Mật khẩu', { exact: true }).fill('browser-test-password')
-  await page.getByRole('button', { name: 'Tạo tài khoản →', exact: true }).click()
-  await page.getByRole('heading', { name: 'Không gian kiểm thử', exact: true }).waitFor()
-  await page.getByText('Core Engine đã kết nối', { exact: true }).waitFor()
-  await page.getByRole('button', { name: '＋ Tạo bài kiểm thử', exact: true }).click()
-  await page.getByLabel('Tên bài kiểm thử').fill('Browser API smoke')
-  await page.getByLabel('Target URL').fill('http://localhost:8080/demo/echo?delayMs=40')
-  await page.getByLabel('Thời lượng (giây)').fill('6')
-  await page.getByLabel('Virtual users', { exact: false }).fill('12')
-  await page.getByLabel('Giới hạn RPS', { exact: false }).fill('40')
-  await page.getByRole('button', { name: 'Tìm hiểu RPS ↗' }).click()
-  await page.getByRole('heading', { name: 'Bắt đầu kiểm thử, từng bước một.' }).waitFor()
-  assert.equal(await page.locator('#guide-rps').evaluate(el => el.open), true)
-  await page.getByRole('button', { name: '← Trở lại cấu hình đang tạo' }).click()
-  assert.equal(await page.getByLabel('Tên bài kiểm thử').inputValue(), 'Browser API smoke')
-  await page.getByRole('button', { name: /Tài liệu/ }).click()
-  await page.getByRole('button', { name: '← Trở lại cấu hình đang tạo' }).click()
-  assert.equal(await page.getByLabel('Tên bài kiểm thử').inputValue(), 'Browser API smoke')
+  await page.getByLabel('Mật khẩu').fill('smoke-test-password-123')
+  await page.getByRole('button', { name: 'Tạo tài khoản', exact: true }).click()
+  await page.getByRole('heading', { name: 'Kiểm thử Tự hành', exact: true }).waitFor({ timeout: 15000 })
+  await noForbiddenText()
   await noOverflow()
-  await page.screenshot({ path: `${screenshots}/02-builder.png`, fullPage: true })
-  await page.getByRole('button', { name: 'Lưu cấu hình →', exact: true }).click()
-  await page.getByRole('heading', { name: 'Bài kiểm thử', exact: true }).waitFor()
-  await page.getByRole('button', { name: '▷ Chạy test', exact: true }).click()
-  await page.getByRole('dialog').waitFor()
-  assert.equal(await page.getByRole('button', { name: '▷ Bắt đầu kiểm thử', exact: true }).isDisabled(), true)
-  await page.getByRole('checkbox').check()
-  await page.getByRole('button', { name: '▷ Bắt đầu kiểm thử', exact: true }).click()
-  await page.getByText('● WEBSOCKET', { exact: true }).waitFor({ timeout: 15000 })
-  await page.locator('canvas').first().waitFor({ timeout: 10000 })
-  await page.waitForFunction(() => parseFloat(document.querySelector('.progress-track > div')?.style.width || '0') >= 45)
-  await page.screenshot({ path: `${screenshots}/03-dashboard-live.png`, fullPage: true })
-  await page.getByText('ĐÃ KẾT THÚC', { exact: true }).waitFor({ timeout: 15000 })
-  await page.getByRole('heading', { name: 'Báo cáo kết quả', exact: true }).waitFor()
-  if (process.env.AI_SMOKE_MOCK === '1') {
-    await page.getByRole('button', { name: 'Phân tích bằng AI', exact: true }).click()
-    await page.getByText('Số liệu tổng hợp', { exact: true }).waitFor()
-    await page.getByText('Quan sát', { exact: true }).first().waitFor()
-    await page.getByText('Xem căn cứ và bước tiếp theo').first().click()
-    await page.getByText('Đây là số liệu ghi nhận trong bài kiểm thử, chưa xác định nguyên nhân.').waitFor()
-    await page.getByText('Đối chiếu với mục tiêu hiệu năng và kiểm tra thêm nếu cần.').waitFor()
-  }
-  const downloadPromise = page.waitForEvent('download')
-  await page.getByRole('button', { name: '↓ Xuất CSV', exact: true }).click()
-  const download = await downloadPromise
-  assert.match(download.suggestedFilename(), /loadsense-.*\.csv/)
-  await page.getByRole('button', { name: /Lịch sử & báo cáo/ }).click()
-  await page.getByRole('table').waitFor()
-  await page.screenshot({ path: `${screenshots}/04-history-report.png`, fullPage: true })
+
+  // Verify strictly 3 navigation items in sidebar
+  const navCount = await page.locator('.sidebar nav button').count()
+  assert.equal(navCount, 3, `Expected 3 navigation items, got ${navCount}`)
+
+  // Run Autonomous Browser Agent + Throughput & Bottleneck Probe
+  await page.getByLabel('URL website cần kiểm thử').fill(targetUrl)
+  await page.getByLabel('Phạm vi Use Case theo Prompt').fill('Kiểm thử biểu mẫu đăng nhập và kiểm tra lỗi HTTP 400 Bad Request, bảo mật cookie')
+  await page.getByRole('switch', { name: 'Đo thông lượng và Dò điểm nghẽn' }).click()
+  await page.getByRole('button', { name: 'Nhanh', exact: true }).click()
+  await page.getByRole('button', { name: 'Bắt đầu kiểm thử', exact: true }).click()
+
+  // Wait for completion (KPI shows Hoàn thành)
+  await page.locator('.kpi-tile').first().getByText('Hoàn thành').waitFor({ timeout: 60000 })
+  await noForbiddenText()
   await noOverflow()
-  await page.addInitScript(() => {
-    const NativeWebSocket = window.WebSocket
-    window.WebSocket = class extends NativeWebSocket {
-      constructor(_url, protocols) { super('ws://127.0.0.1:1/ws', protocols) }
-    }
-  })
-  await page.reload()
-  await page.getByRole('heading', { name: 'Không gian kiểm thử', exact: true }).waitFor()
-  await page.getByRole('heading', { name: 'Báo cáo kết quả', exact: true }).waitFor()
-  await page.getByRole('button', { name: /Bài kiểm thử/ }).click()
-  await page.getByRole('button', { name: '▷ Chạy test', exact: true }).click()
-  await page.getByRole('checkbox').check()
-  await page.getByRole('button', { name: '▷ Bắt đầu kiểm thử', exact: true }).click()
-  await page.getByRole('button', { name: '■ Dừng test', exact: true }).waitFor()
-  await page.getByText('POLLING · 2 GIÂY', { exact: true }).waitFor({ timeout: 4000 })
-  await page.locator('canvas').first().waitFor({ timeout: 6000 })
-  await page.getByRole('button', { name: '■ Dừng test', exact: true }).click()
-  await page.getByText('ĐÃ KẾT THÚC', { exact: true }).waitFor({ timeout: 10000 })
-  await page.locator('.execution-summary').getByText('Đã dừng', { exact: true }).waitFor()
-  await page.getByRole('button', { name: /Bài kiểm thử/ }).click()
-  await page.getByRole('button', { name: '＋ Tạo cấu hình', exact: true }).click()
-  await page.getByLabel('Tên bài kiểm thử').fill('Browser POST data')
-  await page.getByLabel('Target URL').fill('http://localhost:8080/demo/echo')
-  await page.getByLabel('Method').selectOption('POST')
-  await page.getByLabel('Thời lượng (giây)').fill('2')
-  await page.getByLabel('Virtual users', { exact: false }).fill('3')
-  await page.getByLabel('Giới hạn RPS', { exact: false }).fill('20')
-  await page.getByLabel(/Headers/).fill('{"Content-Type":"application/json"}')
-  await page.getByRole('button', { name: 'Lưu cấu hình →', exact: true }).click()
-  const postCard = page.locator('article').filter({ has: page.getByRole('heading', { name: 'Browser POST data', exact: true }) })
-  await postCard.getByRole('button', { name: 'Dữ liệu', exact: true }).click()
-  await page.getByLabel('Tên bộ dữ liệu').fill('Manual smoke payloads')
-  await page.getByRole('button', { name: 'Lưu bộ dữ liệu', exact: true }).click()
-  await page.getByText('Manual smoke payloads', { exact: true }).waitFor()
-  await page.getByRole('button', { name: 'Đóng', exact: true }).click()
-  await postCard.getByRole('button', { name: '▷ Chạy test', exact: true }).click()
-  await page.getByLabel('Dữ liệu request').selectOption({ label: 'Manual smoke payloads' })
-  await page.getByRole('checkbox').check()
-  await page.getByRole('button', { name: '▷ Bắt đầu kiểm thử', exact: true }).click()
-  await page.getByText('ĐÃ KẾT THÚC', { exact: true }).waitFor({ timeout: 10000 })
-  await page.getByRole('heading', { name: 'Báo cáo kết quả', exact: true }).waitFor()
-  if (process.env.AI_SMOKE_MOCK === '1') {
-    await page.getByRole('button', { name: 'Phân tích bằng AI', exact: true }).click()
-    await page.getByText('TÓM TẮT THEO SỐ LIỆU', { exact: true }).waitFor()
-  }
-  await page.getByRole('button', { name: /AI Workspace/ }).click()
-  if (process.env.AI_SMOKE_MOCK === '1') {
-  await page.getByLabel('Mô tả bài kiểm thử').fill('Kiểm thử POST API với hai người dùng')
-  await page.getByRole('button', { name: 'Tạo đề xuất', exact: true }).click()
-  await page.getByRole('heading', { name: 'Cấu hình đề xuất' }).waitFor()
-  await page.getByRole('button', { name: 'Duyệt và chỉnh sửa →' }).click()
-  assert.equal(await page.getByLabel('Tên bài kiểm thử').inputValue(), 'AI demo')
-  await page.getByRole('button', { name: 'Lưu cấu hình →' }).click()
-  const aiCard = page.locator('article').filter({ has: page.getByRole('heading', { name: 'AI demo', exact: true }) })
-  await aiCard.getByRole('button', { name: 'Dữ liệu' }).click()
-  await page.getByLabel('Tên bộ dữ liệu').fill('AI generated')
-  await page.getByLabel('JSON Schema tham chiếu (tùy chọn)').fill('{"type":"object","required":["id"],"properties":{"id":{"type":"integer"}}}')
-  await page.getByRole('button', { name: 'Sinh và xem trước bằng AI' }).click()
-  await page.waitForFunction(() => document.querySelector('textarea[required]')?.value.includes('"id": 1'))
-  await page.getByRole('button', { name: 'Lưu bộ dữ liệu', exact: true }).click()
-  await page.getByText('AI generated', { exact: true }).waitFor()
-  await page.getByRole('button', { name: 'Đóng', exact: true }).click()
-  await page.getByRole('button', { name: /AI Workspace/ }).click()
-  } else {
-    await page.getByRole('button', { name: 'Tạo đề xuất', exact: true }).waitFor()
-  }
-  await page.screenshot({ path: `${screenshots}/05-ai-workspace.png`, fullPage: true })
-  await page.getByRole('button', { name: /Tài liệu/ }).click()
-  await page.getByRole('heading', { name: 'Bài test đầu tiên' }).waitFor()
-  await page.getByText('Tỷ lệ lỗi', { exact: true }).first().waitFor()
-  await page.screenshot({ path: `${screenshots}/05b-guide.png`, fullPage: true })
+
+  // Capture live browser screenshot tab first
+  await page.getByRole('button', { name: /Màn hình Browser/ }).click()
+  await page.locator('.browser-viewport img').waitFor({ timeout: 10000 })
+  await page.screenshot({ path: `${screenshots}/02-studio-browser-light.png`, fullPage: true })
+
+  // Switch to Bottleneck tab + Dark mode
+  await page.getByRole('button', { name: 'Chuyển đổi Sáng hoặc Tối' }).click()
+  await page.getByRole('button', { name: /Thông lượng & Điểm nghẽn/ }).click()
+  await page.getByText('Bảng Xếp hạng Endpoint Gây nghẽn').waitFor({ timeout: 10000 })
+  await page.screenshot({ path: `${screenshots}/03-studio-bottleneck-dark.png`, fullPage: true })
+  await page.getByRole('button', { name: 'Chuyển đổi Sáng hoặc Tối' }).click()
+
+  // Navigate to Lịch sử & Báo cáo
+  await page.getByRole('button', { name: 'Lịch sử & Báo cáo' }).click()
+  await page.getByRole('heading', { name: 'Lịch sử & Báo cáo' }).waitFor()
+  await noOverflow()
+  await page.screenshot({ path: `${screenshots}/04-history.png`, fullPage: true })
+
+  // Navigate to Trung tâm Hỗ trợ + Search + Related Questions + AI Chatbot
+  await page.getByRole('button', { name: 'Trung tâm Hỗ trợ' }).click()
+  await page.getByRole('heading', { name: 'Hướng dẫn sử dụng & Tra cứu nhanh' }).waitFor()
+  await page.getByLabel('Tìm kiếm tài liệu hướng dẫn').fill('400 bad request')
+  await page.locator('.help-search-dropdown .search-hit').first().click()
+  await page.locator('.related-questions-box .related-q-card').first().waitFor()
+  await noForbiddenText()
+  await page.screenshot({ path: `${screenshots}/05-help-center.png`, fullPage: true })
+
+  // Click a Related Question
+  await page.locator('.related-questions-box .related-q-card').first().click()
+
+  // Open AI Doc Chatbot Drawer and ask a question
+  await page.getByRole('button', { name: 'Hỏi Trợ lý Tài liệu AI' }).click()
+  await page.getByLabel('Câu hỏi cho Trợ lý Tài liệu AI').fill('Làm sao chỉ test đăng nhập và bật đo điểm nghẽn?')
+  await page.getByRole('button', { name: 'Gửi câu hỏi' }).click()
+  await page.locator('.chat-drawer .citation-link').first().waitFor({ timeout: 15000 })
+  await page.screenshot({ path: `${screenshots}/06-help-chatbot.png`, fullPage: true })
+  await page.locator('.chat-drawer').getByRole('button', { name: 'Đóng' }).click()
+
+  // Mobile responsive check (390x844)
   await page.setViewportSize({ width: 390, height: 844 })
+  await page.getByRole('button', { name: 'Kiểm thử Tự hành' }).click()
   await noOverflow()
-  await page.getByRole('button', { name: /Tổng quan/ }).click()
-  await page.screenshot({ path: `${screenshots}/06-mobile.png`, fullPage: true })
-  await noOverflow()
-  await page.getByRole('button', { name: '＋ Tạo bài kiểm thử', exact: true }).click()
-  await noOverflow()
-  await page.screenshot({ path: `${screenshots}/07-mobile-builder.png`, fullPage: true })
-  await page.setViewportSize({ width: 1440, height: 1080 })
-  await page.getByRole('button', { name: 'Đăng xuất', exact: true }).click()
-  await page.getByRole('heading', { name: 'Chào mừng trở lại' }).waitFor()
-  await page.getByLabel('Tên đăng nhập').fill(user)
-  await page.getByLabel('Mật khẩu', { exact: true }).fill('browser-test-password')
-  await page.getByRole('button', { name: 'Đăng nhập →', exact: true }).click()
-  await page.getByRole('heading', { name: 'Không gian kiểm thử', exact: true }).waitFor()
-  assert.deepEqual(errors, [], 'Browser runtime errors')
-  console.log('PASS: manual flows and AI prompt/mock with mock provider, mobile layout, logout/login')
+  await page.screenshot({ path: `${screenshots}/07-mobile.png`, fullPage: true })
+
+  assert.deepEqual(errors, [], `Browser runtime errors: ${errors.join('; ')}`)
+  console.log('PASS: Full E2E smoke verified (Bright/Dark Monochrome, 3-Pane Browser Agent, 400/Security Findings, Bottleneck Probe, Help Center Search/Related Qs/AI Chatbot, Mobile 390px)')
 } catch (error) {
-  await page.screenshot({ path: `${screenshots}/failure.png`, fullPage: true })
-  console.error('Browser errors:', errors)
+  await page.screenshot({ path: `${screenshots}/failure.png`, fullPage: true }).catch(() => {})
+  console.error('E2E FAILURE:', error)
   throw error
 } finally {
   await browser.close()
+  if (targetServer) targetServer.close()
 }

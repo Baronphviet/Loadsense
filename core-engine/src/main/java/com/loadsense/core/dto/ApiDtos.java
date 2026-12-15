@@ -132,10 +132,15 @@ public final class ApiDtos {
     public record SuitePreview(
         String finalUrl, int httpStatus, long latencyMs, String contentType,
         int contentBytes, String pageTitle, List<String> headings, String excerpt,
-        String htmlSnapshot, List<String> touchedElements) {
+        String htmlSnapshot, List<String> touchedElements, String screenshotDataUrl) {
         public SuitePreview(String finalUrl, int httpStatus, long latencyMs, String contentType,
             int contentBytes, String pageTitle, List<String> headings, String excerpt) {
-            this(finalUrl, httpStatus, latencyMs, contentType, contentBytes, pageTitle, headings, excerpt, "", List.of());
+            this(finalUrl, httpStatus, latencyMs, contentType, contentBytes, pageTitle, headings, excerpt, "", List.of(), null);
+        }
+        public SuitePreview(String finalUrl, int httpStatus, long latencyMs, String contentType,
+            int contentBytes, String pageTitle, List<String> headings, String excerpt,
+            String htmlSnapshot, List<String> touchedElements) {
+            this(finalUrl, httpStatus, latencyMs, contentType, contentBytes, pageTitle, headings, excerpt, htmlSnapshot, touchedElements, null);
         }
     }
     public record SuiteDiagnosis(
@@ -161,12 +166,273 @@ public final class ApiDtos {
     public record SuiteUseCaseGroup(String useCase, String slug, List<SuiteTestCase> testCases) {}
     public record UpdateSuitePlanRequest(String planYaml, List<SuiteUseCaseGroup> useCases) {}
     public record SuiteRunRequest(List<String> caseIds) {}
+    public record StartAutonomousSuiteRequest(
+        @NotBlank @Size(max=2048) String targetUrl,
+        @Size(max=160) String name,
+        @Size(max=4000) String promptScope,
+        @AssertTrue(message="Cần xác nhận quyền kiểm thử URL đích") boolean authorizedTarget,
+        Integer maxCases,
+        boolean enableLoadProbe,
+        @Pattern(regexp="QUICK|STANDARD|DEEP") String loadProbeLevel,
+        UUID projectId,
+        List<Map<String, Object>> plannedCases,
+        List<AuthRoleInput> authProfiles,
+        Map<String, Object> normalizedSpec) {
+        public StartAutonomousSuiteRequest(String targetUrl, String name, String promptScope, boolean authorizedTarget,
+            Integer maxCases, boolean enableLoadProbe, String loadProbeLevel) {
+            this(targetUrl, name, promptScope, authorizedTarget, maxCases, enableLoadProbe, loadProbeLevel, null, null, null, null);
+        }
+        public String resolvedLoadProbeLevel() {
+            return (loadProbeLevel == null || loadProbeLevel.isBlank()) ? "STANDARD" : loadProbeLevel;
+        }
+    }
+    public record FindingDto(
+        String findingId, String caseId, String ruleId, String domain, String severity,
+        String title, String endpointOrSelector, Integer httpStatus,
+        List<String> reproductionSteps, String hardEvidence, String impact,
+        String concreteFix, String agentFixPrompt) {}
+    public record BottleneckEndpointRankDto(
+        int rank, String method, String url, String path,
+        double baselineP95Ms, double peakP95Ms, double amplificationFactor,
+        double avgThroughputRps, long totalRequests, long failedRequests,
+        double errorRate, Map<String, Long> errorBreakdown) {}
+    public record BottleneckStageSampleDto(
+        int stageIndex, int targetRps, double elapsedSeconds, double throughputRps,
+        double p50LatencyMs, double p95LatencyMs, double p99LatencyMs, double errorRate) {}
+    public record BottleneckReportDto(
+        String level, double safeThroughputRps, Double breakingPointRps,
+        String primaryBottleneckEndpoint, String bottleneckType,
+        String verdictHeadline, String evidenceSummary,
+        List<BottleneckEndpointRankDto> endpointRankings,
+        List<BottleneckStageSampleDto> timelineSamples) {}
+    public record SuiteScopeSummaryDto(
+        String mode, String promptScope, boolean strictBoundary,
+        List<Map<String, String>> requestedUseCases) {}
+    public record SuiteLiveEventDto(
+        UUID suiteId, String type, String runStatus, String caseId,
+        String message, String currentUrl, String screenshot,
+        Map<String, Object> highlightBox, Map<String, Object> step,
+        FindingDto finding, BottleneckStageSampleDto bottleneckStage,
+        TestSuiteView suiteSnapshot) {}
+    public record DocChatMessageDto(
+        @NotBlank @Pattern(regexp="user|assistant") String role,
+        @NotBlank @Size(max=2000) String content) {}
+    public record DocChatRequestDto(
+        @NotBlank @Size(max=1200) String question,
+        List<@Valid DocChatMessageDto> history) {}
     public record TestSuiteSummary(
         UUID id, String name, String targetUrl, int totalCases, int passedCases,
-        int failedCases, int runningCases, Instant lastRunAt, Instant updatedAt) {}
+        int failedCases, int runningCases, Instant lastRunAt, Instant updatedAt,
+        String runStatus, boolean loadProbeEnabled, String loadProbeLevel,
+        String promptScope, int criticalFindings, int highFindings, int totalFindings,
+        UUID projectId, Integer qualityScore, String releaseReadiness) {
+        public TestSuiteSummary(UUID id, String name, String targetUrl, int totalCases, int passedCases,
+            int failedCases, int runningCases, Instant lastRunAt, Instant updatedAt) {
+            this(id, name, targetUrl, totalCases, passedCases, failedCases, runningCases, lastRunAt, updatedAt,
+                "IDLE", false, "STANDARD", null, 0, 0, 0, null, null, null);
+        }
+        public TestSuiteSummary(UUID id, String name, String targetUrl, int totalCases, int passedCases,
+            int failedCases, int runningCases, Instant lastRunAt, Instant updatedAt,
+            String runStatus, boolean loadProbeEnabled, String loadProbeLevel,
+            String promptScope, int criticalFindings, int highFindings, int totalFindings) {
+            this(id, name, targetUrl, totalCases, passedCases, failedCases, runningCases, lastRunAt, updatedAt,
+                runStatus, loadProbeEnabled, loadProbeLevel, promptScope, criticalFindings, highFindings, totalFindings,
+                null, null, null);
+        }
+    }
     public record TestSuiteView(
         UUID id, String name, String targetUrl, String planYaml, List<SuiteUseCaseGroup> useCases,
         int totalCases, int passedCases, int failedCases, int runningCases,
-        Instant lastRunAt, Instant createdAt, Instant updatedAt) {}
+        Instant lastRunAt, Instant createdAt, Instant updatedAt,
+        String promptScope, String runStatus, boolean loadProbeEnabled, String loadProbeLevel,
+        List<FindingDto> findings, BottleneckReportDto bottleneckReport, SuiteScopeSummaryDto scopeSummary,
+        UUID projectId, Map<String, Object> aiReport) {
+        public TestSuiteView(UUID id, String name, String targetUrl, String planYaml, List<SuiteUseCaseGroup> useCases,
+            int totalCases, int passedCases, int failedCases, int runningCases,
+            Instant lastRunAt, Instant createdAt, Instant updatedAt) {
+            this(id, name, targetUrl, planYaml, useCases, totalCases, passedCases, failedCases, runningCases,
+                lastRunAt, createdAt, updatedAt, null, "IDLE", false, "STANDARD", List.of(), null, null, null, null);
+        }
+        public TestSuiteView(UUID id, String name, String targetUrl, String planYaml, List<SuiteUseCaseGroup> useCases,
+            int totalCases, int passedCases, int failedCases, int runningCases,
+            Instant lastRunAt, Instant createdAt, Instant updatedAt,
+            String promptScope, String runStatus, boolean loadProbeEnabled, String loadProbeLevel,
+            List<FindingDto> findings, BottleneckReportDto bottleneckReport, SuiteScopeSummaryDto scopeSummary) {
+            this(id, name, targetUrl, planYaml, useCases, totalCases, passedCases, failedCases, runningCases,
+                lastRunAt, createdAt, updatedAt, promptScope, runStatus, loadProbeEnabled, loadProbeLevel,
+                findings, bottleneckReport, scopeSummary, null, null);
+        }
+    }
+
+    // ---- v3 Project & Agent Session DTOs ----
+    public record AuthRoleInput(
+        @NotBlank @Size(max=40) String roleName,
+        @Size(max=2048) String loginUrl,
+        @NotBlank @Size(max=200) String username,
+        @Size(max=300) String password,
+        @Size(max=200) String usernameSelector,
+        @Size(max=200) String passwordSelector,
+        @Size(max=200) String submitSelector) {}
+
+    public record AuthRoleMasked(
+        String roleName, String loginUrl, String usernameHint, boolean hasPassword) {}
+
+    public record CreateProjectRequest(
+        @NotBlank @Size(max=160) String name,
+        @Size(max=2000) String description,
+        @NotBlank @Size(max=2048) String baseUrl,
+        @Size(max=1024) String githubRepoUrl,
+        @Size(max=120) String githubBranch,
+        @Size(max=400) String githubToken,
+        @Size(max=24000) String docsContext,
+        List<@Valid AuthRoleInput> authRoles,
+        @AssertTrue(message="Cần xác nhận quyền kiểm thử website đích") boolean authorizedTarget,
+        @Pattern(regexp="UI|API") String projectType,
+        @Pattern(regexp="STAGING|PRODUCTION") String environmentType) {
+        public CreateProjectRequest(String name, String description, String baseUrl, String githubRepoUrl,
+            String githubBranch, String githubToken, String docsContext, List<AuthRoleInput> authRoles, boolean authorizedTarget) {
+            this(name, description, baseUrl, githubRepoUrl, githubBranch, githubToken, docsContext, authRoles, authorizedTarget, "UI", "STAGING");
+        }
+    }
+
+    public record ConversationalProjectRequest(
+        @Size(max=4000) String prompt,
+        @Size(max=160) String name,
+        @Size(max=2048) String baseUrl,
+        @Pattern(regexp="UI|API") String projectType,
+        @Pattern(regexp="STAGING|PRODUCTION") String environmentType,
+        @Size(max=1024) String githubRepoUrl,
+        @Size(max=120) String githubBranch,
+        @Size(max=400) String githubToken,
+        @Size(max=24000) String docsContext,
+        List<@Valid AuthRoleInput> authRoles,
+        @AssertTrue(message="Cần xác nhận quyền kiểm thử website đích") boolean authorizedTarget) {}
+
+    public record UpdateProjectRequest(
+        @Size(max=160) String name,
+        @Size(max=2000) String description,
+        @Size(max=2048) String baseUrl,
+        @Size(max=1024) String githubRepoUrl,
+        @Size(max=120) String githubBranch,
+        @Size(max=400) String githubToken,
+        @Size(max=24000) String docsContext,
+        List<@Valid AuthRoleInput> authRoles,
+        @Pattern(regexp="UI|API") String projectType,
+        @Pattern(regexp="STAGING|PRODUCTION") String environmentType) {}
+
+    public record ApplyPlanRequest(
+        List<String> selectedCaseIds,
+        boolean runImmediately,
+        boolean enableLoadProbe,
+        @Pattern(regexp="QUICK|STANDARD|DEEP") String loadProbeLevel) {
+        public String resolvedLoadProbeLevel() {
+            return (loadProbeLevel == null || loadProbeLevel.isBlank()) ? "STANDARD" : loadProbeLevel;
+        }
+    }
+
+    public record ApplyPlanResponseDto(
+        TestProjectDetail project,
+        TestSuiteView startedRun) {}
+
+    public record ProjectSessionDto(
+        String sessionId,
+        String title,
+        int messageCount,
+        Instant lastMessageAt) {}
+
+    public record ClarifyProjectRequest(
+        List<Map<String, Object>> answers,
+        List<@Valid AuthRoleInput> authRoles,
+        @Size(max=4000) String promptScope) {}
+
+    public record RefinePlanRequest(
+        @NotBlank @Size(max=3000) String feedback) {}
+
+    public record UpdateProjectPlanRequest(
+        List<Map<String, Object>> useCases) {}
+
+    public record StartProjectRunRequest(
+        @Size(max=4000) String promptScope,
+        List<String> caseIds,
+        boolean enableLoadProbe,
+        @Pattern(regexp="QUICK|STANDARD|DEEP") String loadProbeLevel) {
+        public String resolvedLoadProbeLevel() {
+            return (loadProbeLevel == null || loadProbeLevel.isBlank()) ? "STANDARD" : loadProbeLevel;
+        }
+    }
+
+    public record ProjectAgentAttachmentsDto(
+        @Size(max=2048) String targetUrl,
+        @Size(max=1024) String githubRepoUrl,
+        @Size(max=120) String githubBranch,
+        @Size(max=400) String githubToken,
+        @Size(max=24000) String docsContext,
+        List<@Valid AuthRoleInput> authRoles) {}
+
+    public record ProjectAgentChatRequestDto(
+        @Size(max=4000) String message,
+        Map<String, Object> cardAction,
+        @Valid ProjectAgentAttachmentsDto attachments) {}
+
+    public record ProjectAgentMessageView(
+        UUID id, UUID projectId, String sessionId, String role, String content,
+        String actionType, String cardType, Map<String, Object> cardPayload,
+        Instant createdAt) {
+        public ProjectAgentMessageView(UUID id, UUID projectId, String role, String content,
+            String actionType, String cardType, Map<String, Object> cardPayload, Instant createdAt) {
+            this(id, projectId, "session-1", role, content, actionType, cardType, cardPayload, createdAt);
+        }
+    }
+
+    public record TestProjectSummary(
+        UUID id, String name, String description, String baseUrl,
+        String githubRepoUrl, boolean hasGithubToken, boolean hasDocs,
+        int roleCount, String onboardingStatus, int totalRuns,
+        Integer latestPassRate, Integer latestQualityScore,
+        Instant createdAt, Instant updatedAt,
+        String projectType, String environmentType, int committedCaseCount, int pendingProposalCount) {
+        public TestProjectSummary(UUID id, String name, String description, String baseUrl,
+            String githubRepoUrl, boolean hasGithubToken, boolean hasDocs,
+            int roleCount, String onboardingStatus, int totalRuns,
+            Integer latestPassRate, Integer latestQualityScore,
+            Instant createdAt, Instant updatedAt) {
+            this(id, name, description, baseUrl, githubRepoUrl, hasGithubToken, hasDocs,
+                roleCount, onboardingStatus, totalRuns, latestPassRate, latestQualityScore,
+                createdAt, updatedAt, "UI", "STAGING", 0, 0);
+        }
+    }
+
+    public record TestProjectDetail(
+        UUID id, String name, String description, String baseUrl,
+        String githubRepoUrl, String githubBranch, boolean hasGithubToken,
+        String docsContext, List<AuthRoleMasked> authRoles,
+        Map<String, Object> codeSummary, Map<String, Object> explorationNotes,
+        Map<String, Object> normalizedSpec, List<Map<String, Object>> clarificationQa,
+        List<Map<String, Object>> proposedPlan, String onboardingStatus,
+        List<TestSuiteSummary> runs, List<ProjectAgentMessageView> messages,
+        Instant createdAt, Instant updatedAt,
+        String projectType, String environmentType, List<Map<String, Object>> committedCases,
+        String activeSessionId, List<ProjectSessionDto> sessions) {
+        public TestProjectDetail(UUID id, String name, String description, String baseUrl,
+            String githubRepoUrl, String githubBranch, boolean hasGithubToken,
+            String docsContext, List<AuthRoleMasked> authRoles,
+            Map<String, Object> codeSummary, Map<String, Object> explorationNotes,
+            Map<String, Object> normalizedSpec, List<Map<String, Object>> clarificationQa,
+            List<Map<String, Object>> proposedPlan, String onboardingStatus,
+            List<TestSuiteSummary> runs, List<ProjectAgentMessageView> messages,
+            Instant createdAt, Instant updatedAt) {
+            this(id, name, description, baseUrl, githubRepoUrl, githubBranch, hasGithubToken,
+                docsContext, authRoles, codeSummary, explorationNotes, normalizedSpec, clarificationQa,
+                proposedPlan, onboardingStatus, runs, messages, createdAt, updatedAt,
+                "UI", "STAGING", List.of(), "session-1", List.of());
+        }
+    }
+
+    public record ProjectAgentChatResponseDto(
+        ProjectAgentMessageView userMessage,
+        ProjectAgentMessageView assistantMessage,
+        TestProjectDetail project,
+        TestSuiteView startedRun) {}
+
     public record ErrorResponse(String code, String message, Map<String,String> fields) {}
 }

@@ -4,6 +4,8 @@ import com.loadsense.core.service.*;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.*;
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
 import java.util.*;
 import com.loadsense.core.client.AiClient;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -16,6 +18,7 @@ import jakarta.validation.Valid;
 public class SystemController {
     private final TargetPolicy policy; private final LoadEngine engine; private final boolean demoEnabled;
     private final AiClient ai; private final AuthService auth; private final RateLimiter aiLimiter;
+    private final RateLimiter docChatLimiter = new RateLimiter(45, 60);
     private final RateLimiter probeLimiter; private final AutoDiscoveryService discovery;
     public SystemController(TargetPolicy policy,LoadEngine engine,AiClient ai,AuthService auth,AutoDiscoveryService discovery,
         @Value("${loadsense.demo-enabled}") boolean demoEnabled,
@@ -26,7 +29,8 @@ public class SystemController {
     }
     @GetMapping("/api/health") Map<String,Object> health() { return Map.of("status","UP","aiStatus",ai.configured()?"CONFIGURED":"NOT_CONFIGURED"); }
     @GetMapping("/api/capabilities") Map<String,Object> capabilities(@AuthenticationPrincipal Jwt jwt) {
-        return Map.of("aiEnabled",ai.available(),"allowedTargetHosts",policy.allowedHosts(UUID.fromString(jwt.getSubject())),"maxVirtualUsers",300,
+        return Map.of("aiEnabled",ai.available(),"browserAgentEnabled",ai.serviceReachable(),
+            "allowedTargetHosts",policy.allowedHosts(UUID.fromString(jwt.getSubject())),"maxVirtualUsers",300,
             "maxDurationSeconds",600,"maxRequestsPerSecond",500,"activeExecutions",engine.activeCount(),"demoEnabled",demoEnabled);
     }
     @PostMapping("/api/target-hosts") Map<String,Object> approveHost(@AuthenticationPrincipal Jwt jwt,@Valid @RequestBody ApproveHostRequest input) {
@@ -57,6 +61,17 @@ public class SystemController {
     @PostMapping("/api/ai/analyze-log") JsonNode analyzeMetrics(@AuthenticationPrincipal Jwt jwt,@RequestBody JsonNode input) {
         aiLimiter.checkOrThrow(jwt.getSubject(),"AI_RATE_LIMITED","Vượt quá giới hạn gọi AI mỗi phút; hãy thử lại sau");
         return ai.call("/analyze-log",input);
+    }
+    @GetMapping("/api/docs/articles") JsonNode docsArticles() {
+        return ai.get("/docs/articles");
+    }
+    @GetMapping("/api/docs/search") JsonNode docsSearch(@RequestParam(defaultValue="") String q) {
+        String encoded = URLEncoder.encode(q, StandardCharsets.UTF_8);
+        return ai.get("/docs/search?q=" + encoded);
+    }
+    @PostMapping("/api/docs/chat") JsonNode docsChat(@AuthenticationPrincipal Jwt jwt, @Valid @RequestBody DocChatRequestDto input) {
+        docChatLimiter.checkOrThrow(jwt.getSubject(),"AI_RATE_LIMITED","Vượt quá giới hạn hỏi trợ lý mỗi phút; hãy thử lại sau");
+        return ai.call("/docs/chat", input);
     }
     @RequestMapping(value="/demo/echo",method={RequestMethod.GET,RequestMethod.POST,RequestMethod.PUT,RequestMethod.PATCH,RequestMethod.DELETE,RequestMethod.HEAD,RequestMethod.OPTIONS})
     ResponseEntity<Map<String,Object>> demo(@RequestParam(defaultValue="30") int delayMs,@RequestParam(defaultValue="200") int status) throws InterruptedException {

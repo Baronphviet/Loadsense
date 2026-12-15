@@ -41,3 +41,15 @@ export const loadProfileLabels = {
   STEP_STRESS: 'Tăng theo bậc (Stress)',
   SPIKE: 'Đột biến (Spike)',
 }
+
+export function summarizeFindings(findings = []) {
+  const counts = { total: 0, critical: 0, high: 0, medium: 0, low: 0 }
+  for (const f of findings) {
+    if (!f) continue
+    counts.total += 1
+    const sev = String(f.severity || 'LOW').toLowerCase()
+    if (sev in counts) counts[sev] += 1
+  }
+  return counts
+}
+

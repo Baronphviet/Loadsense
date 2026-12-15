@@ -6,8 +6,15 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.loadsense.core.client.AiClient;
 import com.loadsense.core.client.TargetHttpClient;
 import com.loadsense.core.dto.ApiDtos.*;
+import com.loadsense.core.entity.ProjectAgentMessage;
 import com.loadsense.core.entity.TestSuite;
+import com.loadsense.core.repository.ProjectAgentMessageRepository;
 import com.loadsense.core.repository.TestSuiteRepository;
+import jakarta.annotation.PreDestroy;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.messaging.simp.SimpMessagingTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.yaml.snakeyaml.DumperOptions;
@@ -17,6 +24,7 @@ import java.net.URI;
 import java.time.Instant;
 import java.util.*;
 import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -70,18 +78,44 @@ public class TestSuiteService {
         Map.entry("PRF", "Performance, Search & Deep Checks")
     );
 
+    private static final Logger log = LoggerFactory.getLogger(TestSuiteService.class);
+
     private final TestSuiteRepository suites;
     private final TargetPolicy policy;
     private final TargetHttpClient http;
     private final AiClient ai;
     private final ObjectMapper json;
+    private final BottleneckProbeService bottleneckProbe;
+    private final SimpMessagingTemplate realtime;
+    private final ProjectAgentMessageRepository agentMessages;
+    private final ExecutorService autonomousExecutor = new ThreadPoolExecutor(
+        2, 4, 60L, TimeUnit.SECONDS, new LinkedBlockingQueue<>(16));
+    private final Map<UUID, AtomicBoolean> activeAutonomousRuns = new ConcurrentHashMap<>();
 
-    public TestSuiteService(TestSuiteRepository suites, TargetPolicy policy, TargetHttpClient http, AiClient ai, ObjectMapper json) {
+    public TestSuiteService(TestSuiteRepository suites, TargetPolicy policy, TargetHttpClient http,
+                            AiClient ai, ObjectMapper json, BottleneckProbeService bottleneckProbe,
+                            SimpMessagingTemplate realtime) {
+        this(suites, policy, http, ai, json, bottleneckProbe, realtime, null);
+    }
+
+    @Autowired
+    public TestSuiteService(TestSuiteRepository suites, TargetPolicy policy, TargetHttpClient http,
+                            AiClient ai, ObjectMapper json, BottleneckProbeService bottleneckProbe,
+                            SimpMessagingTemplate realtime, ProjectAgentMessageRepository agentMessages) {
         this.suites = suites;
         this.policy = policy;
         this.http = http;
         this.ai = ai;
         this.json = json;
+        this.bottleneckProbe = bottleneckProbe;
+        this.realtime = realtime;
+        this.agentMessages = agentMessages;
+    }
+
+    @PreDestroy
+    public void shutdownAutonomousExecutor() {
+        activeAutonomousRuns.values().forEach(flag -> flag.set(true));
+        autonomousExecutor.shutdownNow();
     }
 
     public List<TestSuiteSummary> list(UUID owner) {
@@ -90,6 +124,355 @@ public class TestSuiteService {
 
     public TestSuiteView get(UUID owner, UUID suiteId) {
         return view(owned(owner, suiteId));
+    }
+
+    /** Khởi chạy phiên Tự kiểm thử Trình duyệt Thật (Playwright Chromium Pool) + Đo thông lượng & Điểm nghẽn (tùy chọn). */
+    public TestSuiteView startAutonomousSuite(UUID owner, StartAutonomousSuiteRequest req) {
+        URI startUri = policy.validateEndpointForProbe(req.targetUrl(), "GET", Map.of(), null, owner, true);
+        String host = startUri.getHost().toLowerCase(Locale.ROOT);
+        int plannedCount = 0;
+        if (req.plannedCases() != null) {
+            for (Map<String, Object> grp : req.plannedCases()) {
+                Object tcs = grp.get("testCases");
+                if (tcs instanceof List<?> list) plannedCount += list.size();
+            }
+        }
+        int defaultMax = plannedCount > 0 ? plannedCount : 24;
+        int maxCases = req.maxCases() == null ? Math.min(60, defaultMax) : Math.max(1, Math.min(60, req.maxCases()));
+        String promptScope = req.promptScope() == null ? "" : req.promptScope().trim();
+        String probeLevel = req.resolvedLoadProbeLevel();
+
+        TestSuite entity = new TestSuite();
+        entity.userId = owner;
+        entity.projectId = req.projectId();
+        entity.name = (req.name() != null && !req.name().isBlank()) ? req.name().trim() : host;
+        entity.targetUrl = startUri.toString();
+        entity.promptScope = promptScope;
+        entity.runStatus = "RUNNING_BROWSER";
+        entity.loadProbeEnabled = req.enableLoadProbe();
+        entity.loadProbeLevel = probeLevel;
+        entity.planYaml = "# Đang khởi tạo kế hoạch từ Browser Agent...\nuseCases: []\n";
+        entity.casesJson = "[]";
+        entity.findingsJson = "[]";
+        entity.updatedAt = Instant.now();
+        TestSuite saved = suites.save(entity);
+
+        AtomicBoolean cancelled = new AtomicBoolean(false);
+        activeAutonomousRuns.put(saved.id, cancelled);
+        autonomousExecutor.submit(() -> executeAutonomousLifecycle(
+            owner, saved.id, startUri.toString(), promptScope, maxCases,
+            req.enableLoadProbe(), probeLevel, req.plannedCases(),
+            req.authProfiles(), req.normalizedSpec(), cancelled
+        ));
+        return view(saved);
+    }
+
+    public TestSuiteView stopAutonomousSuite(UUID owner, UUID suiteId) {
+        TestSuite entity = owned(owner, suiteId);
+        AtomicBoolean flag = activeAutonomousRuns.get(suiteId);
+        if (flag != null) flag.set(true);
+        if (entity.runStatus != null && entity.runStatus.startsWith("RUNNING")) {
+            entity.runStatus = "STOPPED";
+            entity.updatedAt = Instant.now();
+            entity = suites.save(entity);
+            publishSuiteEvent(owner, suiteId, new SuiteLiveEventDto(
+                suiteId, "RUN_STOPPED", "STOPPED", null, "Người dùng đã dừng phiên kiểm thử.",
+                entity.targetUrl, null, null, null, null, null, view(entity)
+            ));
+        }
+        return view(entity);
+    }
+
+    private void executeAutonomousLifecycle(
+        UUID owner, UUID suiteId, String targetUrl, String promptScope,
+        int maxCases, boolean enableLoadProbe, String probeLevel,
+        List<Map<String, Object>> plannedCases, List<AuthRoleInput> authProfiles,
+        Map<String, Object> normalizedSpec, AtomicBoolean cancelled
+    ) {
+        List<SuiteUseCaseGroup> currentGroups = new ArrayList<>();
+        List<FindingDto> findings = new ArrayList<>();
+        List<BottleneckProbeService.ProbeEndpoint> capturedEndpoints = new ArrayList<>();
+        String terminalStatus = "COMPLETED";
+
+        try {
+            List<String> allowedHosts = new ArrayList<>(policy.allowedHosts(owner));
+            Map<String, Object> agentBody = new LinkedHashMap<>();
+            agentBody.put("targetUrl", targetUrl);
+            agentBody.put("promptScope", promptScope);
+            agentBody.put("maxCases", maxCases);
+            agentBody.put("allowedHosts", allowedHosts);
+            agentBody.put("concurrency", 3);
+            if (plannedCases != null && !plannedCases.isEmpty()) {
+                agentBody.put("plannedCases", plannedCases);
+            }
+            if (authProfiles != null && !authProfiles.isEmpty()) {
+                agentBody.put("authProfiles", authProfiles);
+            }
+            if (normalizedSpec != null && !normalizedSpec.isEmpty()) {
+                agentBody.put("normalizedSpec", normalizedSpec);
+            }
+
+            ai.streamNdjson("/browser-agent/run-stream", agentBody, event -> {
+                String type = event.path("type").asText("");
+                switch (type) {
+                    case "PLAN_CREATED" -> {
+                        List<SuiteUseCaseGroup> planned = json.convertValue(
+                            event.path("useCases"), new TypeReference<List<SuiteUseCaseGroup>>() {});
+                        SuiteScopeSummaryDto ss = json.convertValue(
+                            event.path("scopeSummary"), SuiteScopeSummaryDto.class);
+                        currentGroups.clear();
+                        currentGroups.addAll(planned);
+                        TestSuite s = owned(owner, suiteId);
+                        s.casesJson = encodeGroups(currentGroups);
+                        s.planYaml = toPlanYaml(currentGroups);
+                        s.scopeSummaryJson = writeJsonSafe(ss);
+                        recount(s, currentGroups);
+                        s.updatedAt = Instant.now();
+                        suites.save(s);
+                        String rootShot = event.path("rootScreenshot").asText(null);
+                        publishSuiteEvent(owner, suiteId, new SuiteLiveEventDto(
+                            suiteId, "PLAN_CREATED", "RUNNING_BROWSER", null,
+                            "Browser Agent đã lập kế hoạch kiểm thử", targetUrl, rootShot,
+                            null, null, null, null, view(s)
+                        ));
+                    }
+                    case "CASE_STARTED" -> {
+                        String cid = event.path("caseId").asText("");
+                        updateCaseStatusInList(currentGroups, cid, "RUNNING");
+                        publishSuiteEvent(owner, suiteId, new SuiteLiveEventDto(
+                            suiteId, "CASE_STARTED", "RUNNING_BROWSER", cid,
+                            event.path("name").asText(""), null, null,
+                            null, null, null, null, null
+                        ));
+                    }
+                    case "STEP_EXECUTED" -> {
+                        String cid = event.path("caseId").asText("");
+                        Map<String, Object> stepMap = json.convertValue(event.path("step"), new TypeReference<>() {});
+                        Map<String, Object> boxMap = event.hasNonNull("highlightBox")
+                            ? json.convertValue(event.path("highlightBox"), new TypeReference<>() {})
+                            : null;
+                        publishSuiteEvent(owner, suiteId, new SuiteLiveEventDto(
+                            suiteId, "STEP_EXECUTED", "RUNNING_BROWSER", cid,
+                            String.valueOf(stepMap.getOrDefault("action", "")),
+                            event.path("currentUrl").asText(null),
+                            event.path("screenshot").asText(null),
+                            boxMap, stepMap, null, null, null
+                        ));
+                    }
+                    case "FINDING_DETECTED" -> {
+                        FindingDto finding = json.convertValue(event.path("finding"), FindingDto.class);
+                        findings.add(finding);
+                        publishSuiteEvent(owner, suiteId, new SuiteLiveEventDto(
+                            suiteId, "FINDING_DETECTED", "RUNNING_BROWSER", finding.caseId(),
+                            finding.title(), null, null, null, null, finding, null, null
+                        ));
+                    }
+                    case "CASE_FINISHED" -> {
+                        SuiteTestCase done = json.convertValue(event.path("testCase"), SuiteTestCase.class);
+                        replaceCaseInList(currentGroups, done);
+                        TestSuite s = owned(owner, suiteId);
+                        s.casesJson = encodeGroups(currentGroups);
+                        s.planYaml = toPlanYaml(currentGroups);
+                        s.findingsJson = writeJsonSafe(findings);
+                        recount(s, currentGroups);
+                        recountFindings(s, findings);
+                        s.lastRunAt = Instant.now();
+                        s.updatedAt = s.lastRunAt;
+                        suites.save(s);
+                        publishSuiteEvent(owner, suiteId, new SuiteLiveEventDto(
+                            suiteId, "CASE_FINISHED", "RUNNING_BROWSER", done.id(),
+                            done.name(), done.targetUrl(), null, null, null, null, null, view(s)
+                        ));
+                    }
+                    case "RUN_SUMMARY" -> {
+                        List<SuiteUseCaseGroup> finalGroups = json.convertValue(
+                            event.path("useCases"), new TypeReference<List<SuiteUseCaseGroup>>() {});
+                        List<FindingDto> finalFindings = json.convertValue(
+                            event.path("findings"), new TypeReference<List<FindingDto>>() {});
+                        SuiteScopeSummaryDto finalScope = json.convertValue(
+                            event.path("scopeSummary"), SuiteScopeSummaryDto.class);
+                        currentGroups.clear();
+                        currentGroups.addAll(finalGroups);
+                        findings.clear();
+                        findings.addAll(finalFindings);
+                        for (JsonNode ep : event.path("capturedEndpoints")) {
+                            capturedEndpoints.add(new BottleneckProbeService.ProbeEndpoint(
+                                ep.path("method").asText("GET"),
+                                ep.path("url").asText(targetUrl),
+                                ep.path("baselineLatencyMs").asDouble(40.0)
+                            ));
+                        }
+                        TestSuite s = owned(owner, suiteId);
+                        s.casesJson = encodeGroups(currentGroups);
+                        s.planYaml = toPlanYaml(currentGroups);
+                        s.findingsJson = writeJsonSafe(findings);
+                        s.scopeSummaryJson = writeJsonSafe(finalScope);
+                        recount(s, currentGroups);
+                        recountFindings(s, findings);
+                        s.lastRunAt = Instant.now();
+                        s.updatedAt = s.lastRunAt;
+                        suites.save(s);
+                    }
+                    case "AI_REPORT_READY" -> {
+                        Map<String, Object> aiReport = json.convertValue(
+                            event.path("aiReport"), new TypeReference<Map<String, Object>>() {});
+                        TestSuite s = owned(owner, suiteId);
+                        s.aiReportJson = writeJsonSafe(aiReport);
+                        s.updatedAt = Instant.now();
+                        suites.save(s);
+                        publishSuiteEvent(owner, suiteId, new SuiteLiveEventDto(
+                            suiteId, "AI_REPORT_READY", "RUNNING_BROWSER", null,
+                            "AI đã tổng hợp xong báo cáo nguyên nhân gốc", targetUrl,
+                            null, null, null, null, null, view(s)
+                        ));
+                    }
+                    case "RUN_ERROR" -> {
+                        throw ApiException.invalid(event.path("error").asText("Browser Agent gặp lỗi khi truy cập URL"));
+                    }
+                    default -> {
+                        // ignore unknown event
+                    }
+                }
+            }, cancelled::get);
+
+            if (cancelled.get()) {
+                terminalStatus = "STOPPED";
+            } else if (enableLoadProbe) {
+                if (capturedEndpoints.isEmpty()) {
+                    capturedEndpoints.add(new BottleneckProbeService.ProbeEndpoint("GET", targetUrl, 40.0));
+                }
+                TestSuite sProbe = owned(owner, suiteId);
+                sProbe.runStatus = "RUNNING_LOAD_PROBE";
+                sProbe.updatedAt = Instant.now();
+                suites.save(sProbe);
+                publishSuiteEvent(owner, suiteId, new SuiteLiveEventDto(
+                    suiteId, "BOTTLENECK_STARTED", "RUNNING_LOAD_PROBE", null,
+                    "Đang chạy đo thông lượng & định vị điểm nghẽn trên " + capturedEndpoints.size() + " endpoint...",
+                    targetUrl, null, null, null, null, null, view(sProbe)
+                ));
+
+                BottleneckReportDto report = bottleneckProbe.runProbe(
+                    owner, capturedEndpoints, probeLevel, cancelled::get,
+                    sample -> publishSuiteEvent(owner, suiteId, new SuiteLiveEventDto(
+                        suiteId, "BOTTLENECK_STAGE", "RUNNING_LOAD_PROBE", null,
+                        "Bậc " + sample.stageIndex() + " · " + sample.targetRps() + " req/s",
+                        targetUrl, null, null, null, null, sample, null
+                    ))
+                );
+
+                TestSuite sDone = owned(owner, suiteId);
+                sDone.bottleneckJson = writeJsonSafe(report);
+                if (ai.configured()) {
+                    try {
+                        Map<String, Object> sumReq = new LinkedHashMap<>();
+                        sumReq.put("targetUrl", targetUrl);
+                        sumReq.put("useCases", currentGroups);
+                        sumReq.put("findings", findings);
+                        sumReq.put("bottleneckReport", report);
+                        if (normalizedSpec != null && !normalizedSpec.isEmpty()) {
+                            sumReq.put("normalizedSpec", normalizedSpec);
+                        }
+                        JsonNode updatedReport = ai.call("/agent/runs/summarize-report", sumReq);
+                        sDone.aiReportJson = writeJsonSafe(updatedReport);
+                    } catch (Exception ex) {
+                        log.warn("Could not refresh AI report with bottleneck data: {}", ex.getMessage());
+                    }
+                }
+                sDone.updatedAt = Instant.now();
+                suites.save(sDone);
+                terminalStatus = cancelled.get() ? "STOPPED" : "COMPLETED";
+            }
+
+            TestSuite finalEntity = owned(owner, suiteId);
+            finalEntity.runStatus = terminalStatus;
+            finalEntity.lastRunAt = Instant.now();
+            finalEntity.updatedAt = finalEntity.lastRunAt;
+            finalEntity = suites.save(finalEntity);
+            appendProjectRunTriageMessage(finalEntity, currentGroups);
+            publishSuiteEvent(owner, suiteId, new SuiteLiveEventDto(
+                suiteId, "RUN_COMPLETED", terminalStatus, null,
+                "Hoàn tất phiên kiểm thử tự hành", targetUrl,
+                null, null, null, null, null, view(finalEntity)
+            ));
+        } catch (Exception ex) {
+            try {
+                TestSuite failed = owned(owner, suiteId);
+                failed.runStatus = cancelled.get() ? "STOPPED" : "FAILED";
+                failed.updatedAt = Instant.now();
+                failed = suites.save(failed);
+                publishSuiteEvent(owner, suiteId, new SuiteLiveEventDto(
+                    suiteId, "RUN_FAILED", failed.runStatus, null,
+                    ex.getMessage() == null ? "Phiên kiểm thử gặp lỗi" : ex.getMessage(),
+                    targetUrl, null, null, null, null, null, view(failed)
+                ));
+            } catch (Exception ignored) {
+                // ignore if deleted
+            }
+        } finally {
+            activeAutonomousRuns.remove(suiteId);
+        }
+    }
+
+    private void publishSuiteEvent(UUID owner, UUID suiteId, SuiteLiveEventDto event) {
+        try {
+            realtime.convertAndSendToUser(owner.toString(), "/queue/suites/" + suiteId, event);
+        } catch (Exception ignored) {
+            // ignore WebSocket dispatch failure when no subscriber
+        }
+    }
+
+    private void updateCaseStatusInList(List<SuiteUseCaseGroup> groups, String caseId, String newStatus) {
+        for (int gi = 0; gi < groups.size(); gi++) {
+            SuiteUseCaseGroup g = groups.get(gi);
+            List<SuiteTestCase> next = new ArrayList<>();
+            boolean changed = false;
+            for (SuiteTestCase tc : g.testCases()) {
+                if (Objects.equals(tc.id(), caseId)) {
+                    changed = true;
+                    next.add(new SuiteTestCase(
+                        tc.id(), tc.priority(), tc.name(), tc.description(), tc.targetUrl(), tc.httpMethod(), tc.steps(),
+                        newStatus, tc.lastRunAt(), tc.latencyMs(), tc.failureSummary(), tc.runLog(), tc.preview(),
+                        tc.playwrightCode(), tc.diagnosis(), tc.visitedPages(), tc.parentPath(), tc.depth(), tc.actionLabel()
+                    ));
+                } else {
+                    next.add(tc);
+                }
+            }
+            if (changed) {
+                groups.set(gi, new SuiteUseCaseGroup(g.useCase(), g.slug(), next));
+                return;
+            }
+        }
+    }
+
+    private void replaceCaseInList(List<SuiteUseCaseGroup> groups, SuiteTestCase done) {
+        for (int gi = 0; gi < groups.size(); gi++) {
+            SuiteUseCaseGroup g = groups.get(gi);
+            List<SuiteTestCase> next = new ArrayList<>();
+            boolean changed = false;
+            for (SuiteTestCase tc : g.testCases()) {
+                if (Objects.equals(tc.id(), done.id())) {
+                    changed = true;
+                    next.add(done);
+                } else {
+                    next.add(tc);
+                }
+            }
+            if (changed) {
+                groups.set(gi, new SuiteUseCaseGroup(g.useCase(), g.slug(), next));
+                return;
+            }
+        }
+    }
+
+    private void recountFindings(TestSuite entity, List<FindingDto> findings) {
+        int crit = 0, high = 0;
+        for (FindingDto f : findings) {
+            if ("CRITICAL".equalsIgnoreCase(f.severity())) crit++;
+            else if ("HIGH".equalsIgnoreCase(f.severity())) high++;
+        }
+        entity.criticalFindings = crit;
+        entity.highFindings = high;
     }
 
     @Transactional
@@ -295,6 +678,7 @@ public class TestSuiteService {
     public TestSuiteView explainCase(UUID owner, UUID suiteId, String caseId) {
         TestSuite entity = owned(owner, suiteId);
         List<SuiteUseCaseGroup> groups = decodeGroups(entity.casesJson);
+        List<FindingDto> suiteFindings = decodeFindings(entity.findingsJson);
         boolean found = false;
         List<SuiteUseCaseGroup> updated = new ArrayList<>();
         for (SuiteUseCaseGroup g : groups) {
@@ -302,7 +686,10 @@ public class TestSuiteService {
             for (SuiteTestCase tc : g.testCases()) {
                 if (Objects.equals(tc.id(), caseId)) {
                     found = true;
-                    cases.add(enrichCaseWithAi(tc));
+                    List<FindingDto> caseFindings = suiteFindings.stream()
+                        .filter(f -> Objects.equals(f.caseId(), caseId))
+                        .toList();
+                    cases.add(enrichCaseWithAi(tc, caseFindings));
                 } else {
                     cases.add(tc);
                 }
@@ -316,6 +703,10 @@ public class TestSuiteService {
     }
 
     private SuiteTestCase enrichCaseWithAi(SuiteTestCase tc) {
+        return enrichCaseWithAi(tc, List.of());
+    }
+
+    private SuiteTestCase enrichCaseWithAi(SuiteTestCase tc, List<FindingDto> caseFindings) {
         SuitePreview p = tc.preview();
         int httpStatus = p != null ? p.httpStatus() : ("PASSED".equals(tc.status()) ? 200 : 0);
         long latencyMs = tc.latencyMs() != null ? tc.latencyMs() : (p != null ? p.latencyMs() : 0L);
@@ -336,7 +727,7 @@ public class TestSuiteService {
             try {
                 Map<String, Object> payload = new LinkedHashMap<>();
                 payload.put("caseId", tc.id());
-                payload.put("caseName", tc.name());
+                payload.put("name", tc.name());
                 payload.put("targetUrl", tc.targetUrl());
                 payload.put("httpMethod", tc.httpMethod());
                 payload.put("status", tc.status() != null ? tc.status() : "PLANNED");
@@ -347,6 +738,8 @@ public class TestSuiteService {
                 payload.put("excerpt", p != null && p.excerpt() != null ? p.excerpt() : "");
                 payload.put("failureSummary", tc.failureSummary() != null ? tc.failureSummary() : "");
                 payload.put("visitedPages", tc.visitedPages() != null ? tc.visitedPages() : List.of());
+                payload.put("findings", caseFindings == null ? List.of() : caseFindings);
+                payload.put("stepLogs", tc.runLog() == null ? List.of() : tc.runLog());
 
                 JsonNode aiNode = ai.call("/explain-suite-case", payload);
                 String previewSummary = aiNode.path("previewSummary").asText(baseDiag.previewSummary());
@@ -355,8 +748,8 @@ public class TestSuiteService {
                 String fixSug = aiNode.path("fixSuggestions").asText(baseDiag.fix());
                 String fixPrm = aiNode.path("fixPrompt").asText(baseDiag.fixPrompt());
                 finalDiag = new SuiteDiagnosis(previewSummary, errorExp, causeAna, fixSug, fixPrm, true);
-            } catch (Exception ignored) {
-                // Giữ bản tóm tắt tiếng Việt thông minh khi AI offline/timeout
+            } catch (Exception ex) {
+                log.warn("explain-suite-case failed for {}: {}", tc.id(), ex.getMessage());
             }
         }
 
@@ -1121,15 +1514,101 @@ public class TestSuiteService {
         return suites.findByIdAndUserId(id, owner).orElseThrow(ApiException::missing);
     }
 
+    public TestSuiteSummary toSummary(TestSuite s) {
+        return summary(s);
+    }
+
+    public TestSuiteView toView(TestSuite s) {
+        return view(s);
+    }
+
+    private void appendProjectRunTriageMessage(TestSuite entity, List<SuiteUseCaseGroup> groups) {
+        if (entity.projectId == null || agentMessages == null) return;
+        try {
+            Map<String, Object> aiRep = decodeMap(entity.aiReportJson);
+            ProjectAgentMessage msg = new ProjectAgentMessage();
+            msg.projectId = entity.projectId;
+            List<ProjectAgentMessage> prevMsgs = agentMessages.findByProjectIdOrderByCreatedAtAsc(entity.projectId);
+            msg.sessionId = prevMsgs.isEmpty() ? "session-1" : prevMsgs.get(prevMsgs.size() - 1).sessionId;
+            msg.role = "assistant";
+            msg.actionType = "TRIAGE_FAILURES_AND_FIX_PROMPT";
+            msg.cardType = "RUN_TRIAGE";
+            String summaryText = aiRep != null && aiRep.get("executiveSummary") != null
+                ? String.valueOf(aiRep.get("executiveSummary"))
+                : String.format("Phiên chạy %s hoàn tất: %d/%d đạt (%d lỗi).", entity.name, entity.passedCases, entity.totalCases, entity.failedCases);
+            msg.content = summaryText;
+
+            List<String> failedIds = new ArrayList<>();
+            for (SuiteUseCaseGroup g : groups) {
+                for (SuiteTestCase tc : g.testCases()) {
+                    if ("FAILED".equals(tc.status())) failedIds.add(tc.id());
+                }
+            }
+            Map<String, Object> cardPayload = new LinkedHashMap<>();
+            cardPayload.put("suiteId", entity.id.toString());
+            cardPayload.put("qualityScore", aiRep != null ? aiRep.get("qualityScore") : null);
+            cardPayload.put("releaseReadiness", aiRep != null ? aiRep.get("releaseReadiness") : null);
+            cardPayload.put("clusters", aiRep != null && aiRep.get("issueClusters") instanceof List<?> cl ? cl.stream().limit(5).toList() : List.of());
+            cardPayload.put("failedCaseIds", failedIds);
+            cardPayload.put("masterFixPrompt", aiRep != null ? aiRep.getOrDefault("masterFixPrompt", "") : "");
+            msg.cardPayloadJson = writeJsonSafe(cardPayload);
+            agentMessages.save(msg);
+        } catch (Exception ex) {
+            log.warn("Could not save RUN_TRIAGE message to project {}: {}", entity.projectId, ex.getMessage());
+        }
+    }
+
     private TestSuiteSummary summary(TestSuite s) {
-        return new TestSuiteSummary(s.id, s.name, s.targetUrl, s.totalCases, s.passedCases, s.failedCases, s.runningCases, s.lastRunAt, s.updatedAt);
+        List<FindingDto> fList = decodeFindings(s.findingsJson);
+        Map<String, Object> aiRep = decodeMap(s.aiReportJson);
+        Integer qScore = (aiRep != null && aiRep.get("qualityScore") instanceof Number n) ? n.intValue() : null;
+        String readiness = (aiRep != null && aiRep.get("releaseReadiness") != null) ? String.valueOf(aiRep.get("releaseReadiness")) : null;
+        return new TestSuiteSummary(
+            s.id, s.name, s.targetUrl, s.totalCases, s.passedCases, s.failedCases, s.runningCases,
+            s.lastRunAt, s.updatedAt, s.runStatus, s.loadProbeEnabled, s.loadProbeLevel,
+            s.promptScope, s.criticalFindings, s.highFindings, fList.size(),
+            s.projectId, qScore, readiness
+        );
     }
 
     private TestSuiteView view(TestSuite s) {
         return new TestSuiteView(
             s.id, s.name, s.targetUrl, s.planYaml, decodeGroups(s.casesJson),
-            s.totalCases, s.passedCases, s.failedCases, s.runningCases, s.lastRunAt, s.createdAt, s.updatedAt
+            s.totalCases, s.passedCases, s.failedCases, s.runningCases, s.lastRunAt, s.createdAt, s.updatedAt,
+            s.promptScope, s.runStatus, s.loadProbeEnabled, s.loadProbeLevel,
+            decodeFindings(s.findingsJson), decodeBottleneck(s.bottleneckJson), decodeScopeSummary(s.scopeSummaryJson),
+            s.projectId, decodeMap(s.aiReportJson)
         );
+    }
+
+    private Map<String, Object> decodeMap(String raw) {
+        if (raw == null || raw.isBlank()) return null;
+        try { return json.readValue(raw, new TypeReference<Map<String, Object>>() {}); }
+        catch (Exception e) { return null; }
+    }
+
+    private String writeJsonSafe(Object obj) {
+        if (obj == null) return null;
+        try { return json.writeValueAsString(obj); }
+        catch (Exception e) { return null; }
+    }
+
+    private List<FindingDto> decodeFindings(String raw) {
+        if (raw == null || raw.isBlank()) return List.of();
+        try { return json.readValue(raw, new TypeReference<List<FindingDto>>() {}); }
+        catch (Exception e) { return List.of(); }
+    }
+
+    private BottleneckReportDto decodeBottleneck(String raw) {
+        if (raw == null || raw.isBlank()) return null;
+        try { return json.readValue(raw, BottleneckReportDto.class); }
+        catch (Exception e) { return null; }
+    }
+
+    private SuiteScopeSummaryDto decodeScopeSummary(String raw) {
+        if (raw == null || raw.isBlank()) return null;
+        try { return json.readValue(raw, SuiteScopeSummaryDto.class); }
+        catch (Exception e) { return null; }
     }
 
     private String encodeGroups(List<SuiteUseCaseGroup> groups) {

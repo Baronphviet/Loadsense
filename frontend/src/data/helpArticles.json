@@ -1,0 +1,729 @@
+{
+  "version": "3.0.0",
+  "categories": [
+    {
+      "id": "projects-agent",
+      "title": "Dự án & AI Agent Chat",
+      "description": "Khởi tạo Project chuẩn TestSprite với GitHub/Docs, hỏi làm rõ RBAC qua Secret Card và duyệt kế hoạch động."
+    },
+    {
+      "id": "quickstart",
+      "title": "Bắt đầu nhanh",
+      "description": "Khởi chạy phiên kiểm thử tự hành đầu tiên chỉ với một URL và hiểu không gian 3 khung."
+    },
+    {
+      "id": "prompt-scoping",
+      "title": "Kiểm thử theo Prompt UC",
+      "description": "Cách khoanh vùng chính xác Use Case cần Agent thao tác trực tiếp trên trình duyệt."
+    },
+    {
+      "id": "throughput-bottleneck",
+      "title": "Đo thông lượng & Điểm nghẽn",
+      "description": "Tự động kiểm tra ngưỡng chịu đựng và định vị chính xác endpoint gây nghẽn cổ chai."
+    },
+    {
+      "id": "defects-security",
+      "title": "Báo cáo Lỗi & Lỗ hổng",
+      "description": "Đọc bằng chứng HTTP 400/500, Soft-Error, lỗi giao diện và các lỗ hổng bảo mật thực tế."
+    },
+    {
+      "id": "history-regression",
+      "title": "Lịch sử & Đối chiếu",
+      "description": "So sánh kết quả giữa các lần chạy để kiểm chứng hiệu quả sau khi sửa lỗi."
+    },
+    {
+      "id": "troubleshooting",
+      "title": "Xử lý Sự cố Thường gặp",
+      "description": "Giải quyết trường hợp chặn bot, trang cần đăng nhập hoặc chạy khi chưa có khóa LLM."
+    }
+  ],
+  "articles": [
+    {
+      "id": "quickstart-first-run",
+      "category": "quickstart",
+      "title": "Chạy bài tự kiểm thử đầu tiên chỉ với URL",
+      "summary": "Agent mở trình duyệt Chromium thật, tự khám phá giao diện, bấm nút, điền biểu mẫu và ghi lại bằng chứng lỗi từng bước.",
+      "readingTime": "2 phút đọc",
+      "keywords": ["bắt đầu", "url", "tự kiểm thử", "browser agent", "quickstart", "lần đầu"],
+      "sampleQuestions": [
+        "Làm sao để bắt đầu kiểm thử một website mới?",
+        "Tôi chỉ có URL trang web thì chạy kiểm thử như thế nào?",
+        "Agent tự kiểm thử hoạt động ra sao?"
+      ],
+      "sections": [
+        {
+          "heading": "Các bước thực hiện",
+          "body": "Bạn không cần cài đặt plugin hay viết kịch bản phức tạp. Toàn bộ quá trình chạy trên trình duyệt Chromium thật được cô lập cho từng phiên.",
+          "steps": [
+            "Mở không gian Kiểm thử Tự hành từ thanh điều hướng bên trái.",
+            "Dán địa chỉ website hoặc ứng dụng web vào ô URL trang web mục tiêu (ví dụ: https://app.cuaban.vn hoặc http://localhost:3000).",
+            "Đánh dấu vào ô xác nhận bạn có quyền hợp pháp để kiểm thử hệ thống đích.",
+            "Để trống ô Yêu cầu phạm vi Use Case nếu muốn Agent tự động rà soát toàn diện các luồng chính.",
+            "Bấm nút Bắt đầu kiểm thử và theo dõi trực tiếp từng bước thao tác ở khung giữa."
+          ]
+        },
+        {
+          "heading": "Điều gì diễn ra phía sau?",
+          "body": "Agent sẽ mở trang trong trình duyệt thật, lắng nghe mọi yêu cầu mạng ngầm (XHR/Fetch), bắt lỗi JavaScript Console, thử bấm các nút điều hướng, kiểm tra biểu mẫu và chụp ảnh màn hình tại từng mốc quan trọng.",
+          "inlineLinks": [
+            { "label": "Tìm hiểu ý nghĩa 3 khung giao diện Studio", "targetId": "understanding-workspace" },
+            { "label": "Bật thêm Đo thông lượng & Dò điểm nghẽn", "targetId": "throughput-bottleneck-guide" }
+          ]
+        }
+      ],
+      "relatedQuestions": [
+        { "question": "Làm sao để chỉ kiểm thử một vài chức năng cụ thể thay vì quét cả trang?", "targetId": "prompt-scoped-testing" },
+        { "question": "Tại sao phải xác nhận quyền kiểm thử và cách test trang localhost?", "targetId": "target-authorization" },
+        { "question": "Khi nào nên bật tùy chọn Đo thông lượng & Dò điểm nghẽn?", "targetId": "throughput-bottleneck-guide" }
+      ]
+    },
+    {
+      "id": "target-authorization",
+      "category": "quickstart",
+      "title": "Quyền kiểm thử URL & Kiểm thử Localhost / Docker",
+      "summary": "Hiểu cơ chế bảo vệ chống SSRF và cách khai báo tên miền nội bộ hoặc localhost để Agent truy cập hợp lệ.",
+      "readingTime": "2 phút đọc",
+      "keywords": ["localhost", "docker", "quyền kiểm thử", "allowed host", "ssrf", "403", "host bị chặn"],
+      "sampleQuestions": [
+        "Tại sao hệ thống báo host không nằm trong danh sách cho phép?",
+        "Làm sao để kiểm thử website đang chạy trên localhost hoặc Docker?",
+        "Xác nhận quyền kiểm thử URL có tác dụng gì?"
+      ],
+      "sections": [
+        {
+          "heading": "Cơ chế kiểm soát tên miền đích",
+          "body": "LoadSense chỉ thực hiện kiểm thử trên các hệ thống bạn sở hữu hoặc được cấp quyền. Mọi tên miền công khai đều cần xác nhận quyền trước khi khởi chạy. Với các địa chỉ nội bộ hoặc mạng riêng, Core Engine áp dụng danh sách ALLOWED_TARGET_HOSTS để ngăn chặn tấn công SSRF.",
+          "steps": [
+            "Nếu chạy ứng dụng đích trên máy cá nhân khi Core Engine chạy bằng Docker, dùng http://host.docker.internal:<cổng> hoặc tên service trong cùng Docker network (ví dụ http://core-engine:8080/demo/echo).",
+            "Nếu chạy Core Engine trực tiếp trên máy chủ, thêm host cần test vào biến môi trường ALLOWED_TARGET_HOSTS trong tệp .env.",
+            "Chỉ kiểm thử trang demo nội bộ hoặc môi trường staging/production đã được phê duyệt."
+          ]
+        }
+      ],
+      "relatedQuestions": [
+        { "question": "Chạy bài tự kiểm thử đầu tiên như thế nào?", "targetId": "quickstart-first-run" },
+        { "question": "Website yêu cầu đăng nhập trước thì Agent xử lý ra sao?", "targetId": "testing-authenticated-pages" },
+        { "question": "Website có tường lửa hoặc CAPTCHA chặn Agent thì làm gì?", "targetId": "bot-protection-and-captcha" }
+      ]
+    },
+    {
+      "id": "understanding-workspace",
+      "category": "quickstart",
+      "title": "Làm chủ không gian làm việc 3 khung kiểu Studio",
+      "summary": "Giải thích vai trò của từng khung trên màn hình Kiểm thử Tự hành để bạn đọc kết quả nhanh nhất.",
+      "readingTime": "2 phút đọc",
+      "keywords": ["giao diện", "3 khung", "workspace", "màn hình trực tiếp", "studio", "bản đồ luồng"],
+      "sampleQuestions": [
+        "Các cột bên trái, giữa và phải trên màn hình Kiểm thử Tự hành dùng để làm gì?",
+        "Làm sao để xem lại ảnh chụp màn hình từng bước của Agent?",
+        "Khác biệt giữa chế độ Màn hình trực tiếp và Bản đồ luồng là gì?"
+      ],
+      "sections": [
+        {
+          "heading": "Cấu trúc 3 khung trực quan",
+          "body": "Màn hình được chia thành 3 vùng song song giúp bạn vừa quan sát hành vi trình duyệt vừa đọc bằng chứng kỹ thuật mà không cần mở nhiều tab.",
+          "steps": [
+            "Khung Trái (Danh sách Use Case & Test Case): Hiển thị các kịch bản đang được Agent thực thi tuần tự. Có thể lọc nhanh theo Đạt, Thất bại hoặc Có lỗ hổng.",
+            "Khung Giữa (Sân khấu Thực thi): Chuyển đổi linh hoạt giữa Màn hình Browser Trực tiếp (ảnh chụp thật kèm khung đánh dấu phần tử vừa bấm), Bản đồ Luồng trang (cây đường đi) và Đồ thị Thông lượng & Điểm gãy.",
+            "Khung Phải (Bảng Bằng chứng & Điểm nghẽn): Trình bày từng lỗi cụ thể kèm bước tái hiện, dữ liệu HTTP/Header gốc, mã Playwright và nút sao chép Fix Prompt."
+          ]
+        }
+      ],
+      "relatedQuestions": [
+        { "question": "Cách lọc và đọc các lỗi HTTP 400 Bad Request, 422, 500 ở khung phải?", "targetId": "http-errors-400-500" },
+        { "question": "Chế độ Sáng và Chế độ Tối đổi ở đâu?", "targetId": "quickstart-first-run" },
+        { "question": "Làm sao để chỉnh sửa kịch bản và chạy lại chỉ những case bị lỗi?", "targetId": "edit-and-rerun-cases" }
+      ]
+    },
+    {
+      "id": "prompt-scoped-testing",
+      "category": "prompt-scoping",
+      "title": "Cách viết Prompt khoanh vùng đúng Use Case cần kiểm thử",
+      "summary": "Hướng dẫn dùng ô Yêu cầu phạm vi UC để Agent chỉ tập trung kiểm tra đúng chức năng bạn quan tâm.",
+      "readingTime": "3 phút đọc",
+      "keywords": ["prompt", "use case", "uc", "khoanh vùng", "phạm vi", "linh hoạt"],
+      "sampleQuestions": [
+        "Làm sao để yêu cầu Agent chỉ kiểm thử chức năng đăng nhập hoặc giỏ hàng?",
+        "Nếu tôi nhập prompt chỉ định các UC cụ thể thì Agent có test lan sang trang khác không?",
+        "Cách viết prompt kiểm thử hiệu quả nhất là gì?"
+      ],
+      "sections": [
+        {
+          "heading": "Nguyên tắc khoanh vùng chặt theo Prompt",
+          "body": "Khi bạn nhập yêu cầu vào ô Phạm vi Use Case (Prompt), bộ lập kế hoạch của Agent sẽ phân tích từng UC bạn nêu ra, ánh xạ đúng nút bấm, ô nhập liệu và đường dẫn liên quan trên giao diện, đồng thời bỏ qua các chuyên mục ngoài phạm vi.",
+          "steps": [
+            "Nêu rõ tên chức năng hoặc vùng giao diện (ví dụ: Đăng nhập, Thanh tìm kiếm, Form liên hệ, Lọc sản phẩm).",
+            "Chỉ rõ các tình huống cần thử: dữ liệu hợp lệ, bỏ trống trường bắt buộc, nhập sai định dạng hoặc ký tự đặc biệt.",
+            "Nêu rõ điều bạn muốn kiểm tra ở đầu ra (ví dụ: kiểm tra xem API có trả về 400 Bad Request hay 500 không, kiểm tra thông báo lỗi trên UI)."
+          ],
+          "promptSample": "Chỉ kiểm thử 2 UC sau: (1) Tìm kiếm sản phẩm với từ khóa hợp lệ, từ khóa rỗng và ký tự đặc biệt; (2) Biểu mẫu đăng nhập với email sai định dạng và bỏ trống mật khẩu. Kiểm tra lỗi HTTP 400/500 và bảo mật header."
+        },
+        {
+          "heading": "Đọc báo cáo đối chiếu theo UC",
+          "body": "Ở cuối phiên chạy, khung tổng kết sẽ đối chiếu trực tiếp từng UC bạn yêu cầu trong Prompt với danh sách Test Case đã thực thi và các phát hiện lỗi tương ứng.",
+          "inlineLinks": [
+            { "label": "Xem bộ mẫu Prompt thực chiến cho nhiều tình huống", "targetId": "prompt-templates" }
+          ]
+        }
+      ],
+      "relatedQuestions": [
+        { "question": "Có những mẫu Prompt sẵn nào cho đăng nhập, tìm kiếm và biểu mẫu?", "targetId": "prompt-templates" },
+        { "question": "Làm sao chỉnh sửa lại các bước test sau khi Agent lập kế hoạch?", "targetId": "edit-and-rerun-cases" },
+        { "question": "Agent tự phát hiện lỗi HTTP 400 Bad Request khi điền form như thế nào?", "targetId": "http-errors-400-500" }
+      ]
+    },
+    {
+      "id": "prompt-templates",
+      "category": "prompt-scoping",
+      "title": "Bộ mẫu Prompt thực chiến (Đăng nhập, Tìm kiếm, Biểu mẫu, Bảo mật)",
+      "summary": "Các mẫu câu lệnh chuẩn xác để bạn sao chép và dùng ngay cho từng bài toán kiểm thử thực tế.",
+      "readingTime": "3 phút đọc",
+      "keywords": ["mẫu prompt", "ví dụ prompt", "đăng nhập", "tìm kiếm", "form", "bảo mật"],
+      "sampleQuestions": [
+        "Cho tôi vài ví dụ prompt để kiểm thử form đăng ký hoặc thanh toán",
+        "Viết prompt thế nào để Agent tìm lỗi bảo mật trên trang?",
+        "Mẫu prompt test chức năng tìm kiếm và bộ lọc"
+      ],
+      "sections": [
+        {
+          "heading": "1. Khoanh vùng Biểu mẫu & Xác thực",
+          "body": "Dùng khi bạn vừa sửa lại luồng đăng nhập, đăng ký hoặc form gửi thông tin và muốn kiểm tra validation hai đầu.",
+          "promptSample": "Chỉ kiểm thử luồng Đăng nhập và Quên mật khẩu: thử gửi form rỗng, nhập email thiếu ký tự @, mật khẩu ngắn, và kiểm tra Cookie phiên có gắn cờ HttpOnly/Secure hay không."
+        },
+        {
+          "heading": "2. Khoanh vùng Tìm kiếm, Bộ lọc & Dữ liệu biên",
+          "body": "Giúp phát hiện API backend bị vỡ truy vấn hoặc trả về 400 Bad Request / 500 khi nhận ký tự đặc biệt.",
+          "promptSample": "Chỉ kiểm thử thanh tìm kiếm và bộ lọc danh mục: thử từ khóa tiếng Việt có dấu, chuỗi dài, ký tự đặc biệt như dấu nháy và ngoặc nhọn; kiểm tra mọi request XHR trả về mã 4xx/5xx."
+        },
+        {
+          "heading": "3. Rà soát Bảo mật Header, CORS & Lộ thông tin",
+          "body": "Tập trung vào các cấu hình bảo vệ ở tầng HTTP và chống phản chiếu đầu vào.",
+          "promptSample": "Rà soát toàn bộ Security Headers (CSP, HSTS, X-Frame-Options), cấu hình CORS, các trang bị lỗi 404/500, lỗi JavaScript Console và thử phản chiếu dữ liệu an toàn trên các ô nhập công khai."
+        }
+      ],
+      "relatedQuestions": [
+        { "question": "Nguyên tắc viết Prompt khoanh vùng đúng Use Case", "targetId": "prompt-scoped-testing" },
+        { "question": "Hiểu và vá các lỗ hổng bảo mật Agent phát hiện ra", "targetId": "security-findings-guide" },
+        { "question": "Nếu tôi muốn đo thêm khả năng chịu tải cho các UC này thì làm sao?", "targetId": "throughput-bottleneck-guide" }
+      ]
+    },
+    {
+      "id": "edit-and-rerun-cases",
+      "category": "prompt-scoping",
+      "title": "Chỉnh sửa kịch bản Form / YAML & Chạy lại từng Case",
+      "summary": "Tùy biến chi tiết từng bước kiểm thử bằng giao diện bảng hoặc mã YAML rồi chạy lại nhanh các case quan trọng.",
+      "readingTime": "2 phút đọc",
+      "keywords": ["yaml", "form", "chỉnh sửa", "test plan", "chạy lại", "rerun"],
+      "sampleQuestions": [
+        "Tôi có thể sửa lại danh sách Test Case mà Agent đã tạo không?",
+        "Làm sao để chạy lại một hoặc một vài Test Case vừa bị lỗi?",
+        "Chế độ chỉnh sửa Form và YAML đồng bộ với nhau như thế nào?"
+      ],
+      "sections": [
+        {
+          "heading": "Chỉnh sửa kế hoạch kiểm thử",
+          "body": "Sau khi Agent sinh danh sách kịch bản, bạn có thể tinh chỉnh đường dẫn, mức độ ưu tiên hoặc thêm case mới mà không cần chạy lại từ đầu.",
+          "steps": [
+            "Bấm nút Chỉnh sửa Kế hoạch ở thanh công cụ phía trên danh sách Test Case.",
+            "Chuyển đổi qua lại giữa dạng Form (dễ điền) và dạng YAML (sao chép, sửa hàng loạt nhanh).",
+            "Bấm Lưu thay đổi để cập nhật cấu trúc bộ kiểm thử.",
+            "Đánh dấu chọn các Test Case muốn kiểm chứng lại ở khung trái rồi bấm Chạy các mục đã chọn."
+          ]
+        }
+      ],
+      "relatedQuestions": [
+        { "question": "Chạy bài tự kiểm thử đầu tiên chỉ với URL", "targetId": "quickstart-first-run" },
+        { "question": "Cách sao chép mã Playwright và Fix Prompt từ báo cáo lỗi", "targetId": "copy-fix-prompt" },
+        { "question": "Làm sao so sánh kết quả trước và sau khi sửa lỗi?", "targetId": "comparing-test-runs" }
+      ]
+    },
+    {
+      "id": "throughput-bottleneck-guide",
+      "category": "throughput-bottleneck",
+      "title": "Cách bật & sử dụng Đo thông lượng & Dò điểm nghẽn",
+      "summary": "Kích hoạt tùy chọn đo tải tự động ngay trong luồng tự kiểm thử mà không cần tự tính toán VUs hay RPS.",
+      "readingTime": "3 phút đọc",
+      "keywords": ["thông lượng", "điểm nghẽn", "tải", "bottleneck", "chịu tải", "stress", "bật đo tải"],
+      "sampleQuestions": [
+        "Làm thế nào để kiểm tra xem hệ thống chịu được bao nhiêu tải và nghẽn ở đâu?",
+        "Tôi không rành thông số VUs hay RPS thì dùng tính năng đo thông lượng thế nào?",
+        "Tùy chọn Đo thông lượng & Dò điểm nghẽn chạy trên những endpoint nào?"
+      ],
+      "sections": [
+        {
+          "heading": "Bật tùy chọn chỉ với một chạm",
+          "body": "Thay vì phải tạo kịch bản chịu tải thủ công với hàng chục thông số phức tạp, bạn chỉ cần gạt bật nút Đo thông lượng & Dò điểm nghẽn ngay trên thanh khởi chạy của Kiểm thử Tự hành.",
+          "steps": [
+            "Nhập URL website (và Prompt phạm vi UC nếu cần).",
+            "Gạt bật tùy chọn Đo thông lượng & Dò điểm nghẽn ngay dưới ô nhập URL.",
+            "Chọn 1 trong 3 cường độ gọn nhẹ: Nhanh, Tiêu chuẩn (khuyên dùng) hoặc Chuyên sâu.",
+            "Bấm Bắt đầu kiểm thử. Ngay sau khi Browser Agent hoàn tất bước thao tác và thu thập được các API thực tế của trang, hệ thống sẽ tự động chạy đo tải bậc thang lên các endpoint đó."
+          ]
+        },
+        {
+          "heading": "Bảo vệ tự động cho hệ thống đích",
+          "body": "Động cơ đo tải tích hợp cầu chì bảo vệ: ngay khi phát hiện tỷ lệ lỗi vượt ngưỡng an toàn (trên 25%) hoặc độ trễ chạm trần liên tiếp, hệ thống tự động dừng tăng tải để tránh làm treo website của bạn mà vẫn chốt được điểm gãy chính xác.",
+          "inlineLinks": [
+            { "label": "Cách đọc Ngưỡng an toàn, Điểm gãy & Bảng xếp hạng Điểm nghẽn", "targetId": "reading-knee-point" },
+            { "label": "So sánh 3 mức đo: Nhanh, Tiêu chuẩn và Chuyên sâu", "targetId": "load-levels-explained" }
+          ]
+        }
+      ],
+      "relatedQuestions": [
+        { "question": "Đọc thông số Ngưỡng thông lượng an toàn và Điểm gãy như thế nào?", "targetId": "reading-knee-point" },
+        { "question": "Nên chọn mức đo Nhanh, Tiêu chuẩn hay Chuyên sâu?", "targetId": "load-levels-explained" },
+        { "question": "Vì sao khi đo tải lại xuất hiện lỗi HTTP 429 hoặc 503?", "targetId": "http-errors-400-500" }
+      ]
+    },
+    {
+      "id": "reading-knee-point",
+      "category": "throughput-bottleneck",
+      "title": "Cách đọc Ngưỡng an toàn, Điểm gãy & Xếp hạng Endpoint nghẽn",
+      "summary": "Giải thích dễ hiểu các chỉ số kết quả sau khi chạy Đo thông lượng & Dò điểm nghẽn để biết chính xác phải tối ưu chỗ nào.",
+      "readingTime": "3 phút đọc",
+      "keywords": ["điểm gãy", "knee point", "ngưỡng an toàn", "p95", "endpoint nghẽn", "bảng xếp hạng"],
+      "sampleQuestions": [
+        "Ngưỡng thông lượng an toàn và Điểm gãy (Breaking Point) nghĩa là gì?",
+        "Làm sao biết chính xác API hay trang nào đang làm chậm toàn hệ thống?",
+        "Hệ số khuếch đại độ trễ trong bảng điểm nghẽn đọc ra sao?"
+      ],
+      "sections": [
+        {
+          "heading": "3 con số cốt lõi trong kết luận điểm nghẽn",
+          "body": "Báo cáo không đưa ra nhận xét mơ hồ mà trả lời thẳng 3 câu hỏi thực tế của kỹ sư vận hành:",
+          "steps": [
+            "Ngưỡng thông lượng ổn định (Safe Throughput): Tốc độ xử lý tối đa tính bằng request/giây (req/s) mà hệ thống vẫn phản hồi nhanh và tỷ lệ lỗi dưới 1.5%.",
+            "Điểm bắt đầu nghẽn (Breaking Point): Mốc tải mà từ đó độ trễ tăng vọt hơn 2.5 lần mức nền ban đầu hoặc phát sinh lỗi hàng loạt.",
+            "Endpoint gây nghẽn số #1: Hệ thống so sánh độ trễ lúc rảnh (baseline) và lúc cao tải (peak) của từng trang/API bắt được, tính Hệ số Khuếch đại để chỉ rõ đích danh API nào đang thắt cổ chai."
+          ]
+        },
+        {
+          "heading": "Nhận diện bản chất nút thắt cổ chai",
+          "body": "Dựa vào chữ ký phản hồi khi tăng tải, LoadSense phân loại rõ nguyên nhân: Nghẽn xử lý Backend/DB (độ trễ tăng dựng đứng nhưng chưa có mã 429), Chạm giới hạn tần suất WAF/Rate-Limit (xuất hiện mã 429), Quá tải Worker/Server (xuất hiện mã 500/502/503), hoặc Nghẽn kết nối Timeout."
+        }
+      ],
+      "relatedQuestions": [
+        { "question": "Cách bật và chạy Đo thông lượng & Dò điểm nghẽn", "targetId": "throughput-bottleneck-guide" },
+        { "question": "Sau khi tối ưu API bị nghẽn, làm sao đối chiếu lại với lần đo cũ?", "targetId": "comparing-test-runs" },
+        { "question": "Khác biệt giữa 3 mức đo Nhanh, Tiêu chuẩn và Chuyên sâu", "targetId": "load-levels-explained" }
+      ]
+    },
+    {
+      "id": "load-levels-explained",
+      "category": "throughput-bottleneck",
+      "title": "Khác biệt giữa 3 mức đo: Nhanh, Tiêu chuẩn và Chuyên sâu",
+      "summary": "Chọn cường độ đo thông lượng phù hợp với môi trường local, staging hay hệ thống sẵn sàng production.",
+      "readingTime": "2 phút đọc",
+      "keywords": ["nhanh", "tiêu chuẩn", "chuyên sâu", "cường độ", "bậc thang", "step stress"],
+      "sampleQuestions": [
+        "Mức đo Nhanh, Tiêu chuẩn và Chuyên sâu khác nhau ở điểm nào?",
+        "Chạy trên máy cá nhân hoặc môi trường dev thì nên chọn mức nào?",
+        "Mỗi mức đo mất khoảng bao lâu để hoàn thành?"
+      ],
+      "sections": [
+        {
+          "heading": "Bảng so sánh 3 mức đo tự động",
+          "body": "Cả 3 mức đều chạy theo cơ chế bậc thang tăng dần (Step-Stress) để tìm điểm gãy một cách an toàn và tự động dừng sớm nếu hệ thống đích quá tải.",
+          "steps": [
+            "Nhanh (khoảng 12–15 giây): Tăng qua 3 bậc tải nhẹ (10 → 25 → 50 req/s). Phù hợp kiểm tra nhanh khi đang phát triển trên localhost hoặc staging cấu hình nhỏ.",
+            "Tiêu chuẩn (khoảng 20–25 giây): Tăng qua 4 bậc tải thực tế (15 → 45 → 95 → 160 req/s). Cân bằng tốt nhất giữa độ chính xác tìm điểm gãy và thời gian chờ.",
+            "Chuyên sâu (khoảng 25–35 giây): Tăng qua 4 bậc tải cao (20 → 60 → 130 → 220 req/s). Dành cho kiểm chứng giới hạn chịu tải trên hạ tầng gần production."
+          ]
+        }
+      ],
+      "relatedQuestions": [
+        { "question": "Cách đọc Ngưỡng an toàn và Điểm gãy sau khi đo xong", "targetId": "reading-knee-point" },
+        { "question": "Cách bật Đo thông lượng & Dò điểm nghẽn", "targetId": "throughput-bottleneck-guide" },
+        { "question": "Làm sao kiểm thử hệ thống đang chạy trên localhost hoặc Docker?", "targetId": "target-authorization" }
+      ]
+    },
+    {
+      "id": "http-errors-400-500",
+      "category": "defects-security",
+      "title": "Giải mã lỗi HTTP 400 Bad Request, 422, 429, 5xx & Soft-200",
+      "summary": "Cách Agent phát hiện các lỗi API ngầm khi người dùng thao tác trên trình duyệt và ý nghĩa từng mã lỗi thực tế.",
+      "readingTime": "4 phút đọc",
+      "keywords": ["400", "bad request", "401", "403", "404", "405", "422", "429", "500", "soft error", "xhr", "api lỗi"],
+      "sampleQuestions": [
+        "Tại sao trang web vẫn mở bình thường nhưng Agent báo lỗi HTTP 400 Bad Request?",
+        "Soft-Error 200 OK là gì?",
+        "Khi Agent phát hiện lỗi 422 hoặc 500 ở API ngầm thì xem chi tiết ở đâu?"
+      ],
+      "sections": [
+        {
+          "heading": "Vì sao lỗi API ngầm thường bị bỏ sót?",
+          "body": "Nhiều ứng dụng SPA vẫn tải trang chủ với mã 200 OK, nhưng ngay khi người dùng bấm nút hoặc gõ tìm kiếm, một lời gọi Fetch/XHR chạy ngầm trả về 400 Bad Request hoặc 500 khiến tính năng âm thầm hỏng. Browser Agent lắng nghe toàn bộ tầng mạng để bắt trọn các lỗi này.",
+          "steps": [
+            "HTTP 400 Bad Request: Frontend gửi sai tham số query, thiếu trường JSON bắt buộc, hoặc không mã hóa ký tự đặc biệt trước khi gọi API. Agent ghi lại chính xác URL, payload đã thử và thông báo lỗi gốc từ server.",
+            "HTTP 422 Unprocessable Entity: Dữ liệu đúng cú pháp JSON nhưng vi phạm quy tắc nghiệp vụ backend mà giao diện chưa kiểm tra trước.",
+            "HTTP 401 / 403 & 404 / 405: Liên kết chết, gọi sai phương thức GET/POST hoặc API công khai bị thiếu quyền truy cập.",
+            "HTTP 500 / 502 / 503 / 504: Ngoại lệ chưa bắt được ở server hoặc đứt kết nối database/gateway.",
+            "Soft-Error ẩn trong HTTP 200 OK: Máy chủ trả mã 200 nhưng thân JSON chứa trường báo lỗi (ví dụ success: false hoặc error khác rỗng) hoặc màn hình hiển thị trang 404/Internal Server Error giả."
+          ]
+        },
+        {
+          "heading": "Xem bằng chứng gốc ở đâu?",
+          "body": "Mở mục Phát hiện & Bằng chứng ở khung bên phải, chọn thẻ lỗi tương ứng để xem đầy đủ 3 phần: Các bước tái hiện trên trình duyệt, Bằng chứng Request/Response gốc, và Gợi ý sửa cụ thể.",
+          "inlineLinks": [
+            { "label": "Cách dùng nút Sao chép Fix Prompt để sửa lỗi nhanh", "targetId": "copy-fix-prompt" },
+            { "label": "Cách viết Prompt tập trung thử dữ liệu biên gây lỗi 400", "targetId": "prompt-scoped-testing" }
+          ]
+        }
+      ],
+      "relatedQuestions": [
+        { "question": "Làm sao để Agent chủ động thử nhập dữ liệu lạ xem API có bị 400 Bad Request không?", "targetId": "prompt-scoped-testing" },
+        { "question": "Hiểu và vá các lỗ hổng bảo mật Header, Cookie, CORS, XSS Canary", "targetId": "security-findings-guide" },
+        { "question": "Cách dùng Fix Prompt trong báo cáo để nhờ AI Coding Agent sửa code", "targetId": "copy-fix-prompt" }
+      ]
+    },
+    {
+      "id": "security-findings-guide",
+      "category": "defects-security",
+      "title": "Hiểu & vá các lỗ hổng Header, Cookie, CORS & XSS Canary",
+      "summary": "Giải thích các phát hiện bảo mật không phá hoại mà Browser Agent tự động rà soát trong mọi phiên chạy.",
+      "readingTime": "4 phút đọc",
+      "keywords": ["bảo mật", "security", "csp", "hsts", "cookie", "httponly", "cors", "xss", "sql", "stack trace"],
+      "sampleQuestions": [
+        "Browser Agent kiểm tra những lỗ hổng bảo mật nào?",
+        "Cảnh báo Cookie thiếu HttpOnly hoặc thiếu CSP sửa như thế nào?",
+        "XSS Canary trong báo cáo bảo mật có làm hỏng dữ liệu thật của web không?"
+      ],
+      "sections": [
+        {
+          "heading": "Kiểm tra bảo mật an toàn, không phá hoại dữ liệu",
+          "body": "Agent không chạy tấn công phá hủy hay làm sai lệch cơ sở dữ liệu. Thay vào đó, bộ rà soát thực hiện kiểm tra cấu hình phản hồi thực tế và thử nghiệm chuỗi đánh dấu vô hại (Canary).",
+          "steps": [
+            "Security Headers: Kiểm tra Content-Security-Policy (chống chèn script lạ), Strict-Transport-Security (ép HTTPS), X-Frame-Options (chống clickjacking) và X-Content-Type-Options.",
+            "Cờ bảo vệ Cookie phiên: Phát hiện các cookie xác thực/session bị thiếu HttpOnly, Secure hoặc SameSite.",
+            "Cấu hình CORS nguy hiểm: Cảnh báo khi server phản hồi Access-Control-Allow-Origin: * kết hợp với Allow-Credentials: true.",
+            "Phản chiếu đầu vào (XSS Canary) & Rò rỉ lỗi SQL/Stack Trace: Thử chuỗi định danh vô hại để xem HTML có xuất nguyên bản chưa encode hoặc backend có làm lộ thông báo lỗi SQLSTATE/Traceback ra ngoài không."
+          ]
+        }
+      ],
+      "relatedQuestions": [
+        { "question": "Giải mã các lỗi HTTP 400 Bad Request, 422 và 500", "targetId": "http-errors-400-500" },
+        { "question": "Cách sao chép bằng chứng và Fix Prompt để sửa lỗi nhanh", "targetId": "copy-fix-prompt" },
+        { "question": "Website có tường lửa chống bot thì kiểm thử bảo mật thế nào?", "targetId": "bot-protection-and-captcha" }
+      ]
+    },
+    {
+      "id": "copy-fix-prompt",
+      "category": "defects-security",
+      "title": "Dùng Bằng chứng lỗi & Fix Prompt để sửa code tức thì",
+      "summary": "Khai thác khối bằng chứng tái hiện và nút Sao chép Fix Prompt để giao việc trực tiếp cho lập trình viên hoặc AI Coding Agent.",
+      "readingTime": "2 phút đọc",
+      "keywords": ["fix prompt", "sao chép", "playwright", "bằng chứng", "sửa lỗi", "tái hiện"],
+      "sampleQuestions": [
+        "Nút Sao chép Fix Prompt ở khung bên phải dùng để làm gì?",
+        "Tôi có thể lấy mã Playwright tái hiện lỗi từ LoadSense không?",
+        "Bằng chứng kỹ thuật trong báo cáo gồm những thông tin gì?"
+      ],
+      "sections": [
+        {
+          "heading": "Đóng gói ngữ cảnh lỗi chuẩn xác",
+          "body": "Mỗi phát hiện lỗi đều đi kèm các bước tái hiện thực tế trên trình duyệt, bằng chứng nguyên gốc (status, payload, header, console stack trace) và đoạn hướng dẫn sửa lỗi cụ thể.",
+          "steps": [
+            "Chọn thẻ lỗi hoặc Test Case bị Failed ở khung trái hoặc khung phải.",
+            "Kiểm tra mục Các bước tái hiện và Bằng chứng kỹ thuật để xác nhận nguyên nhân.",
+            "Bấm Sao chép Fix Prompt để copy toàn bộ ngữ cảnh lỗi đã chuẩn hóa, dán vào công cụ lập trình của bạn để vá đúng vị trí.",
+            "Mở tab Mã Playwright để sao chép kịch bản kiểm thử tự động đưa vào repo dự án."
+          ]
+        }
+      ],
+      "relatedQuestions": [
+        { "question": "Làm sao để chạy lại đúng Test Case vừa sửa xong?", "targetId": "edit-and-rerun-cases" },
+        { "question": "Cách so sánh kết quả trước và sau khi vá lỗi", "targetId": "comparing-test-runs" },
+        { "question": "Giải mã lỗi HTTP 400 Bad Request và Soft-Error 200", "targetId": "http-errors-400-500" }
+      ]
+    },
+    {
+      "id": "comparing-test-runs",
+      "category": "history-regression",
+      "title": "Đối chiếu Lịch sử chạy (Baseline vs Current)",
+      "summary": "So sánh số lượng lỗi, lỗ hổng bảo mật và ngưỡng chịu tải giữa hai phiên kiểm thử để chứng minh bản vá hiệu quả.",
+      "readingTime": "2 phút đọc",
+      "keywords": ["lịch sử", "so sánh", "baseline", "current", "đối chiếu", "test runs"],
+      "sampleQuestions": [
+        "Làm sao xem lại các phiên kiểm thử tự hành đã chạy trước đó?",
+        "Cách so sánh hiệu năng và lỗi giữa lần chạy cũ và lần chạy mới?",
+        "Lịch sử chạy có lưu lại ảnh chụp và bằng chứng lỗi không?"
+      ],
+      "sections": [
+        {
+          "heading": "Theo dõi tiến bộ qua từng phiên chạy",
+          "body": "Toàn bộ các phiên Kiểm thử Tự hành và kết quả Đo thông lượng đều được lưu tự động trong mục Lịch sử & Báo cáo.",
+          "steps": [
+            "Vào mục Lịch sử & Báo cáo trên thanh điều hướng bên trái.",
+            "Tìm kiếm theo tên phiên, URL hoặc lọc theo trạng thái hoàn tất.",
+            "Dùng bảng Đối chiếu hiệu năng để chọn Phiên chuẩn (Baseline) và Phiên hiện tại (Current), xem chênh lệch thông lượng, độ trễ p95/p99 và tỷ lệ lỗi.",
+            "Bấm vào bất kỳ phiên Tự kiểm thử nào để mở lại toàn bộ ảnh chụp từng bước, danh sách lỗ hổng và biểu đồ điểm nghẽn."
+          ]
+        }
+      ],
+      "relatedQuestions": [
+        { "question": "Cách xuất báo cáo bằng chứng và số liệu CSV để chia sẻ cho team", "targetId": "exporting-evidence-reports" },
+        { "question": "Quy trình kiểm thử hồi quy trước mỗi đợt phát hành", "targetId": "regression-workflow" },
+        { "question": "Cách đọc Ngưỡng an toàn và Điểm gãy", "targetId": "reading-knee-point" }
+      ]
+    },
+    {
+      "id": "exporting-evidence-reports",
+      "category": "history-regression",
+      "title": "Xuất báo cáo bằng chứng & dữ liệu đo chi tiết",
+      "summary": "Tải xuống tệp CSV số liệu tải theo từng giây hoặc báo cáo JSON/Markdown đầy đủ bằng chứng cho nhóm phát triển.",
+      "readingTime": "2 phút đọc",
+      "keywords": ["xuất báo cáo", "csv", "json", "tải xuống", "chia sẻ", "report"],
+      "sampleQuestions": [
+        "Làm sao xuất kết quả kiểm thử thành file để gửi cho team?",
+        "Dữ liệu CSV tải về chứa những cột chỉ số nào?",
+        "Báo cáo xuất ra có làm lộ token hay mật khẩu cấu hình không?"
+      ],
+      "sections": [
+        {
+          "heading": "Xuất dữ liệu an toàn và đầy đủ",
+          "body": "LoadSense hỗ trợ xuất nhanh cả báo cáo bằng chứng lỗi lẫn chuỗi số liệu đo tải từng giây mà vẫn che giấu các thông tin xác thực nhạy cảm.",
+          "steps": [
+            "Trong chi tiết phiên chạy, bấm Xuất Báo cáo để tải tệp JSON/Markdown gồm toàn bộ UC, bằng chứng lỗi và xếp hạng điểm nghẽn.",
+            "Với các phiên có bật Đo thông lượng & Dò điểm nghẽn, bấm Xuất CSV để lấy chuỗi số liệu throughput, p50, p95, p99 và tỷ lệ lỗi theo từng giây."
+          ]
+        }
+      ],
+      "relatedQuestions": [
+        { "question": "Cách đối chiếu kết quả giữa hai lần chạy", "targetId": "comparing-test-runs" },
+        { "question": "Quy trình kiểm thử hồi quy tự động trước khi deploy", "targetId": "regression-workflow" },
+        { "question": "Sao chép mã Playwright và Fix Prompt từ báo cáo", "targetId": "copy-fix-prompt" }
+      ]
+    },
+    {
+      "id": "regression-workflow",
+      "category": "history-regression",
+      "title": "Quy trình kiểm thử hồi quy trước mỗi lần phát hành",
+      "summary": "Kết hợp Kiểm thử theo Prompt UC và Đo thông lượng thành thói quen kiểm chứng chất lượng trước khi đưa code lên production.",
+      "readingTime": "3 phút đọc",
+      "keywords": ["hồi quy", "regression", "deploy", "staging", "quy trình", "qa"],
+      "sampleQuestions": [
+        "Nên dùng LoadSense vào giai đoạn nào trong quy trình phát triển phần mềm?",
+        "Cách kết hợp kiểm thử chức năng và đo điểm nghẽn trước khi release?",
+        "Làm sao đảm bảo bản cập nhật mới không làm chậm API cũ?"
+      ],
+      "sections": [
+        {
+          "heading": "Chu trình 3 bước gọn nhẹ trước giờ phát hành",
+          "body": "Thay vì chạy kiểm thử rời rạc ở nhiều công cụ khác nhau, bạn có thể gói gọn vào một phiên Kiểm thử Tự hành duy nhất trên môi trường staging.",
+          "steps": [
+            "Bước 1: Dán URL staging và viết Prompt khoanh vùng các UC vừa thay đổi trong đợt phát hành.",
+            "Bước 2: Bật Đo thông lượng & Dò điểm nghẽn ở mức Tiêu chuẩn để bảo đảm các API thuộc UC đó không bị tụt ngưỡng chịu tải.",
+            "Bước 3: Kiểm tra không có lỗi HTTP 4xx/5xx hay lỗ hổng mức High/Critical mới, sau đó đối chiếu với phiên Baseline trước đó trong Lịch sử & Báo cáo."
+          ]
+        }
+      ],
+      "relatedQuestions": [
+        { "question": "Cách viết Prompt khoanh vùng đúng Use Case", "targetId": "prompt-scoped-testing" },
+        { "question": "Đối chiếu Lịch sử chạy Baseline vs Current", "targetId": "comparing-test-runs" },
+        { "question": "Cách bật và đọc kết quả Đo thông lượng & Dò điểm nghẽn", "targetId": "throughput-bottleneck-guide" }
+      ]
+    },
+    {
+      "id": "bot-protection-and-captcha",
+      "category": "troubleshooting",
+      "title": "Xử lý khi website đích có CAPTCHA hoặc chặn Bot/WAF",
+      "summary": "Nhận biết dấu hiệu bị Cloudflare, CAPTCHA hoặc WAF chặn và cách kiểm thử đúng trên môi trường staging.",
+      "readingTime": "2 phút đọc",
+      "keywords": ["captcha", "cloudflare", "waf", "chặn bot", "403", "turnstile", "anti-bot"],
+      "sampleQuestions": [
+        "Tại sao Agent chụp màn hình thấy trang Verify you are human hoặc Cloudflare?",
+        "LoadSense có tự giải CAPTCHA giúp tôi không?",
+        "Làm sao test được website đang bật tường lửa chống bot?"
+      ],
+      "sections": [
+        {
+          "heading": "Nguyên tắc minh bạch khi gặp cổng chống bot",
+          "body": "LoadSense tuyệt đối không cố gắng vượt qua CAPTCHA hay cơ chế chống bot của bên thứ ba. Khi gặp HTTP 403 từ WAF hoặc trang xác minh người dùng, Agent sẽ dừng nhánh đó và ghi rõ nguyên nhân trên ảnh chụp màn hình.",
+          "steps": [
+            "Kiểm thử trực tiếp trên môi trường Staging/QA nội bộ nơi đã tắt CAPTCHA cho dải IP nội bộ.",
+            "Nếu test trên hệ thống của chính bạn, cấp quyền cho User-Agent hoặc IP máy chủ LoadSense trong cấu hình WAF.",
+            "Đảm bảo tên miền nằm trong danh sách được phép của hệ thống."
+          ]
+        }
+      ],
+      "relatedQuestions": [
+        { "question": "Quyền kiểm thử URL & Kiểm thử Localhost / Docker", "targetId": "target-authorization" },
+        { "question": "Trang web yêu cầu đăng nhập mới vào được bên trong thì test thế nào?", "targetId": "testing-authenticated-pages" },
+        { "question": "Giải mã lỗi HTTP 401, 403 và 429 trong báo cáo", "targetId": "http-errors-400-500" }
+      ]
+    },
+    {
+      "id": "testing-authenticated-pages",
+      "category": "troubleshooting",
+      "title": "Kiểm thử ứng dụng yêu cầu đăng nhập trước",
+      "summary": "Cách mô tả luồng đăng nhập trong Prompt để Agent điền biểu mẫu và kiểm thử các chức năng phía sau cổng xác thực.",
+      "readingTime": "2 phút đọc",
+      "keywords": ["đăng nhập", "auth", "login", "tài khoản thử", "phía sau login", "session"],
+      "sampleQuestions": [
+        "Trang web của tôi phải đăng nhập mới thấy bảng điều khiển thì test thế nào?",
+        "Tôi có nên đưa mật khẩu tài khoản thật vào Prompt không?",
+        "Làm sao để Agent tự điền form đăng nhập rồi test tiếp các trang bên trong?"
+      ],
+      "sections": [
+        {
+          "heading": "Khuyến nghị sử dụng tài khoản kiểm thử chuyên biệt",
+          "body": "Bạn có thể hướng dẫn Agent thực hiện bước đăng nhập trong ô Phạm vi Use Case bằng tài khoản demo/staging (tuyệt đối không dùng tài khoản quản trị thật hoặc mật khẩu cá nhân).",
+          "steps": [
+            "Tạo một tài khoản test giới hạn quyền riêng trên môi trường staging của bạn.",
+            "Ghi rõ trong Prompt: đi tới trang đăng nhập, điền tài khoản test, sau đó kiểm thử các chức năng bên trong.",
+            "Sau khi hoàn tất, thu hồi hoặc đổi mật khẩu tài khoản test nếu chạy trên môi trường chia sẻ."
+          ],
+          "promptSample": "Mở trang /login, đăng nhập với username demo_qa@example.com và mật khẩu DemoPass123, sau đó kiểm thử chức năng tìm kiếm đơn hàng và tạo phiếu mới."
+        }
+      ],
+      "relatedQuestions": [
+        { "question": "Cách viết Prompt khoanh vùng đúng Use Case", "targetId": "prompt-scoped-testing" },
+        { "question": "Cảnh báo Cookie phiên thiếu HttpOnly/Secure là gì?", "targetId": "security-findings-guide" },
+        { "question": "Hệ thống xử lý thế nào khi chưa cấu hình API key AI?", "targetId": "llm-api-key-and-offline-mode" }
+      ]
+    },
+    {
+      "id": "llm-api-key-and-offline-mode",
+      "category": "troubleshooting",
+      "title": "Chạy hệ thống khi có hoặc chưa có khóa API LLM",
+      "summary": "Những tính năng nào hoạt động 100% độc lập không cần API key bên ngoài và những phần nào được tăng cường khi cấu hình LLM.",
+      "readingTime": "2 phút đọc",
+      "keywords": ["api key", "nvidia", "llm", "offline", "chưa cấu hình", "ai service", "chatbot"],
+      "sampleQuestions": [
+        "Nếu tôi chưa có NVIDIA_API_KEY hay LLM_API_KEY thì LoadSense có chạy được không?",
+        "Browser Agent và Đo điểm nghẽn có phụ thuộc vào LLM đám mây không?",
+        "Trợ lý Tài liệu AI hoạt động thế nào khi không có khóa API?"
+      ],
+      "sections": [
+        {
+          "heading": "Hoạt động bền bỉ ngay cả ở chế độ không khóa LLM",
+          "body": "Kiến trúc mới tách bạch phần thực thi trình duyệt thật/đo tải (luôn chạy cục bộ 100%) khỏi phần tổng hợp ngôn ngữ tự nhiên tùy chọn:",
+          "steps": [
+            "Không cần khóa LLM vẫn chạy đầy đủ: Browser Agent Chromium thật, bắt lỗi 6 nhóm/32 quy tắc (HTTP 400..5xx, Soft-200, Security Headers, Cookies, XSS Canary, Dead Click), lọc UC theo từ khóa Prompt, Đo thông lượng & Dò điểm nghẽn, Tìm kiếm Trung tâm Hỗ trợ và Trợ lý Tài liệu trích xuất trực tiếp.",
+            "Khi cấu hình LLM_API_KEY hoặc NVIDIA_API_KEY trong tệp .env: mở khóa thêm khả năng lập kế hoạch UC ngữ nghĩa sâu từ Prompt phức tạp, giải thích nguyên nhân chuyên sâu và tổng hợp câu trả lời hội thoại tự nhiên trong Trợ lý Tài liệu AI."
+          ]
+        }
+      ],
+      "relatedQuestions": [
+        { "question": "Chạy bài tự kiểm thử đầu tiên chỉ với URL", "targetId": "quickstart-first-run" },
+        { "question": "Quyền kiểm thử URL & Kiểm thử Localhost / Docker", "targetId": "target-authorization" },
+        { "question": "Cách dùng Bộ mẫu Prompt thực chiến", "targetId": "prompt-templates" }
+      ]
+    },
+    {
+      "id": "project-agent-quickstart",
+      "category": "projects-agent",
+      "title": "Khởi tạo Project với AI Agent Chat & nút (+) Đính kèm GitHub/Docs",
+      "summary": "Quy trình làm việc theo Dự án chuẩn TestSprite: dán URL mục tiêu, đính kèm GitHub Repo (Public hoặc Private PAT) và tài liệu PRD để AI hiểu sâu ứng dụng.",
+      "readingTime": "3 phút đọc",
+      "keywords": ["project", "du an", "agent chat", "github", "pat", "private repo", "prd", "openapi", "testsprite", "dinh kem"],
+      "sampleQuestions": [
+        "Tạo Project mới và gắn GitHub Repo như thế nào?",
+        "Làm sao để AI Agent đọc tài liệu PRD hoặc OpenAPI trước khi test?",
+        "Tôi dùng GitHub Private Repo thì nhập PAT ở đâu?"
+      ],
+      "sections": [
+        {
+          "heading": "4 bước vận hành Project chuẩn TestSprite",
+          "body": "Thay vì chỉ dán 1 URL rời rạc, mỗi Project gom đầy đủ ngữ cảnh mã nguồn, tài liệu và lịch sử các lần chạy.",
+          "steps": [
+            "Bấm nút + Dự án mới ở đầu thanh điều hướng trái để mở màn hình Khởi tạo hội thoại (dán URL đích, mô tả luồng và đính kèm GitHub Repo/Private PAT, PRD/OpenAPI, tài khoản RBAC).",
+            "Workspace của Project mở ra ở tab Thiết lập & Nguồn cùng khung chat Project Agent bên trái. Bấm Xác nhận & Khám phá ngay (hoặc gõ /plan) để Agent quét đa tầng Chromium và tổng hợp Code Summary.",
+            "Rà soát ghi chú ở tab Khám phá & Ghi chú và bộ đề xuất ở tab Đề xuất Kế hoạch (bỏ tick các case không cần thiết, chỉnh sửa Form hoặc nhắn để Agent tinh chỉnh).",
+            "Bấm Chỉ lưu (đưa vào tab Test Cases) hoặc Áp dụng & Chạy để thực thi trên Chromium Pool, sau đó xem kết quả ở Test Runs và Insights."
+          ]
+        }
+      ],
+      "relatedQuestions": [
+        { "question": "Cấu hình phân quyền RBAC & Tài khoản kiểm thử qua Secret Card ra sao?", "targetId": "rbac-secret-card" },
+        { "question": "Cách dùng chat để thêm/bớt Test Case trên Plan Diff Card?", "targetId": "dynamic-plan-diff" },
+        { "question": "Đọc Báo cáo AI Chuyên sâu & Master Fix Prompt thế nào?", "targetId": "ai-executive-report" }
+      ]
+    },
+    {
+      "id": "rbac-secret-card",
+      "category": "projects-agent",
+      "title": "Cấu hình Phân quyền RBAC & Tài khoản Kiểm thử qua Secret Card",
+      "summary": "Hướng dẫn khai báo nhiều vai trò (Admin, User, Guest) bằng thẻ bảo mật Secret Card để Agent tự đăng nhập, giữ phiên và kiểm thử vi phạm phân quyền.",
+      "readingTime": "3 phút đọc",
+      "keywords": ["rbac", "phan quyen", "secret card", "role", "admin", "user", "tai khoan test", "aes-gcm", "session"],
+      "sampleQuestions": [
+        "Hệ thống có nhiều vai trò Admin và User thì cấu hình kiểm thử thế nào?",
+        "Mật khẩu hoặc GitHub PAT gửi trong Secret Card có an toàn không?",
+        "Agent kiểm thử phân quyền RBAC bằng cách nào?"
+      ],
+      "sections": [
+        {
+          "heading": "Bảo mật tuyệt đối với Secret Card",
+          "body": "Thông tin đăng nhập test và GitHub PAT không bao giờ bị in ra lịch sử chat hoặc trả về API dưới dạng văn bản thuần.",
+          "steps": [
+            "Khi Agent gửi Thẻ Câu hỏi Làm rõ về đăng nhập/phân quyền (hoặc khi bạn bấm nút + -> Tài khoản RBAC), hãy nhập tên vai trò (ví dụ: admin, member), đường dẫn trang đăng nhập, tên tài khoản và mật khẩu.",
+            "Backend mã hóa thông tin này bằng AES-256-GCM trước khi lưu cơ sở dữ liệu; nhật ký hội thoại chỉ hiển thị nhãn đã che giấu.",
+            "Khi chạy kiểm thử, Chromium Pool sẽ đăng nhập 1 lần cho mỗi vai trò, lưu storageState và dùng phiên đó để kiểm tra cả quyền truy cập hợp lệ lẫn các trường hợp chặn truy cập trái phép."
+          ]
+        }
+      ],
+      "relatedQuestions": [
+        { "question": "Khởi tạo Project với GitHub/Docs như thế nào?", "targetId": "project-agent-quickstart" },
+        { "question": "Cách tinh chỉnh Kế hoạch Test Case động bằng hội thoại?", "targetId": "dynamic-plan-diff" }
+      ]
+    },
+    {
+      "id": "dynamic-plan-diff",
+      "category": "projects-agent",
+      "title": "Duyệt Plan Diff Card & Chat Tinh chỉnh Kế hoạch Test Case Động",
+      "summary": "Thay vì bị giới hạn quy mô cứng, AI tự đề xuất bộ Test Case khớp độ lớn ứng dụng và cho phép bạn chat để thêm, bớt hoặc sửa trước khi chạy.",
+      "readingTime": "2 phút đọc",
+      "keywords": ["plan diff", "diff card", "test plan", "them test case", "apply and run", "apply only", "tinh chinh", "ke hoach dong"],
+      "sampleQuestions": [
+        "Làm sao yêu cầu AI thêm test case phân quyền hoặc edge case trước khi chạy?",
+        "Sự khác biệt giữa Chỉ lưu Kế hoạch (Apply Only) và Áp dụng & Chạy (Apply & Run) là gì?",
+        "Tôi có thể bật Đo thông lượng & Dò điểm nghẽn ngay trên Plan Diff Card không?"
+      ],
+      "sections": [
+        {
+          "heading": "Tinh chỉnh kế hoạch bằng ngôn ngữ tự nhiên",
+          "body": "Sau khi Agent hoàn tất bước Khám phá (Exploration Notes), hệ thống xuất Normalized Spec kèm Thẻ Plan Diff Card hiển thị rõ số test case thêm mới (+), chỉnh sửa (~) hoặc loại bỏ (-).",
+          "steps": [
+            "Nhắn trực tiếp vào khung chat Project Agent, ví dụ: 'Thêm 3 test case kiểm tra người dùng thường không vào được trang /admin' hoặc 'Bỏ nhóm kiểm tra trang Giới thiệu'.",
+            "Kiểm tra Diff Card cập nhật tức thì trong luồng chat hoặc mở tab Kế hoạch Kiểm thử để tích chọn/chỉnh sửa Form hoặc YAML.",
+            "Nếu muốn đo tải song song, gạt bật tùy chọn Đo thông lượng & Dò điểm nghẽn ngay trong Plan Diff Card.",
+            "Bấm Lưu kế hoạch (Apply Only) để lưu lại hoặc Áp dụng & Chạy (Apply & Run) để thực thi ngay."
+          ]
+        }
+      ],
+      "relatedQuestions": [
+        { "question": "Đọc Báo cáo AI Chuyên sâu & Master Fix Prompt thế nào?", "targetId": "ai-executive-report" },
+        { "question": "Làm sao để Agent chạy lại riêng các Test Case đang lỗi?", "targetId": "ai-executive-report" }
+      ]
+    },
+    {
+      "id": "ai-executive-report",
+      "category": "projects-agent",
+      "title": "Đọc Báo cáo AI Chuyên sâu, Cụm Nguyên nhân gốc & Master Fix Prompt",
+      "summary": "Cách tận dụng mô hình AI 550B tổng hợp kết quả toàn phiên chạy thành Điểm chất lượng, Cụm nguyên nhân gốc (Root-Cause Clusters) và Failure Triage.",
+      "readingTime": "3 phút đọc",
+      "keywords": ["bao cao ai", "ai report", "root cause", "cluster", "failure triage", "master fix prompt", "quality score", "app bug", "test script"],
+      "sampleQuestions": [
+        "Cụm Nguyên nhân gốc (Root-Cause Clusters) trong Báo cáo AI có ý nghĩa gì?",
+        "Agent phân loại App Bug và Test Script cần chỉnh khác nhau ra sao?",
+        "Làm sao chạy lại riêng các Test Case thất bại ngay trong khung chat?"
+      ],
+      "sections": [
+        {
+          "heading": "Từ bằng chứng thô đến bản tổng hợp kỹ thuật có thể hành động",
+          "body": "Ngay khi phiên chạy hoàn tất, AI tự động gom các lỗi trùng lặp thành từng Cụm Nguyên nhân gốc, đánh dấu trạng thái sẵn sàng phát hành (READY / NEEDS_FIX / BLOCKED) và xuất Master Fix Prompt ưu tiên.",
+          "steps": [
+            "Mở tab Báo cáo AI để xem Điểm chất lượng (/100), Biểu đồ Phân bổ Đạt/Lỗi, Tóm tắt Điều hành AI và Ma trận Độ phủ theo từng Use Case & Role.",
+            "Mở từng Cụm Nguyên nhân gốc để xem nguyên nhân kỹ thuật, danh sách Test Case bị ảnh hưởng và chép Fix Prompt riêng.",
+            "Trong khung chat Project Agent, bạn có thể hỏi: 'Phân loại lỗi vừa rồi xem lỗi nào là bug thật ở app' hoặc bấm nút Chạy lại các case lỗi trên thẻ Run Triage."
+          ]
+        }
+      ],
+      "relatedQuestions": [
+        { "question": "Duyệt Plan Diff Card & Chat Tinh chỉnh Kế hoạch Test Case Động", "targetId": "dynamic-plan-diff" },
+        { "question": "Dùng Bằng chứng lỗi & Fix Prompt để sửa code tức thì", "targetId": "fix-prompt-workflow" }
+      ]
+    }
+  ]
+}

@@ -8,5 +8,6 @@ import java.util.UUID;
 
 public interface TestSuiteRepository extends JpaRepository<TestSuite, UUID> {
     List<TestSuite> findByUserIdOrderByUpdatedAtDesc(UUID userId);
+    List<TestSuite> findByProjectIdAndUserIdOrderByUpdatedAtDesc(UUID projectId, UUID userId);
     Optional<TestSuite> findByIdAndUserId(UUID id, UUID userId);
 }

@@ -1,6 +1,7 @@
 package com.loadsense.core.config;
 
 import com.loadsense.core.repository.TestExecutionRepository;
+import com.loadsense.core.repository.TestSuiteRepository;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.messaging.*;
@@ -16,9 +17,11 @@ import java.util.*;
 public class WebSocketConfig implements WebSocketMessageBrokerConfigurer {
     private final JwtDecoder jwt;
     private final TestExecutionRepository executions;
+    private final TestSuiteRepository suites;
     private final String[] origins;
-    public WebSocketConfig(JwtDecoder jwt,TestExecutionRepository executions,@Value("${loadsense.allowed-origins}") String[] origins) {
-        this.jwt=jwt; this.executions=executions; this.origins=origins;
+    public WebSocketConfig(JwtDecoder jwt, TestExecutionRepository executions, TestSuiteRepository suites,
+                           @Value("${loadsense.allowed-origins}") String[] origins) {
+        this.jwt=jwt; this.executions=executions; this.suites=suites; this.origins=origins;
     }
     @Override public void registerStompEndpoints(StompEndpointRegistry registry) {
         registry.addEndpoint("/ws").setAllowedOrigins(origins);
@@ -27,7 +30,7 @@ public class WebSocketConfig implements WebSocketMessageBrokerConfigurer {
         registry.enableSimpleBroker("/queue"); registry.setUserDestinationPrefix("/user");
     }
     @Override public void configureWebSocketTransport(WebSocketTransportRegistration registry) {
-        registry.setMessageSizeLimit(16384).setSendBufferSizeLimit(262144).setSendTimeLimit(10000);
+        registry.setMessageSizeLimit(262144).setSendBufferSizeLimit(2097152).setSendTimeLimit(15000);
     }
     @Override public void configureClientInboundChannel(ChannelRegistration registration) {
         registration.interceptors(new ChannelInterceptor() {
@@ -42,10 +45,18 @@ public class WebSocketConfig implements WebSocketMessageBrokerConfigurer {
                 } else if(command==StompCommand.SUBSCRIBE) {
                     if(!(accessor.getUser() instanceof JwtAuthenticationToken token)) throw new MessagingException("Authentication required");
                     jwt.decode(token.getToken().getTokenValue());
-                    String destination=accessor.getDestination(), prefix="/user/queue/executions/";
-                    if(destination==null || !destination.startsWith(prefix)) throw new MessagingException("Subscription denied");
-                    UUID id=UUID.fromString(destination.substring(prefix.length()));
-                    if(executions.findByIdAndUserId(id,UUID.fromString(token.getName())).isEmpty()) throw new MessagingException("Subscription denied");
+                    String destination=accessor.getDestination();
+                    String execPrefix="/user/queue/executions/";
+                    String suitePrefix="/user/queue/suites/";
+                    if(destination!=null && destination.startsWith(execPrefix)) {
+                        UUID id=UUID.fromString(destination.substring(execPrefix.length()));
+                        if(executions.findByIdAndUserId(id,UUID.fromString(token.getName())).isEmpty()) throw new MessagingException("Subscription denied");
+                    } else if(destination!=null && destination.startsWith(suitePrefix)) {
+                        UUID id=UUID.fromString(destination.substring(suitePrefix.length()));
+                        if(suites.findByIdAndUserId(id,UUID.fromString(token.getName())).isEmpty()) throw new MessagingException("Subscription denied");
+                    } else {
+                        throw new MessagingException("Subscription denied");
+                    }
                 } else if(command==StompCommand.SEND) throw new MessagingException("Client SEND is disabled");
                 return message;
             }

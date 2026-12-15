@@ -1,8 +1,13 @@
 const BASE = import.meta.env.VITE_API_BASE_URL || ''
+
 export async function api(path, { token, method = 'GET', body, raw = false, signal } = {}) {
   const response = await fetch(`${BASE}/api${path}`, {
-    method, signal,
-    headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}), ...(body ? { 'Content-Type': 'application/json' } : {}) },
+    method,
+    signal,
+    headers: {
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      ...(body ? { 'Content-Type': 'application/json' } : {}),
+    },
     ...(body ? { body: JSON.stringify(body) } : {}),
   })
   if (!response.ok) {
@@ -14,13 +19,27 @@ export async function api(path, { token, method = 'GET', body, raw = false, sign
   if (response.status === 204) return null
   return raw ? response.text() : response.json()
 }
+
 export function websocketUrl() {
   const base = new URL(BASE || window.location.origin)
   base.protocol = base.protocol === 'https:' ? 'wss:' : 'ws:'
   base.pathname = '/ws'
   return base.toString()
 }
-export const terminal = (status) => ['COMPLETED', 'STOPPED', 'FAILED'].includes(status)
-export const statusLabels = { PENDING: 'Đang chờ', RUNNING: 'Đang chạy', COMPLETED: 'Hoàn thành', STOPPED: 'Đã dừng', FAILED: 'Thất bại' }
+
+export const terminal = status => ['COMPLETED', 'STOPPED', 'FAILED'].includes(status)
+export const suiteRunning = runStatus => ['RUNNING_BROWSER', 'RUNNING_LOAD_PROBE'].includes(runStatus)
+
+export const statusLabels = {
+  PENDING: 'Đang chờ',
+  RUNNING: 'Đang chạy',
+  RUNNING_BROWSER: 'Đang duyệt trình duyệt',
+  RUNNING_LOAD_PROBE: 'Đang đo điểm nghẽn',
+  COMPLETED: 'Hoàn thành',
+  STOPPED: 'Đã dừng',
+  FAILED: 'Thất bại',
+  IDLE: 'Sẵn sàng',
+}
+
 export const number = (value, digits = 0) => new Intl.NumberFormat('vi-VN', { maximumFractionDigits: digits }).format(value || 0)
-export const date = (value) => value ? new Date(value).toLocaleString('vi-VN') : '—'
+export const date = value => (value ? new Date(value).toLocaleString('vi-VN') : '—')

@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { compareExecutions, parseAiAnalysis } from './reportModel.js'
+import { compareExecutions, parseAiAnalysis, summarizeFindings } from './reportModel.js'
 
 test('reads structured findings and preserves actionable evidence', () => {
   const result = parseAiAnalysis(JSON.stringify({ summary: 'Có lỗi', bottlenecks: ['HTTP 429: 4'], recommendations: ['Giảm RPS'], findings: [{ kind: 'observation', title: 'Lỗi tăng', evidence: '2 trên 10 request', meaning: 'Cần xem lại', nextStep: 'Kiểm tra mã lỗi' }], limitations: ['Chưa có log'], healthScore: 88, healthGrade: 'B', capacitySummary: 'An toàn ở 50 req/s' }))
@@ -37,4 +37,15 @@ test('compares baseline and current execution metrics cleanly', () => {
   assert.equal(delta.p99DeltaMs, -50)
   assert.equal(delta.errorRateDelta, -4)
   assert.equal(delta.requestsDelta, 200)
+})
+
+test('summarizes autonomous findings counts by severity', () => {
+  const summary = summarizeFindings([
+    { severity: 'CRITICAL' },
+    { severity: 'HIGH' },
+    { severity: 'HIGH' },
+    { severity: 'MEDIUM' },
+    { severity: 'LOW' },
+  ])
+  assert.deepEqual(summary, { total: 5, critical: 1, high: 2, medium: 1, low: 1 })
 })

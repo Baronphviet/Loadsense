@@ -11,3 +11,5 @@ spring:
 loadsense:
   allowed-target-hosts: localhost,127.0.0.1
   max-active-executions: 2
+  ai-service-url: ""
+  ai-service-token: ""
