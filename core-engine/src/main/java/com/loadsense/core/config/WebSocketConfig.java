@@ -30,7 +30,7 @@ public class WebSocketConfig implements WebSocketMessageBrokerConfigurer {
         registry.enableSimpleBroker("/queue"); registry.setUserDestinationPrefix("/user");
     }
     @Override public void configureWebSocketTransport(WebSocketTransportRegistration registry) {
-        registry.setMessageSizeLimit(262144).setSendBufferSizeLimit(2097152).setSendTimeLimit(15000);
+        registry.setMessageSizeLimit(1048576).setSendBufferSizeLimit(10 * 1024 * 1024).setSendTimeLimit(30000);
     }
     @Override public void configureClientInboundChannel(ChannelRegistration registration) {
         registration.interceptors(new ChannelInterceptor() {

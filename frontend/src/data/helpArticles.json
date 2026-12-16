@@ -109,23 +109,23 @@
     {
       "id": "understanding-workspace",
       "category": "quickstart",
-      "title": "Làm chủ không gian làm việc 3 khung kiểu Studio",
-      "summary": "Giải thích vai trò của từng khung trên màn hình Kiểm thử Tự hành để bạn đọc kết quả nhanh nhất.",
+      "title": "Làm chủ phân cấp Sidebar, Khung Agent & Tài liệu Cố định",
+      "summary": "Hiểu rõ phân cấp Workspace, cách Khung Tài liệu Cố định đi cùng Agent Chat và không gian xem kết quả 3 khung.",
       "readingTime": "2 phút đọc",
-      "keywords": ["giao diện", "3 khung", "workspace", "màn hình trực tiếp", "studio", "bản đồ luồng"],
+      "keywords": ["giao diện", "3 khung", "workspace", "tài liệu cố định", "studio", "bản đồ luồng", "sidebar", "test runs"],
       "sampleQuestions": [
-        "Các cột bên trái, giữa và phải trên màn hình Kiểm thử Tự hành dùng để làm gì?",
-        "Làm sao để xem lại ảnh chụp màn hình từng bước của Agent?",
-        "Khác biệt giữa chế độ Màn hình trực tiếp và Bản đồ luồng là gì?"
+        "Thanh điều hướng bên trái và khung bên phải khác nhau thế nào?",
+        "Làm sao để vừa đọc tài liệu hướng dẫn vừa hỏi Test Agent?",
+        "Cách xem lại ảnh chụp màn hình từng bước khi mở Test Runs?"
       ],
       "sections": [
         {
-          "heading": "Cấu trúc 3 khung trực quan",
-          "body": "Màn hình được chia thành 3 vùng song song giúp bạn vừa quan sát hành vi trình duyệt vừa đọc bằng chứng kỹ thuật mà không cần mở nhiều tab.",
+          "heading": "Phân cấp giao diện chuẩn TestSprite",
+          "body": "Không gian làm việc tách bạch rõ giữa điều hướng tài nguyên ở Sidebar trái, hội thoại với Agent ở cột trái, và Khung Tài liệu / Thiết lập / Kết quả cố định ở cột phải.",
           "steps": [
-            "Khung Trái (Danh sách Use Case & Test Case): Hiển thị các kịch bản đang được Agent thực thi tuần tự. Có thể lọc nhanh theo Đạt, Thất bại hoặc Có lỗ hổng.",
-            "Khung Giữa (Sân khấu Thực thi): Chuyển đổi linh hoạt giữa Màn hình Browser Trực tiếp (ảnh chụp thật kèm khung đánh dấu phần tử vừa bấm), Bản đồ Luồng trang (cây đường đi) và Đồ thị Thông lượng & Điểm gãy.",
-            "Khung Phải (Bảng Bằng chứng & Điểm nghẽn): Trình bày từng lỗi cụ thể kèm bước tái hiện, dữ liệu HTTP/Header gốc, mã Playwright và nút sao chép Fix Prompt."
+            "Sidebar cấp Workspace: Bắt đầu (4 bước tiến độ), Tổng quan, Tất cả Dự án, Lịch sử Chạy, Cài đặt, cụm Dự án gần đây (+ Dự án mới) và Tài liệu ở chân trang.",
+            "Trong Project Workspace: Sidebar chỉ hiển thị 4 tài nguyên chính (Nguồn ngữ cảnh Sources, Test Cases, Test Runs, Insights), Phiên Agent và Tiến độ Bắt đầu. Khi bấm bất kỳ tài nguyên nào, tab mới mở ngay trong khung bên phải mà không làm mất cuộc trò chuyện với Agent.",
+            "Khung cố định bên phải: luôn ghim sẵn 4 tab lõi là Tài liệu, Thiết lập, Khám phá và Kế hoạch — kèm nút Mở rộng toàn màn hình khi xem Replay 3 khung, Bản đồ luồng hoặc Đồ thị Thông lượng."
           ]
         }
       ],
@@ -613,24 +613,24 @@
     {
       "id": "project-agent-quickstart",
       "category": "projects-agent",
-      "title": "Khởi tạo Project với AI Agent Chat & nút (+) Đính kèm GitHub/Docs",
-      "summary": "Quy trình làm việc theo Dự án chuẩn TestSprite: dán URL mục tiêu, đính kèm GitHub Repo (Public hoặc Private PAT) và tài liệu PRD để AI hiểu sâu ứng dụng.",
+      "title": "Bắt đầu Dự án Mới với AI Agent & Khung Tài liệu Cố định",
+      "summary": "Quy trình Agent-first chuẩn TestSprite: trò chuyện tìm hiểu trước ở chế độ Bản nháp (Draft) song song với Khung Tài liệu Cố định, sau đó mới tạo dự án, khám phá và chạy test.",
       "readingTime": "3 phút đọc",
-      "keywords": ["project", "du an", "agent chat", "github", "pat", "private repo", "prd", "openapi", "testsprite", "dinh kem"],
+      "keywords": ["project", "du an", "agent chat", "draft", "tai lieu co dinh", "github", "pat", "prd", "openapi", "testsprite", "dinh kem"],
       "sampleQuestions": [
-        "Tạo Project mới và gắn GitHub Repo như thế nào?",
-        "Làm sao để AI Agent đọc tài liệu PRD hoặc OpenAPI trước khi test?",
-        "Tôi dùng GitHub Private Repo thì nhập PAT ở đâu?"
+        "Tạo Project mới có cần điền hết form ngay từ đầu không?",
+        "Làm sao để vừa đọc tài liệu hướng dẫn vừa hỏi Agent trước khi chạy test?",
+        "Đính kèm PRD, GitHub Repo và tài khoản RBAC qua nút + ở đâu?"
       ],
       "sections": [
         {
           "heading": "4 bước vận hành Project chuẩn TestSprite",
-          "body": "Thay vì chỉ dán 1 URL rời rạc, mỗi Project gom đầy đủ ngữ cảnh mã nguồn, tài liệu và lịch sử các lần chạy.",
+          "body": "Khi bấm + Dự án mới, bạn không phải điền form cấu hình rườm rà mà đi thẳng vào khung trò chuyện cùng Agent đặt cạnh Khung Tài liệu Cố định.",
           "steps": [
-            "Bấm nút + Dự án mới ở đầu thanh điều hướng trái để mở màn hình Khởi tạo hội thoại (dán URL đích, mô tả luồng và đính kèm GitHub Repo/Private PAT, PRD/OpenAPI, tài khoản RBAC).",
-            "Workspace của Project mở ra ở tab Thiết lập & Nguồn cùng khung chat Project Agent bên trái. Bấm Xác nhận & Khám phá ngay (hoặc gõ /plan) để Agent quét đa tầng Chromium và tổng hợp Code Summary.",
-            "Rà soát ghi chú ở tab Khám phá & Ghi chú và bộ đề xuất ở tab Đề xuất Kế hoạch (bỏ tick các case không cần thiết, chỉnh sửa Form hoặc nhắn để Agent tinh chỉnh).",
-            "Bấm Chỉ lưu (đưa vào tab Test Cases) hoặc Áp dụng & Chạy để thực thi trên Chromium Pool, sau đó xem kết quả ở Test Runs và Insights."
+            "Bước 1 — Hỏi đáp & Khởi tạo Bản nháp (Draft): Nhắn câu hỏi người mới (chưa cần URL) hoặc dán URL ứng dụng vào ô chat duy nhất. Có thể bấm nút + để đính kèm PRD/OpenAPI, GitHub Repo/Private PAT, hoặc tài khoản RBAC; bấm / để dùng lệnh nhanh.",
+            "Bước 2 — Xem Tài liệu & Xác nhận Thiết lập: Vừa đọc hướng dẫn theo giai đoạn ở tab Tài liệu cố định (hoặc bấm Hỏi Agent về mục này), vừa rà soát tab Thiết lập rồi bấm Tạo Dự án & Khám phá.",
+            "Bước 3 — Khám phá & Duyệt Kế hoạch: Agent quét trình duyệt ở tab Khám phá và đề xuất Test Case ở tab Kế hoạch (+N). Bạn có thể chat hỏi từng dòng assertion, bỏ chọn, sửa hoặc bấm Chỉ lưu / Áp dụng & Chạy.",
+            "Bước 4 — Chạy & Xem kết quả cạnh Chat: Bấm Sources, Test Cases, Test Runs hoặc Insights trên Sidebar để mở ngay trong khung bên phải song song với Agent Chat."
           ]
         }
       ],

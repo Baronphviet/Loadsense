@@ -108,7 +108,9 @@ export default function FindingEvidencePanel({ findings = [], onCopyFixPrompt, s
                       <div className="evidence-block">
                         <span className="block-label">Các bước tái hiện thực tế</span>
                         <ol className="repro-list">
-                          {f.reproductionSteps.map((step, i) => <li key={i}>{step}</li>)}
+                          {f.reproductionSteps.map((step, i) => (
+                            <li key={i}>{String(step || '').replace(/^\s*\d+\.\s*/, '')}</li>
+                          ))}
                         </ol>
                       </div>
                     )}

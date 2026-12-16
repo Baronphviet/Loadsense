@@ -234,6 +234,7 @@ def synthesize_ai_run_report(
         instruction = (
             "Bạn là Principal QA Architect viết Báo cáo Điều hành Kiểm thử bằng tiếng Việt SÚC TÍCH, rõ ràng dựa 100% trên bằng chứng thực tế. "
             "Không tự bịa số liệu mới khác với totals/passRate được cung cấp. Giữ toàn bộ JSON thật gọn (tối đa ~700 từ, luôn escape newline \\n trong chuỗi). "
+            "Nếu failedCases == 0 và không có cluster mức CRITICAL hoặc HIGH, bắt buộc đặt releaseReadiness là 'READY'. "
             "Hãy: 1) executiveSummary (2-3 câu ngắn nêu mức sẵn sàng, điểm đạt và rủi ro chính); "
             "2) releaseReadiness ('READY', 'NEEDS_FIX', hoặc 'BLOCKED'); "
             "3) clusterInsights cho tối đa 5 clusterId quan trọng nhất: triageLabel ('APP_BUG', 'SECURITY_RISK', 'RBAC_GAP', 'PERF_BOTTLENECK', 'TEST_ADJUSTMENT', 'AUTH_OR_ENV_BLOCKED'), rootCause (1-2 câu) và concreteFix (1 câu); "
@@ -261,9 +262,14 @@ def synthesize_ai_run_report(
         )
         if ai_out.get("executiveSummary"):
             base["executiveSummary"] = str(ai_out["executiveSummary"]).strip()
+        crit_cnt = sum(1 for f in findings if f.get("severity") == "CRITICAL")
+        high_cnt = sum(1 for f in findings if f.get("severity") == "HIGH")
         rr = str(ai_out.get("releaseReadiness", "")).upper()
         if rr in ("READY", "NEEDS_FIX", "BLOCKED"):
-            base["releaseReadiness"] = rr
+            if base["totalCases"] > 0 and base["failedCases"] == 0 and crit_cnt == 0 and high_cnt == 0:
+                base["releaseReadiness"] = "READY"
+            else:
+                base["releaseReadiness"] = rr
         insights_map = {item["clusterId"]: item for item in (ai_out.get("clusterInsights") or []) if item.get("clusterId")}
         for c in base["issueClusters"]:
             ins = insights_map.get(c["clusterId"])

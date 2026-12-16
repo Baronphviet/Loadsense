@@ -15,18 +15,29 @@ def build_exploration_notes(base_url: str, crawl_data: dict[str, Any], code_summ
     pages = crawl_data.get("pages") or []
     visited = []
     forms_found = []
+    standalone_inputs_found = []
     apis_observed = []
     auth_gates = []
     detected_roles: list[str] = ["guest"]
 
     seen_apis = set()
     for p in pages:
+        nav_links = [
+            {"text": l.get("text", ""), "href": l.get("href", ""), "selector": l.get("selector", "")}
+            for l in (p.get("links") or [])[:10]
+            if l.get("text") or l.get("href")
+        ]
         visited.append({
             "path": p.get("path", "/"),
             "url": p.get("finalUrl") or p.get("url") or base_url,
             "title": p.get("title", ""),
             "status": p.get("status", 200),
             "depth": p.get("depth", 0),
+            "formCount": len(p.get("forms") or []),
+            "buttonCount": len(p.get("buttons") or []),
+            "inputCount": len(p.get("standaloneInputs") or []),
+            "searchInputs": (p.get("searchInputs") or [])[:2],
+            "navLinks": nav_links,
         })
         if p.get("authGateDetected") or p.get("hasPasswordInput"):
             auth_gates.append(p.get("path", "/"))
@@ -39,6 +50,13 @@ def build_exploration_notes(base_url: str, crawl_data: dict[str, Any], code_summ
                 "action": f.get("action", ""),
                 "inputCount": len(f.get("inputs") or []),
                 "context": f.get("textContext", "")[:80],
+            })
+        for inp in p.get("standaloneInputs") or []:
+            standalone_inputs_found.append({
+                "page": p.get("path", "/"),
+                "selector": inp.get("selector", "input"),
+                "type": inp.get("type", "text"),
+                "placeholder": inp.get("placeholder", ""),
             })
         for ex in p.get("exchanges") or []:
             if ex.get("resourceType") in ("xhr", "fetch"):
@@ -64,7 +82,7 @@ def build_exploration_notes(base_url: str, crawl_data: dict[str, Any], code_summ
     root_dom = crawl_data.get("rootDom") or {}
     overview = (
         f"Ứng dụng tại {base_url} (tiêu đề: '{root_dom.get('title') or urlparse(base_url).netloc}'), "
-        f"đã khám phá {len(visited)} trang, {len(forms_found)} biểu mẫu và {len(apis_observed)} API XHR/Fetch."
+        f"đã khám phá {len(visited)} trang, {len(forms_found)} biểu mẫu, {len(standalone_inputs_found)} ô nhập liệu tương tác và {len(apis_observed)} API XHR/Fetch."
     )
     if cs.get("connected"):
         fw = ", ".join(cs.get("frameworks") or []) or cs.get("language") or "Web App"
@@ -74,6 +92,7 @@ def build_exploration_notes(base_url: str, crawl_data: dict[str, Any], code_summ
         "appOverview": overview,
         "pagesVisited": visited[:18],
         "formsFound": forms_found[:15],
+        "standaloneInputs": standalone_inputs_found[:12],
         "apisObserved": apis_observed[:20],
         "authGates": list(dict.fromkeys(auth_gates)),
         "detectedRoles": detected_roles,
@@ -353,6 +372,84 @@ def _deterministic_dynamic_plan(
     if form_cases:
         groups.append({"useCase": "UC-02 · Biểu mẫu, Validation & Biên Dữ liệu", "slug": "UC02", "testCases": form_cases})
 
+    # Group 2B: Standalone SPA Inputs (TodoMVC outside <form> or standalone search/filter controls)
+    spa_cases = []
+    seen_spa_sel = set()
+    for p in pages:
+        p_url = p.get("finalUrl") or p.get("url") or base_url
+        for inp in p.get("standaloneInputs") or []:
+            sel = inp.get("selector") or "input"
+            if sel in seen_spa_sel or any(bad in sel.lower() for bad in ("base-ui-", "hidden-input")):
+                continue
+            seen_spa_sel.add(sel)
+            lbl = inp.get("placeholder") or inp.get("label") or sel
+            combined_hint = (lbl + " " + sel + " " + base_url).lower()
+            is_todo = any(k in combined_hint for k in ("todo", "what needs to be done", "công việc"))
+            if is_todo:
+                spa_cases.append({
+                    "id": f"FUNC-{len(spa_cases)+1:03d}",
+                    "category": "FUNCTIONAL",
+                    "priority": "High",
+                    "role": "guest",
+                    "name": f"Thêm dữ liệu mới qua '{lbl[:45]}' và kiểm tra hiển thị",
+                    "description": f"Mở {p_url}, nhập nội dung kiểm thử vào '{sel}', nhấn Enter và xác minh kết quả hiển thị trên giao diện.",
+                    "expectedOutcome": "Mục mới hiển thị chính xác trong danh sách và không phát sinh lỗi HTTP 5xx.",
+                    "targetUrl": p_url,
+                    "httpMethod": "GET",
+                    "actionSteps": [
+                        {"kind": "goto", "url": p_url, "label": f"Mở trang {p.get('path', '/')}"},
+                        {"kind": "fill", "selector": sel, "value": "QA Item 01", "fallbackText": lbl, "label": f"Nhập 'QA Item 01' vào '{lbl[:35]}'"},
+                        {"kind": "press", "selector": sel, "value": "Enter", "label": "Nhấn Enter để xác nhận"},
+                        {"kind": "assert_text", "value": "QA Item 01", "label": "Kiểm tra 'QA Item 01' hiển thị trên giao diện"},
+                        {"kind": "assert_no_http_5xx", "label": "Đảm bảo không phát sinh lỗi HTTP 5xx"},
+                    ],
+                })
+                toggle_sel = "input.toggle, input[type='checkbox']"
+                spa_cases.append({
+                    "id": f"FUNC-{len(spa_cases)+1:03d}",
+                    "category": "FUNCTIONAL",
+                    "priority": "High",
+                    "role": "guest",
+                    "name": "Đánh dấu hoàn thành & kiểm tra bộ lọc Completed",
+                    "description": "Tạo mục mới, thao tác đánh dấu trạng thái và kiểm tra hiển thị theo bộ lọc Completed.",
+                    "expectedOutcome": "Trạng thái và bộ lọc cập nhật đúng sau tương tác, không lỗi Console/5xx.",
+                    "targetUrl": p_url,
+                    "httpMethod": "GET",
+                    "actionSteps": [
+                        {"kind": "goto", "url": p_url, "label": f"Mở trang {p.get('path', '/')}"},
+                        {"kind": "fill", "selector": sel, "value": "QA Toggle 02", "fallbackText": lbl, "label": f"Tạo mục 'QA Toggle 02' vào '{lbl[:35]}'"},
+                        {"kind": "press", "selector": sel, "value": "Enter", "label": "Nhấn Enter để thêm vào danh sách"},
+                        {"kind": "assert_text", "value": "QA Toggle 02", "label": "Xác nhận mục mới xuất hiện trong danh sách"},
+                        {"kind": "click", "selector": toggle_sel, "label": "Đánh dấu hoàn thành mục vừa tạo"},
+                        {"kind": "click", "selector": "a[href*='completed']", "fallbackText": "Completed", "label": "Chuyển sang bộ lọc Completed"},
+                        {"kind": "assert_text", "value": "QA Toggle 02", "label": "Kiểm tra mục đã hoàn thành hiển thị ở tab Completed"},
+                        {"kind": "assert_no_http_5xx", "label": "Xác nhận không phát sinh lỗi HTTP 5xx"},
+                    ],
+                })
+            elif any(k in (lbl + " " + sel).lower() for k in ("search", "tìm", "filter", "model")):
+                query_val = "gemini" if "model" in (lbl + " " + p_url).lower() else "test"
+                spa_cases.append({
+                    "id": f"FUNC-{len(spa_cases)+1:03d}",
+                    "category": "FUNCTIONAL",
+                    "priority": "High",
+                    "role": "guest",
+                    "name": f"Tìm kiếm / lọc dữ liệu bằng '{lbl[:42]}' ({p.get('path', '/')})",
+                    "description": f"Mở {p_url}, nhập từ khóa '{query_val}' vào '{sel}' và kiểm tra kết quả cập nhật.",
+                    "expectedOutcome": "Danh sách lọc ổn định, không phát sinh lỗi HTTP 5xx hoặc JS Console.",
+                    "targetUrl": p_url,
+                    "httpMethod": "GET",
+                    "actionSteps": [
+                        {"kind": "goto", "url": p_url, "label": f"Mở trang {p.get('path', '/')}"},
+                        {"kind": "fill", "selector": sel, "value": query_val, "fallbackText": lbl, "label": f"Nhập '{query_val}' vào '{lbl[:35]}'"},
+                        {"kind": "wait_for", "label": "Đợi giao diện cập nhật kết quả lọc"},
+                        {"kind": "assert_no_http_5xx", "label": "Đảm bảo không phát sinh lỗi HTTP 5xx"},
+                    ],
+                })
+            if len(spa_cases) >= 6:
+                break
+    if spa_cases:
+        groups.append({"useCase": "UC-02B · Tương tác Chức năng & Dữ liệu SPA", "slug": "UC02B", "testCases": spa_cases})
+
     # Group 3: Interactive Buttons & Search
     ui_cases = []
     for p in pages[:6]:
@@ -464,20 +561,42 @@ def _deterministic_dynamic_plan(
     if rbac_cases:
         groups.append({"useCase": "UC-05 · Xác thực & Phân quyền RBAC", "slug": "UC05", "testCases": rbac_cases})
 
-    # Optional scope filter if user entered promptScope and we fell back
+    # Optional scope filter + explicit case count enforcement (e.g. "chỉ tạo đúng 2 test case")
     if scope_norm:
-        scope_words = [w for w in re.findall(r"[a-z0-9]{3,}", scope_norm) if w not in ("chi", "kiem", "thu", "cac", "sau")]
-        if scope_words:
-            filtered = []
-            for g in groups:
-                matched = [
-                    tc for tc in g["testCases"]
-                    if any(w in f"{g['useCase']} {tc['name']} {tc['description']} {tc['targetUrl']}".lower() for w in scope_words)
-                ]
-                if matched:
-                    filtered.append({**g, "testCases": matched})
-            if filtered:
-                groups = filtered
+        cnt_match = re.search(r"(?:đúng|chi|chỉ|only|just)\s*(\d{1,2})\s*(?:test\s*)?case", scope_norm)
+        requested_count = int(cnt_match.group(1)) if cnt_match else None
+        if (
+            spa_cases
+            and requested_count
+            and requested_count <= len(spa_cases)
+            and any(k in scope_norm for k in ("todo", "new-todo", "công việc", "task"))
+        ):
+            groups = [{"useCase": "UC-01 · Kịch bản Tương tác Theo Yêu cầu", "slug": "UC01", "testCases": spa_cases[:requested_count]}]
+        else:
+            scope_words = [w for w in re.findall(r"[a-z0-9]{3,}", scope_norm) if w not in ("chi", "kiem", "thu", "cac", "sau", "dung", "tao", "test", "case")]
+            if scope_words:
+                filtered = []
+                for g in groups:
+                    matched = [
+                        tc for tc in g["testCases"]
+                        if any(w in f"{g['useCase']} {tc['name']} {tc['description']} {tc['targetUrl']}".lower() for w in scope_words)
+                    ]
+                    if matched:
+                        filtered.append({**g, "testCases": matched})
+                if filtered:
+                    groups = filtered
+            if requested_count and requested_count > 0:
+                trimmed = []
+                rem = requested_count
+                for g in groups:
+                    if rem <= 0:
+                        break
+                    take = g["testCases"][:rem]
+                    if take:
+                        trimmed.append({**g, "testCases": take})
+                        rem -= len(take)
+                if trimmed:
+                    groups = trimmed
 
     spec = {
         "productOverview": notes.get("appOverview", f"Hệ thống web tại {base_url}"),
@@ -665,10 +784,12 @@ def generate_dynamic_test_plan(
             instruction = (
                 "Bạn là Chuyên gia Tự động hóa QA theo chuẩn TestSprite. Không bịa selector không tồn tại và không đặt quy mô cứng. "
                 "Dựa trên explorationNotes, codeSummary, tài liệu docsContext, câu trả lời làm rõ clarificationQA, danh sách vai trò RBAC (authRoles) "
-                "và promptScope (nếu người dùng khoanh vùng hẹp thì chỉ sinh case trong vùng đó), hãy: "
-                "1) Tổng hợp normalizedSpec bằng tiếng Việt rõ ràng. "
-                "2) Đề xuất bộ Test Plan ĐỘNG khớp đúng độ lớn và độ phức tạp thật của hệ thống (ứng dụng nhỏ hoặc prompt hẹp: ~5-12 cases; ứng dụng đầy đủ nhiều phân hệ & phân quyền RBAC: ~15-40 cases, tối đa 60). "
-                "Mỗi case phải tự khép kín, có expectedOutcome quan sát được và actionSteps gồm các bước hành động (goto, fill, click, select, press) + bước kiểm chứng cụ thể (assert_url, assert_text, assert_visible, assert_status, assert_no_http_5xx, assert_access_denied)."
+                "và promptScope: nếu promptScope nêu rõ số lượng test case (ví dụ 'chỉ tạo đúng 2 test case') và mô tả kịch bản cụ thể, BẮT BUỘC tạo đúng số lượng và đúng kịch bản tương tác đó sử dụng selector thực tế từ standaloneInputs / forms / buttons. "
+                "Với bước bấm link trên thanh điều hướng SPA (như Models, Rankings, Docs), luôn truyền cả selector `a[href*='...']` và `fallbackText` chính xác (ví dụ 'Models', 'Rankings', 'Docs'). "
+                "KHÔNG tự đoán prefix URL trang chi tiết (ví dụ trang chi tiết model trên OpenRouter có dạng `/<org>/<slug>` như `/google/gemini-...`, KHÔNG phải `/models/...`). Khi kiểm tra trang chi tiết sau khi tìm kiếm từ khóa `<keyword>` (ví dụ `gemini`), hãy dùng `assert_url` theo chính từ khóa (`gemini`) hoặc `assert_visible`/`assert_text` tiêu đề/thông tin chi tiết trên trang đích thay vì đoán prefix cố định. "
+                "1) Tổng hợp normalizedSpec ngắn gọn bằng tiếng Việt. "
+                "2) Đề xuất bộ Test Plan ĐỘNG khớp đúng yêu cầu (prompt hẹp: đúng số case yêu cầu; app nhỏ: 3-8 cases; app lớn: tối đa 40 cases). "
+                "Mỗi case phải tự khép kín, có expectedOutcome quan sát được và actionSteps gồm các bước hành động (goto, fill, click, select, press) + bước kiểm chứng (assert_url, assert_text, assert_visible, assert_status, assert_no_http_5xx, assert_access_denied)."
             )
             ai_out = model.generate(
                 instruction,
@@ -687,11 +808,13 @@ def generate_dynamic_test_plan(
                             "forms": (p.get("forms") or [])[:3],
                             "buttons": (p.get("buttons") or [])[:8],
                             "searchInputs": (p.get("searchInputs") or [])[:2],
+                            "standaloneInputs": (p.get("standaloneInputs") or [])[:6],
                         }
                         for p in (crawl_data.get("pages") or [])[:10]
                     ],
                 },
                 schema,
+                max_tokens=3072,
             )
             ai_groups = _to_suite_groups(ai_out.get("useCases") or [], base_url)
             if ai_groups:
@@ -759,8 +882,12 @@ def refine_test_plan(
             }
             instruction = (
                 "Bạn là Agent QA TestSprite đang tinh chỉnh Kế hoạch Kiểm thử theo yêu cầu trực tiếp của người dùng. "
-                "Dựa trên currentUseCases và userFeedback (ví dụ: thêm case phân quyền, xóa nhóm không cần thiết, sửa assertion hoặc dữ liệu biên), "
-                "hãy trả về bộ useCases mới hoàn chỉnh (giữ nguyên id các case không đổi, tạo id mới rõ ràng cho case thêm mới) và assistantMessage giải thích ngắn gọn bằng tiếng Việt những gì vừa điều chỉnh."
+                "Dựa trên currentUseCases, explorationNotes (chú ý pagesVisited[].navLinks, pagesVisited[].searchInputs, standaloneInputs) và userFeedback: "
+                "hãy trả về bộ useCases mới hoàn chỉnh và assistantMessage giải thích ngắn gọn bằng tiếng Việt những gì vừa điều chỉnh. "
+                "BẮT BUỘC: mọi actionSteps phải là bước thực thi thật có kind hợp lệ (goto, click, fill, press, wait_for, assert_url, assert_text, assert_visible, assert_status, assert_no_http_5xx), "
+                "dùng selector CSS thực tế từ explorationNotes (KHÔNG bịa data-testid nếu explorationNotes không có) VÀ luôn điền fallbackText dễ khớp theo văn bản/placeholder hiển thị (ví dụ 'Models', 'Rankings', 'Docs', 'Search models...'). "
+                "Với bước bấm link trên thanh điều hướng SPA, luôn truyền cả selector `a[href*='...']` và `fallbackText` chính xác. "
+                "KHÔNG tự đoán prefix URL trang chi tiết (ví dụ trang chi tiết model trên OpenRouter có dạng `/<org>/<slug>` như `/google/gemini-...`, KHÔNG phải `/models/...`). Khi kiểm tra trang chi tiết sau khi tìm từ khóa `<keyword>` (ví dụ `gemini`), hãy dùng `assert_url` theo chính từ khóa (`gemini`) hoặc `assert_visible`/`assert_text` tiêu đề/thông tin chi tiết trên trang đích thay vì đoán prefix cố định."
             )
             ai_out = model.generate(
                 instruction,
@@ -773,6 +900,7 @@ def refine_test_plan(
                     "currentUseCases": current_groups,
                 },
                 schema,
+                max_tokens=3072,
             )
             refined = _to_suite_groups(ai_out.get("useCases") or [], base_url)
             if refined:

@@ -60,6 +60,7 @@ export default function useSuiteStream(suiteId, token, initialSuite = null) {
         if (!suiteRunning(evt.suiteSnapshot.runStatus)) {
           isActive = false
           clearTimeout(pollTimer)
+          setActiveCaseId(null)
           setConnection('complete')
           void client.deactivate()
         }
@@ -93,6 +94,7 @@ export default function useSuiteStream(suiteId, token, initialSuite = null) {
         }
         if (!suiteRunning(latest.runStatus)) {
           isActive = false
+          setActiveCaseId(null)
           setConnection('complete')
           void client.deactivate()
           return

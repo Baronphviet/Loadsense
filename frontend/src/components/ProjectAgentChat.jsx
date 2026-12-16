@@ -1,12 +1,14 @@
 import { useEffect, useRef, useState } from 'react'
-import { api } from '../api'
+import { api, statusLabels } from '../api'
 import {
+  BookOpenIcon,
   CopyIcon,
   FileTextIcon,
   GaugeIcon,
   GitBranchIcon,
   GlobeIcon,
   LockIcon,
+  PanelLeftIcon,
   PlayIcon,
   PlusIcon,
   SendIcon,
@@ -14,12 +16,12 @@ import {
 } from './Icons'
 
 const SLASH_COMMANDS = [
-  { cmd: '/setup', desc: 'Xem & xác nhận Thiết lập Project' },
-  { cmd: '/explore', desc: 'Quét ứng dụng & Hỏi làm rõ (Exploration)' },
-  { cmd: '/plan', desc: 'Khám phá & Đề xuất Kế hoạch Test Case động' },
-  { cmd: '/run', desc: 'Chạy các Test Cases hiện có' },
-  { cmd: '/failures', desc: 'Phân loại lỗi & Tạo Master Fix Prompt' },
-  { cmd: '/new', desc: 'Mở Phiên Agent mới (giữ nguyên Test Cases)' },
+  { cmd: '/setup', desc: 'Xem & xác nhận Thiết lập Project', needsUrl: false },
+  { cmd: '/explore', desc: 'Quét ứng dụng & Hỏi làm rõ (Exploration)', needsUrl: true },
+  { cmd: '/plan', desc: 'Khám phá & Đề xuất Kế hoạch Test Case động', needsUrl: true },
+  { cmd: '/run', desc: 'Chạy các Test Cases hiện có', needsUrl: true },
+  { cmd: '/failures', desc: 'Phân loại lỗi & Tạo Master Fix Prompt', needsUrl: true },
+  { cmd: '/new', desc: 'Mở Phiên Agent mới (giữ nguyên Test Cases)', needsUrl: false },
 ]
 
 const PHASE_HINTS = [
@@ -28,6 +30,18 @@ const PHASE_HINTS = [
   'Đang phân tích luồng nghiệp vụ, biểu mẫu & chuẩn hóa đặc tả…',
   'Đang hoàn tất đề xuất & tổng hợp thẻ tương tác…',
 ]
+
+const ACTION_TRACE_LABELS = {
+  ONBOARDING_GUIDE: 'Hoàn tất · Hướng dẫn bắt đầu',
+  PROPOSE_SETUP: 'Hoàn tất · Chuẩn bị đề xuất Thiết lập',
+  SETUP_AND_RECON: 'Hoàn tất · Khám phá màn hình & câu hỏi làm rõ',
+  CONFIRM_SETUP_AND_EXPLORE: 'Hoàn tất · Khám phá trình duyệt & lập Kế hoạch',
+  EXPLORE_AND_GENERATE_PLAN: 'Hoàn tất · Tổng hợp Spec & Kế hoạch Test',
+  MODIFY_PLAN_BY_CHAT: 'Hoàn tất · Cập nhật Kế hoạch theo yêu cầu',
+  EXECUTE_TESTS: 'Hoàn tất · Khởi chạy phiên kiểm thử',
+  TRIAGE_FAILURES_AND_FIX_PROMPT: 'Hoàn tất · Phân loại nguyên nhân lỗi & Fix Prompt',
+  PROJECT_QA_CONVERSATION: 'Hoàn tất · Giải đáp theo ngữ cảnh dự án',
+}
 
 function renderInline(text) {
   const parts = String(text || '').split(/(\*\*[^*]+\*\*|`[^`]+`)/g)
@@ -40,10 +54,82 @@ function renderInline(text) {
   })
 }
 
+function splitMdRow(line) {
+  return line
+    .trim()
+    .replace(/^\|/, '')
+    .replace(/\|$/, '')
+    .split('|')
+    .map((cell) => cell.trim())
+}
+
+function isMdTableSeparator(line) {
+  const cells = splitMdRow(line)
+  return cells.length > 0 && cells.every((c) => /^:?-{2,}:?$/.test(c))
+}
+
+function renderMessageContent(text) {
+  const lines = String(text || '').split('\n')
+  const blocks = []
+  let i = 0
+  while (i < lines.length) {
+    const line = lines[i]
+    if (
+      line.trim().startsWith('|') &&
+      i + 1 < lines.length &&
+      lines[i + 1].trim().startsWith('|') &&
+      isMdTableSeparator(lines[i + 1])
+    ) {
+      const headers = splitMdRow(line)
+      i += 2
+      const rows = []
+      while (i < lines.length && lines[i].trim().startsWith('|')) {
+        rows.push(splitMdRow(lines[i]))
+        i += 1
+      }
+      blocks.push({ type: 'table', headers, rows })
+      continue
+    }
+    blocks.push({ type: 'line', text: line })
+    i += 1
+  }
+
+  return blocks.map((b, bIdx) => {
+    if (b.type === 'table') {
+      return (
+        <div key={bIdx} className="chat-md-table-wrap">
+          <table className="mono-table chat-md-table">
+            <thead>
+              <tr>
+                {b.headers.map((h, hIdx) => <th key={hIdx}>{renderInline(h)}</th>)}
+              </tr>
+            </thead>
+            <tbody>
+              {b.rows.map((r, rIdx) => (
+                <tr key={rIdx}>
+                  {b.headers.map((_, cIdx) => (
+                    <td key={cIdx}>{renderInline(r[cIdx] ?? '')}</td>
+                  ))}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )
+    }
+    return <div key={bIdx} style={{ minHeight: b.text.trim() ? 'auto' : 5 }}>{renderInline(b.text)}</div>
+  })
+}
+
 export default function ProjectAgentChat({
   project,
   token,
   latestRun = null,
+  activeRun = null,
+  isRunning = false,
+  externalPrompt = null,
+  rightPanelVisible = true,
+  onToggleRightPanel,
   onProjectUpdated,
   onRunStarted,
   onSelectTab,
@@ -51,6 +137,7 @@ export default function ProjectAgentChat({
   onRejectPlan,
   onNewSession,
   onCopyText,
+  onBusyChange = null,
 }) {
   const [input, setInput] = useState('')
   const [busy, setBusy] = useState(false)
@@ -73,10 +160,19 @@ export default function ProjectAgentChat({
   const [cardEnableProbe, setCardEnableProbe] = useState(false)
   const [cardProbeLevel, setCardProbeLevel] = useState('STANDARD')
 
+  useEffect(() => {
+    onBusyChange?.(busy)
+  }, [busy, onBusyChange])
+
   const bottomRef = useRef(null)
+  const inputRef = useRef(null)
+  const lastExternalTsRef = useRef(null)
+
   const messages = project?.messages || []
   const proposedGroups = project?.proposedPlan || []
   const pendingProposalCount = proposedGroups.reduce((sum, g) => sum + (g.testCases?.length || 0), 0)
+  const hasUrl = Boolean(project?.baseUrl && project.baseUrl.trim())
+  const activeSession = (project?.sessions || []).find(s => s.sessionId === project?.activeSessionId)
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
@@ -126,6 +222,8 @@ export default function ProjectAgentChat({
         onSelectTab?.('plan')
       } else if (res.assistantMessage?.cardType === 'CLARIFICATION') {
         onSelectTab?.('exploration')
+      } else if (res.assistantMessage?.cardType === 'SETUP_PROPOSAL') {
+        onSelectTab?.('setup')
       } else if (res.assistantMessage?.cardType === 'RUN_TRIAGE') {
         onSelectTab?.('insights')
       }
@@ -140,6 +238,21 @@ export default function ProjectAgentChat({
       setBusy(false)
     }
   }
+
+  const sendToAgentRef = useRef(sendToAgent)
+  sendToAgentRef.current = sendToAgent
+
+  // Receive prompts triggered from ProjectDocsPanel ("Hỏi Agent về mục này ->")
+  useEffect(() => {
+    if (!externalPrompt?.ts || externalPrompt.ts === lastExternalTsRef.current) return
+    lastExternalTsRef.current = externalPrompt.ts
+    if (externalPrompt.autoSend) {
+      void sendToAgentRef.current({ message: externalPrompt.text })
+    } else {
+      setInput(externalPrompt.text || '')
+      setTimeout(() => inputRef.current?.focus(), 0)
+    }
+  }, [externalPrompt])
 
   function submitAttachments() {
     const payload = {}
@@ -176,14 +289,23 @@ export default function ProjectAgentChat({
   const slashMatches = SLASH_COMMANDS.filter(s => s.cmd.startsWith(input.toLowerCase()))
   const phaseHint = PHASE_HINTS[Math.min(PHASE_HINTS.length - 1, Math.floor(busySeconds / 6))]
 
-  const quickCommands =
-    project?.onboardingStatus === 'DRAFT'
-      ? ['/explore', '/plan']
+  const quickCommands = !hasUrl
+    ? ['Quy trình kiểm thử diễn ra thế nào?', 'Chạy test có làm hỏng dữ liệu không?']
+    : project?.onboardingStatus === 'DRAFT'
+      ? ['/setup', 'Khi bấm khám phá thì Agent làm gì?']
       : pendingProposalCount > 0
-        ? ['Thêm 2 case kiểm tra bảo mật / phân quyền', '/plan']
+        ? ['Giải thích các Test Case đang đề xuất', 'Thêm 1 case kiểm tra biên dữ liệu']
         : latestRun
           ? ['/failures', '/run', 'Thêm 1 case kiểm tra dữ liệu biên']
           : ['/run', '/plan']
+
+  const statusTag = !hasUrl
+    ? 'Bản nháp · Hỏi đáp'
+    : pendingProposalCount > 0
+      ? `+${pendingProposalCount} chờ duyệt`
+      : project?.onboardingStatus === 'DRAFT'
+        ? 'Chờ tạo dự án'
+        : project?.onboardingStatus || 'READY'
 
   return (
     <aside className="agent-chat-rail" aria-label="AI Testing Agent của Project">
@@ -192,24 +314,94 @@ export default function ProjectAgentChat({
           <SparklesIcon size={15} />
           <div style={{ minWidth: 0 }}>
             <strong style={{ fontSize: 13, display: 'block', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
-              Project Testing Agent
+              {activeSession?.title || 'Project Testing Agent'}
             </strong>
             <small style={{ fontSize: 11, color: 'var(--fg-tertiary)', display: 'block' }}>
-              Khám phá · Kế hoạch Động · Thực thi · Triage
+              {hasUrl ? project.baseUrl : 'Chưa gắn URL · Có thể hỏi đáp trước'}
             </small>
           </div>
         </div>
-        <span className="mono-badge">{project?.onboardingStatus || 'DRAFT'}</span>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+          <span className="mono-badge">{statusTag}</span>
+          {onNewSession && (
+            <button type="button" className="btn btn-sm" onClick={() => void onNewSession()} title="Mở Phiên Agent mới">
+              <PlusIcon size={12} /> Mới
+            </button>
+          )}
+          {!rightPanelVisible && onToggleRightPanel && (
+            <button type="button" className="btn btn-sm" onClick={onToggleRightPanel}>
+              <PanelLeftIcon size={12} /> Mở khung phải
+            </button>
+          )}
+        </div>
       </header>
 
       <div className="agent-chat-body">
         {messages.map((m, idx) => (
           <div key={m.id || idx} className={`agent-msg ${m.role}`}>
+            {m.role === 'assistant' && m.actionType && ACTION_TRACE_LABELS[m.actionType] && (
+              <details className="step-trace">
+                <summary>{ACTION_TRACE_LABELS[m.actionType]}</summary>
+                <div className="step-trace-body">
+                  <span>Hành động: <code>{m.actionType}</code></span>
+                  {m.cardPayload?.stepsSummary?.length > 0 && (
+                    <ul>
+                      {m.cardPayload.stepsSummary.map((st, sIdx) => <li key={sIdx}>{st}</li>)}
+                    </ul>
+                  )}
+                </div>
+              </details>
+            )}
+
             <div style={{ whiteSpace: 'pre-wrap' }}>
-              {String(m.content || '').split('\n').map((line, lIdx) => (
-                <div key={lIdx} style={{ minHeight: line.trim() ? 'auto' : 5 }}>{renderInline(line)}</div>
-              ))}
+              {renderMessageContent(m.content)}
             </div>
+
+            {m.cardType === 'ONBOARDING_GUIDE' && m.cardPayload?.suggestedPrompts?.length > 0 && (
+              <div className="agent-card">
+                <div className="agent-card-head">
+                  <strong style={{ fontSize: 12 }}>Câu hỏi thường gặp cho người mới</strong>
+                  <button type="button" className="btn btn-sm" onClick={() => onSelectTab?.('docs')}>
+                    <BookOpenIcon size={12} /> Xem Tài liệu
+                  </button>
+                </div>
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                  {m.cardPayload.suggestedPrompts.map(sp => (
+                    <button
+                      key={sp}
+                      type="button"
+                      className="preset-chip"
+                      disabled={busy}
+                      onClick={() => void sendToAgent({ message: sp })}
+                    >
+                      {sp}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {m.cardType === 'SETUP_PROPOSAL' && m.cardPayload && (
+              <div className="agent-card">
+                <div className="agent-card-head">
+                  <strong style={{ fontSize: 12.5 }}>Đề xuất Thiết lập Dự án</strong>
+                  <span className="mono-badge subtle">
+                    {m.cardPayload.projectType || project?.projectType || 'UI'} · {m.cardPayload.environmentType || project?.environmentType || 'STAGING'}
+                  </span>
+                </div>
+                <div style={{ fontSize: 12, color: 'var(--fg-secondary)' }}>
+                  <code>{m.cardPayload.baseUrl || project?.baseUrl || 'Chưa có URL'}</code>
+                </div>
+                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                  <button type="button" className="btn btn-sm" onClick={() => onSelectTab?.('setup')}>
+                    Kiểm tra Thiết lập
+                  </button>
+                  <button type="button" className="btn btn-sm" onClick={() => onSelectTab?.('docs')}>
+                    <BookOpenIcon size={12} /> Đọc Tài liệu
+                  </button>
+                </div>
+              </div>
+            )}
 
             {m.cardType === 'CLARIFICATION' && m.cardPayload && (
               <div className="agent-card">
@@ -314,7 +506,7 @@ export default function ProjectAgentChat({
                   style={{ alignSelf: 'flex-start' }}
                   onClick={() => onSelectTab?.('plan')}
                 >
-                  Xem chi tiết &amp; Chỉnh sửa ở tab Đề xuất Kế hoạch →
+                  Xem chi tiết ở tab Kế hoạch →
                 </button>
               </div>
             )}
@@ -348,7 +540,7 @@ export default function ProjectAgentChat({
                     </button>
                   )}
                   <button type="button" className="btn btn-primary btn-sm" onClick={() => onSelectTab?.('runs')}>
-                    Mở Báo cáo AI
+                    Mở Test Runs
                   </button>
                   {m.cardPayload.masterFixPrompt && (
                     <button
@@ -384,15 +576,15 @@ export default function ProjectAgentChat({
         <div ref={bottomRef} />
       </div>
 
-      {/* TestSprite-Style Sticky Confirmation Card Above Composer */}
-      {project?.onboardingStatus === 'DRAFT' && pendingProposalCount === 0 && (
+      {/* Gate 1A: Draft with URL ready to create & explore */}
+      {project?.onboardingStatus === 'DRAFT' && hasUrl && pendingProposalCount === 0 && (
         <div className="sticky-confirm-card">
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
-            <strong style={{ fontSize: 12.5 }}>Sẵn sàng khám phá &amp; lập kế hoạch</strong>
+            <strong style={{ fontSize: 12.5 }}>Sẵn sàng tạo dự án {project.name}</strong>
             <span className="mono-badge subtle">DRAFT</span>
           </div>
           <small style={{ fontSize: 11.5, color: 'var(--fg-secondary)' }}>
-            Kiểm tra URL/RBAC/PRD ở tab <strong>Thiết lập &amp; Nguồn</strong> hoặc xác nhận để Agent chạy khám phá ngay.
+            <code>{project.baseUrl}</code> · {project.authRoles?.length ? `${project.authRoles.length} tài khoản RBAC` : 'Chưa gắn tài khoản đăng nhập'}
           </small>
           <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
             <button type="button" className="btn btn-sm" onClick={() => onSelectTab?.('setup')}>
@@ -405,24 +597,40 @@ export default function ProjectAgentChat({
               onClick={() => {
                 onSelectTab?.('exploration')
                 void sendToAgent(
-                  { message: 'Xác nhận & Khám phá ngay', cardAction: { type: 'CONFIRM_SETUP_AND_EXPLORE' } },
+                  { message: 'Xác nhận tạo dự án & Khám phá ứng dụng', cardAction: { type: 'CONFIRM_SETUP_AND_EXPLORE' } },
                   { switchTabAfter: 'plan' },
                 )
               }}
             >
               <SparklesIcon size={13} />
-              Xác nhận &amp; Khám phá ngay
+              Tạo Dự án &amp; Khám phá
             </button>
           </div>
         </div>
       )}
 
+      {/* Gate 1B: Draft without URL yet (learning mode) */}
+      {project?.onboardingStatus === 'DRAFT' && !hasUrl && pendingProposalCount === 0 && (
+        <div className="sticky-confirm-card">
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+            <strong style={{ fontSize: 12 }}>Đang ở chế độ Bản nháp · Chưa có bài test nào chạy</strong>
+            <button type="button" className="btn btn-sm" onClick={() => onSelectTab?.('docs')}>
+              <BookOpenIcon size={12} /> Mở Tài liệu
+            </button>
+          </div>
+          <small style={{ fontSize: 11.5, color: 'var(--fg-secondary)' }}>
+            Hỏi đáp thoải mái hoặc dán URL ứng dụng (ví dụ <code>http://localhost:3000</code>) vào khung chat bên dưới khi sẵn sàng.
+          </small>
+        </div>
+      )}
+
+      {/* Gate 2: Plan Diff awaiting review */}
       {pendingProposalCount > 0 && (
         <div className="sticky-confirm-card">
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
-            <strong style={{ fontSize: 12.5 }}>{pendingProposalCount} thay đổi trong Đề xuất Kế hoạch</strong>
+            <strong style={{ fontSize: 12.5 }}>{pendingProposalCount} thay đổi trong Kế hoạch Kiểm thử</strong>
             <button type="button" className="btn btn-sm" onClick={() => onSelectTab?.('plan')}>
-              Xem tab Plan
+              Xem tab Kế hoạch
             </button>
           </div>
           <label className="check-inline" style={{ fontSize: 11.5 }}>
@@ -469,6 +677,34 @@ export default function ProjectAgentChat({
         </div>
       )}
 
+      {isRunning && activeRun && (() => {
+        const cases = activeRun.cases || activeRun.caseItems || []
+        const doneCount =
+          activeRun.doneCount ??
+          (Array.isArray(cases) && cases.length > 0
+            ? cases.filter((c) => ['PASSED', 'FAILED', 'ERROR', 'SKIPPED'].includes(c.status)).length
+            : (activeRun.passedCases || 0) + (activeRun.failedCases || 0))
+        return (
+          <div className="sticky-run-bar">
+            <div style={{ minWidth: 0, flex: 1 }}>
+              <div style={{ fontSize: 12, fontWeight: 600 }}>
+                Đang chạy {doneCount}/{activeRun.totalCases || '?'} tests
+              </div>
+              <div className="text-muted" style={{ fontSize: 11 }}>
+                {statusLabels[activeRun.runStatus] || activeRun.runStatus || 'Đang xử lý'}
+              </div>
+            </div>
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={() => onSelectTab?.('runs')}
+            >
+              Xem trực tiếp
+            </button>
+          </div>
+        )
+      })()}
+
       <div className="agent-composer-wrap">
         {error && (
           <div className="alert-bar error" style={{ marginBottom: 4, padding: '6px 10px', fontSize: 12 }}>
@@ -479,20 +715,24 @@ export default function ProjectAgentChat({
 
         {showSlashMenu && slashMatches.length > 0 && (
           <div className="slash-popover" role="listbox" aria-label="Lệnh nhanh cho Agent">
-            {slashMatches.map(item => (
-              <button
-                key={item.cmd}
-                type="button"
-                className="slash-item"
-                onClick={() => {
-                  setInput('')
-                  void sendToAgent({ message: item.cmd })
-                }}
-              >
-                <code>{item.cmd}</code>
-                <span>{item.desc}</span>
-              </button>
-            ))}
+            {slashMatches.map(item => {
+              const disabled = item.needsUrl && !hasUrl
+              return (
+                <button
+                  key={item.cmd}
+                  type="button"
+                  className="slash-item"
+                  disabled={disabled}
+                  onClick={() => {
+                    setInput('')
+                    void sendToAgent({ message: item.cmd })
+                  }}
+                >
+                  <code>{item.cmd}</code>
+                  <span>{disabled ? 'Cần có URL ứng dụng trước' : item.desc}</span>
+                </button>
+              )
+            })}
           </div>
         )}
 
@@ -621,10 +861,11 @@ export default function ProjectAgentChat({
             <PlusIcon size={15} />
           </button>
           <input
+            ref={inputRef}
             type="text"
             value={input}
             onChange={e => setInput(e.target.value)}
-            placeholder="Nhắn với Agent hoặc gõ / để chọn lệnh (/plan, /run, /failures)…"
+            placeholder="Nhắn với Agent, hỏi về tài liệu hoặc gõ / để chọn lệnh…"
             aria-label="Tin nhắn cho Project Testing Agent"
           />
           <button type="submit" className="btn btn-primary btn-sm" disabled={busy || !input.trim()} aria-label="Gửi tin nhắn cho Agent">

@@ -62,6 +62,39 @@ def _is_greeting_or_conversational(norm: str) -> bool:
     return False
 
 
+QUESTION_PATTERNS = (
+    "là gì", "la gi", "thế nào", "the nao", "như thế nào", "nhu the nao",
+    "làm sao", "lam sao", "tại sao", "tai sao", "giải thích", "giai thich",
+    "hướng dẫn", "huong dan", "mới học", "moi hoc", "người mới", "nguoi moi",
+    "bắt đầu", "bat dau", "có làm hỏng", "co lam hong", "có thay đổi dữ liệu",
+    "nên kiểm tra gì", "cần chuẩn bị gì", "bước tiếp theo", "quy trình",
+    "what is", "how does", "how do i", "why ", "explain", "new to testing",
+)
+
+
+def _is_question_or_learning(
+    norm: str,
+    *,
+    has_plan: bool = False,
+    has_run: bool = False,
+) -> bool:
+    if not norm:
+        return True
+    if norm.startswith(("/setup", "/explore", "/plan", "/run", "/failures", "/triage", "/new")):
+        return False
+    if has_plan and any(k in norm for k in (
+        "thêm ", "bớt ", "xóa ", "sửa case", "thay thế", "thay đổi kế hoạch",
+        "cập nhật kế hoạch", "chỉ giữ", "chỉ tạo", "đổi sang",
+        "add test", "remove test", "replace plan", "update plan", "keep only",
+    )):
+        return False
+    if has_run and any(k in norm for k in ("triage", "fix prompt", "nguyên nhân lỗi", "tại sao fail")):
+        return False
+    if "?" in norm or norm.endswith("?"):
+        return True
+    return any(p in norm for p in QUESTION_PATTERNS)
+
+
 def _classify_agent_action(
     *,
     message: str,
@@ -69,6 +102,7 @@ def _classify_agent_action(
     has_new_attachments: bool,
     project_state: dict[str, Any],
     latest_run: dict[str, Any] | None,
+    new_url_from_message: bool = False,
 ) -> str:
     if card_action and card_action.get("type"):
         t = str(card_action["type"]).upper()
@@ -99,14 +133,23 @@ def _classify_agent_action(
     has_plan = bool(project_state.get("proposedPlan") or project_state.get("committedCases"))
     has_notes = bool(project_state.get("explorationNotes"))
     has_run = bool(latest_run and (latest_run.get("totalCases", 0) > 0 or latest_run.get("findings")))
+    is_draft = (project_state.get("onboardingStatus") or "DRAFT") == "DRAFT"
+    existing_base_url = str(project_state.get("baseUrl") or "").strip()
 
     if has_new_attachments:
         return "SETUP_AND_RECON"
 
-    if _is_greeting_or_conversational(norm):
+    if is_draft and not existing_base_url and new_url_from_message:
+        return "PROPOSE_SETUP"
+
+    if _is_greeting_or_conversational(norm) or _is_question_or_learning(norm, has_plan=has_plan, has_run=has_run):
         return "PROJECT_QA_CONVERSATION"
 
     if not has_notes:
+        if not (existing_base_url or new_url_from_message):
+            return "PROJECT_QA_CONVERSATION"
+        if is_draft:
+            return "PROPOSE_SETUP"
         return "SETUP_AND_RECON"
 
     if any(k in norm for k in ("chạy lại", "rerun", "run failed", "test lại case lỗi")):
@@ -120,14 +163,17 @@ def _classify_agent_action(
     if any(k in norm for k in ("lập kế hoạch", "tạo kế hoạch", "sinh test case", "khám phá lại", "generate plan")):
         return "EXPLORE_AND_GENERATE_PLAN"
 
-    if has_plan and any(k in norm for k in ("thêm", "bớt", "xóa", "bỏ", "sửa", "chỉnh", "đổi", "add ", "remove ", "update ")):
+    if has_plan and any(k in norm for k in (
+        "thêm", "bớt", "xóa", "bỏ", "sửa", "chỉnh", "đổi", "thay thế",
+        "cập nhật kế hoạch", "chỉ giữ", "chỉ tạo", "add ", "remove ", "update ", "replace ",
+    )):
         return "MODIFY_PLAN_BY_CHAT"
 
     if has_run and any(k in norm for k in ("lỗi", "bug", "tại sao fail", "triage", "fix prompt", "nguyên nhân", "báo cáo", "khắc phục")):
         return "TRIAGE_FAILURES_AND_FIX_PROMPT"
 
-    if project_state.get("onboardingStatus") == "DRAFT" and not has_plan:
-        return "CONFIRM_SETUP_AND_EXPLORE"
+    if is_draft and not has_plan:
+        return "PROPOSE_SETUP"
 
     return "PROJECT_QA_CONVERSATION"
 
@@ -151,9 +197,11 @@ def handle_project_agent_chat(payload: dict[str, Any], model: NvidiaModel | None
 
     # Detect URL pasted straight in chat if project doesn't have one yet
     url_in_msg = re.search(r"https?://[^\s]+", message)
+    new_url_from_message = False
     if url_in_msg and ("github.com/" not in url_in_msg.group(0).lower()):
         if not base_url:
             base_url = url_in_msg.group(0).rstrip(".,)")
+            new_url_from_message = True
 
     has_new_attachments = bool(
         attachments.get("targetUrl")
@@ -168,6 +216,7 @@ def handle_project_agent_chat(payload: dict[str, Any], model: NvidiaModel | None
         has_new_attachments=has_new_attachments,
         project_state=project_state,
         latest_run=latest_run,
+        new_url_from_message=new_url_from_message,
     )
 
     updated_state: dict[str, Any] = {
@@ -246,17 +295,52 @@ def handle_project_agent_chat(payload: dict[str, Any], model: NvidiaModel | None
 
     if action == "PROPOSE_SETUP":
         notes = project_state.get("explorationNotes") or {}
+        inferred_type = str(project_state.get("projectType") or "UI").upper()
+        if any(k in (message + " " + base_url).lower() for k in ("/api", "openapi", "swagger", "backend", "endpoint")):
+            inferred_type = "API"
+        inferred_env = str(project_state.get("environmentType") or "STAGING").upper()
+        if any(k in message.lower() for k in ("production", "prod ")):
+            inferred_env = "PRODUCTION"
+        updated_state["projectType"] = inferred_type
+        updated_state["environmentType"] = inferred_env
+
+        if not base_url:
+            return {
+                "assistantMessage": "Hiện dự án chưa có URL đích. Bạn có thể đọc **Khung Tài liệu** bên phải hoặc dán URL (ví dụ `http://localhost:3000`) vào khung chat khi sẵn sàng nhé.",
+                "actionType": "PROPOSE_SETUP",
+                "cardType": "SETUP_PROPOSAL",
+                "cardPayload": {
+                    "baseUrl": "",
+                    "projectType": inferred_type,
+                    "environmentType": inferred_env,
+                    "githubRepoUrl": github_repo_url,
+                    "hasDocs": bool(docs_context),
+                    "roles": [r.get("roleName") for r in auth_roles if r.get("roleName")],
+                    "detectedRoles": notes.get("detectedRoles", ["guest"]),
+                    "readyToExplore": False,
+                    "stepsSummary": ["Kiểm tra ngữ cảnh dự án", "Chờ cung cấp URL ứng dụng"],
+                },
+                "updatedState": updated_state,
+                "triggerRun": None,
+            }
+
         return {
-            "assistantMessage": f"Đã ghi nhận cấu hình cho `{base_url}`. Bấm **Khám phá & Lập Kế hoạch** khi bạn sẵn sàng để Agent rà soát toàn bộ trang và đề xuất Test Plan.",
+            "assistantMessage": (
+                f"Mình đã chuẩn bị đề xuất Thiết lập cho `{base_url}` (Loại: **{inferred_type}**, Môi trường: **{inferred_env}**). "
+                "Chưa có trình duyệt hay bài kiểm thử nào tự chạy cả — bạn hãy rà soát ở tab **Thiết lập** hoặc hỏi thêm ở **Tài liệu** bên phải, rồi bấm **Tạo Dự án & Khám phá** khi sẵn sàng."
+            ),
             "actionType": "PROPOSE_SETUP",
             "cardType": "SETUP_PROPOSAL",
             "cardPayload": {
                 "baseUrl": base_url,
+                "projectType": inferred_type,
+                "environmentType": inferred_env,
                 "githubRepoUrl": github_repo_url,
                 "hasDocs": bool(docs_context),
                 "roles": [r.get("roleName") for r in auth_roles if r.get("roleName")],
                 "detectedRoles": notes.get("detectedRoles", ["guest"]),
-                "readyToExplore": bool(base_url),
+                "readyToExplore": True,
+                "stepsSummary": ["Trích xuất URL & thông số đề xuất", "Chuẩn bị thẻ xác nhận tạo dự án"],
             },
             "updatedState": updated_state,
             "triggerRun": None,
@@ -291,8 +375,16 @@ def handle_project_agent_chat(payload: dict[str, Any], model: NvidiaModel | None
         notes = build_exploration_notes(base_url, crawl_data, code_summary)
         qa_answers = (card_action or {}).get("answers") or project_state.get("clarificationQa") or []
         prompt_scope = re.sub(r"^/(plan|explore)\s*", "", str((card_action or {}).get("promptScope") or message or "").strip(), flags=re.IGNORECASE).strip()
-        if prompt_scope.lower() in ("xác nhận & khám phá ngay", "khám phá & lập kế hoạch", "confirm"):
+        if prompt_scope.lower() in ("xác nhận & khám phá ngay", "khám phá & lập kế hoạch", "confirm") or prompt_scope.lower().startswith("xác nhận"):
             prompt_scope = ""
+        if not prompt_scope:
+            for rm in recent_messages:
+                if rm.get("role") == "user":
+                    cand = str(rm.get("content") or "").strip()
+                    low = cand.lower()
+                    if cand and not low.startswith(("/", "thao tác:", "xác nhận", "gửi câu trả lời")):
+                        prompt_scope = cand
+                        break
 
         baseline_cases = project_state.get("committedCases") or project_state.get("proposedPlan") or []
         spec, groups, diff = generate_dynamic_test_plan(
@@ -355,8 +447,16 @@ def handle_project_agent_chat(payload: dict[str, Any], model: NvidiaModel | None
 
         qa_answers = (card_action or {}).get("answers") or project_state.get("clarificationQa") or []
         prompt_scope = re.sub(r"^/plan\s*", "", str((card_action or {}).get("promptScope") or message or "").strip(), flags=re.IGNORECASE).strip()
-        if prompt_scope.lower() in ("lập kế hoạch", "tạo kế hoạch", "khám phá & lập kế hoạch", "bỏ qua"):
+        if prompt_scope.lower() in ("lập kế hoạch", "tạo kế hoạch", "khám phá & lập kế hoạch", "bỏ qua") or prompt_scope.lower().startswith("xác nhận"):
             prompt_scope = ""
+        if not prompt_scope:
+            for rm in recent_messages:
+                if rm.get("role") == "user":
+                    cand = str(rm.get("content") or "").strip()
+                    low = cand.lower()
+                    if cand and not low.startswith(("/", "thao tác:", "xác nhận", "gửi câu trả lời")):
+                        prompt_scope = cand
+                        break
 
         spec, groups, diff = generate_dynamic_test_plan(
             base_url=base_url,
@@ -515,22 +615,32 @@ def handle_project_agent_chat(payload: dict[str, Any], model: NvidiaModel | None
 
     # PROJECT_QA_CONVERSATION
     notes = project_state.get("explorationNotes") or {}
-    committed_cnt = sum(len(g.get("testCases") or []) for g in (project_state.get("committedCases") or []))
-    proposed_cnt = sum(len(g.get("testCases") or []) for g in (project_state.get("proposedPlan") or []))
+    committed_cases = project_state.get("committedCases") or []
+    proposed_plan = project_state.get("proposedPlan") or []
+    committed_cnt = sum(len(g.get("testCases") or []) for g in committed_cases)
+    proposed_cnt = sum(len(g.get("testCases") or []) for g in proposed_plan)
     status_stage = project_state.get("onboardingStatus") or "DRAFT"
     if model.is_configured():
         try:
             system_prompt = (
-                "Bạn là Project Testing Agent của LoadSense (hoạt động giống Agent của TestSprite). "
-                "Nếu người dùng chào hỏi, hãy đáp ngắn gọn thân thiện 1-2 câu và nhắc bước tiếp theo phù hợp nhất theo onboardingStatus: "
-                "DRAFT -> xác nhận Thiết lập & bấm Khám phá; ANALYZED -> gõ /plan để sinh Test Cases; "
-                "PLAN_PROPOSED -> rà soát tab Đề xuất Kế hoạch rồi bấm Chỉ lưu hoặc Áp dụng & Chạy; READY -> gõ /run hoặc /failures. "
-                "Trả lời tự nhiên bằng tiếng Việt, tuyệt đối KHÔNG spam danh sách dài và KHÔNG dùng từ 'công tắc'."
+                "Bạn là Senior QA Coach thân thiện của LoadSense (phong cách TestSprite QA Agent). "
+                "Người dùng có thể là người mới học kiểm thử đang tìm hiểu trước khi tạo dự án hoặc trước khi bấm chạy test. "
+                "Nguyên tắc trả lời:\n"
+                "1. Nếu chưa có bước chạy nào vừa kích hoạt, trấn an rõ: 'Chưa có bài kiểm thử nào tự chạy cả — hệ thống chỉ thực thi khi bạn bấm nút xác nhận.'\n"
+                "2. Giải thích dễ hiểu bằng tiếng Việt đời thường, tránh nhồi nhét thuật ngữ khó, nêu ví dụ cụ thể từ các Test Case hiện có (nếu đã có).\n"
+                "3. Nhắc người dùng có thể xem song song tab **Tài liệu**, **Thiết lập** hoặc **Kế hoạch** cố định ở khung bên phải.\n"
+                "4. Tuyệt đối KHÔNG dùng từ 'công tắc' và không bịa dữ liệu chưa quan sát.\n"
+                "5. Bạn đang ở chế độ HỎI ĐÁP (chỉ đọc) — TUYỆT ĐỐI KHÔNG tuyên bố 'Đã cập nhật Kế hoạch Test Case' hay bịa bảng danh sách Test Case đã lưu; nếu người dùng muốn thay đổi kế hoạch, hãy nhắc họ gửi yêu cầu cụ thể như 'Thay kế hoạch bằng...' hoặc dùng `/plan`."
             )
+            sample_cases = [
+                f"{tc.get('id')}: {tc.get('name')}"
+                for g in (proposed_plan or committed_cases)[:3]
+                for tc in (g.get("testCases") or [])[:3]
+            ]
             ctx_blob = (
-                f"URL: {base_url}\nStage: {status_stage}\nOverview: {notes.get('appOverview', 'Chưa khám phá')}\n"
+                f"URL: {base_url or 'Chưa gắn URL'}\nStage: {status_stage}\nOverview: {notes.get('appOverview', 'Chưa khám phá')}\n"
                 f"Detected Roles: {notes.get('detectedRoles', [])}\n"
-                f"CommittedCases: {committed_cnt}, PendingProposalCases: {proposed_cnt}, LatestRun: {bool(latest_run)}"
+                f"CommittedCases: {committed_cnt}, PendingProposalCases: {proposed_cnt}, SampleCases: {sample_cases}, LatestRun: {bool(latest_run)}"
             )
             reply = model.generate_chat(
                 system_prompt + "\n\nNgữ cảnh Project:\n" + ctx_blob,
@@ -548,17 +658,71 @@ def handle_project_agent_chat(payload: dict[str, Any], model: NvidiaModel | None
         except Exception as exc:
             logger.warning("Project QA LLM fallback: %s", exc)
 
-    if status_stage == "DRAFT" and not notes:
-        next_hint = "Hãy bấm **Xác nhận & Khám phá ngay** ở banner phía dưới (hoặc tab **Thiết lập & Nguồn**) để mình quét ứng dụng và đề xuất bộ Test Case."
+    norm_q = message.lower()
+    if any(k in norm_q for k in ("hỏng", "dữ liệu", "production", "an toàn", "xóa dữ liệu")):
+        coaching = (
+            "Chưa có bài kiểm thử nào tự chạy cả — Agent chỉ chạy khi bạn bấm nút xác nhận.\n\n"
+            "- Khi khám phá (`Khám phá`), trình duyệt chỉ đọc giao diện, đường dẫn và biểu mẫu.\n"
+            "- Khi chạy test thật, các ca tạo dữ liệu thường dùng nhãn riêng (ví dụ tiền tố kiểm thử) hoặc chạy trên môi trường **Staging / Local**. Nếu là **Production**, bạn nên chọn chế độ Production ở tab **Thiết lập** hoặc bỏ chọn các ca ghi/xóa dữ liệu ở tab **Kế hoạch**."
+        )
+        return {
+            "assistantMessage": coaching,
+            "actionType": "PROJECT_QA_CONVERSATION",
+            "cardType": None,
+            "cardPayload": None,
+            "updatedState": updated_state,
+            "triggerRun": None,
+        }
+
+    if any(k in norm_q for k in ("quy trình", "hoạt động thế nào", "bắt đầu", "chuẩn bị gì", "như thế nào")):
+        coaching = (
+            "Chưa có bài kiểm thử nào chạy cả. Quy trình chuẩn gồm 4 bước nhẹ nhàng:\n"
+            "1. **Thiết lập**: Bạn dán URL ứng dụng (và đính kèm PRD / tài khoản test nếu có).\n"
+            "2. **Khám phá**: Bạn bấm xác nhận để Agent duyệt trang và ghi chú cấu trúc.\n"
+            "3. **Duyệt Kế hoạch**: Agent đề xuất danh sách Test Case ở tab **Kế hoạch** bên phải để bạn đọc, hỏi lại từng dòng assertion hoặc bỏ chọn.\n"
+            "4. **Chạy & Báo cáo**: Chỉ khi bạn bấm **Áp dụng & Chạy**, Agent mới thực thi và giải thích nguyên nhân lỗi.\n\n"
+            "Bạn có thể xem thêm hướng dẫn chi tiết ở **Khung Tài liệu** ngay bên phải!"
+        )
+        return {
+            "assistantMessage": coaching,
+            "actionType": "PROJECT_QA_CONVERSATION",
+            "cardType": None,
+            "cardPayload": None,
+            "updatedState": updated_state,
+            "triggerRun": None,
+        }
+
+    if any(k in norm_q for k in ("test case", "assertion", "kế hoạch", "kiểm chứng", "bước")):
+        coaching = (
+            "Mỗi **Test Case** trong tab **Kế hoạch** hoặc **Test Cases** gồm 3 phần:\n"
+            "- **Mục tiêu**: Kịch bản cần kiểm chứng (ví dụ đăng nhập, thêm dữ liệu, kiểm tra phân quyền).\n"
+            "- **Các bước thao tác**: Trình tự Agent mở trang, nhập liệu, bấm nút.\n"
+            "- **Kiểm chứng (Assertion)**: Điều kiện đúng/sai để đánh dấu `PASSED` hay `FAILED`.\n\n"
+            "Bạn có thể hỏi trực tiếp tên một Test Case bất kỳ hoặc yêu cầu mình thêm/bớt bằng chat!"
+        )
+        return {
+            "assistantMessage": coaching,
+            "actionType": "PROJECT_QA_CONVERSATION",
+            "cardType": None,
+            "cardPayload": None,
+            "updatedState": updated_state,
+            "triggerRun": None,
+        }
+
+    if not base_url:
+        next_hint = "Hiện dự án đang ở chế độ **Bản nháp (Draft)** chưa gắn URL. Bạn có thể hỏi thêm về quy trình ở đây, xem **Khung Tài liệu** bên phải, hoặc dán URL ứng dụng (ví dụ `http://localhost:3000`) khi sẵn sàng."
+    elif status_stage == "DRAFT" and not notes:
+        next_hint = "Chưa có kiểm thử nào tự chạy. Bạn hãy kiểm tra tab **Thiết lập** bên phải rồi bấm **Tạo Dự án & Khám phá** ở thẻ xác nhận phía dưới khi sẵn sàng."
     elif proposed_cnt > 0:
-        next_hint = f"Hiện đang có **{proposed_cnt} Test Cases** chờ duyệt ở tab **Đề xuất Kế hoạch** — bạn có thể bỏ tick, chỉnh sửa rồi bấm **Áp dụng & Chạy**."
+        next_hint = f"Hiện đang có **{proposed_cnt} Test Cases** chờ duyệt ở tab **Kế hoạch** — bạn có thể đọc từng bước, bỏ tick, chỉnh sửa rồi bấm **Chỉ lưu** hoặc **Áp dụng & Chạy**."
     elif committed_cnt > 0:
         next_hint = f"Project đã có **{committed_cnt} Test Cases** sẵn sàng. Bạn có thể gõ `/run` để chạy hoặc `/plan` để đề xuất thêm ca mới."
     else:
         next_hint = "Bạn có thể gõ `/plan` để mình đề xuất bộ Test Case động hoặc bấm nút **+** để đính kèm GitHub/PRD/RBAC."
 
+    target_label = f"`{base_url}`" if base_url else "Bản nháp mới"
     return {
-        "assistantMessage": f"Chào bạn! Mình đang phụ trách Project `{base_url}`. {next_hint}",
+        "assistantMessage": f"Chào bạn! Mình đang phụ trách {target_label}. {next_hint}",
         "actionType": "PROJECT_QA_CONVERSATION",
         "cardType": None,
         "cardPayload": None,

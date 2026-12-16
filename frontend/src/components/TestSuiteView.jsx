@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { api, date, number, statusLabels, suiteRunning } from '../api'
 import useSuiteStream from '../useSuiteStream'
 import AgentActionGraph from './AgentActionGraph'
@@ -70,6 +70,7 @@ export default function TestSuiteView({
   const stream = useSuiteStream(initialSuite?.id || null, token, initialSuite)
   const activeSuite = stream.suite || initialSuite
   const isRunning = suiteRunning(activeSuite?.runStatus)
+  const refreshedCompletedRunRef = useRef(null)
 
   // Sync Project targetUrl when activeProject changes
   useEffect(() => {
@@ -159,12 +160,19 @@ export default function TestSuiteView({
 
   // Refresh Project messages when a live run reaches a terminal status
   useEffect(() => {
-    if (activeProject?.id && activeSuite?.runStatus === 'COMPLETED' && activeSuite?.aiReport) {
+    if (
+      activeProject?.id
+      && activeSuite?.id
+      && activeSuite?.runStatus === 'COMPLETED'
+      && activeSuite?.aiReport
+      && refreshedCompletedRunRef.current !== activeSuite.id
+    ) {
+      refreshedCompletedRunRef.current = activeSuite.id
       api(`/projects/${activeProject.id}`, { token })
         .then(p => onProjectUpdated?.(p))
         .catch(() => {})
     }
-  }, [activeProject?.id, activeSuite?.runStatus, activeSuite?.aiReport, token, onProjectUpdated])
+  }, [activeProject?.id, activeSuite?.id, activeSuite?.runStatus, activeSuite?.aiReport, token, onProjectUpdated])
 
   useEffect(() => {
     if (notice) {
@@ -192,12 +200,12 @@ export default function TestSuiteView({
   )
 
   useEffect(() => {
-    if (stream.activeCaseId) {
+    if (isRunning && stream.activeCaseId) {
       setSelectedCaseId(stream.activeCaseId)
     } else if (allCases.length && !allCases.some(c => c.id === selectedCaseId)) {
       setSelectedCaseId(allCases.find(c => c.status === 'FAILED')?.id || allCases[0].id)
     }
-  }, [stream.activeCaseId, allCases, selectedCaseId])
+  }, [isRunning, stream.activeCaseId, allCases, selectedCaseId])
 
   const selectedCase = useMemo(
     () => allCases.find(c => c.id === selectedCaseId) || allCases[0] || null,

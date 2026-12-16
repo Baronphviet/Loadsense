@@ -44,13 +44,62 @@ function emit(obj) {
   process.stdout.write(`${JSON.stringify(obj)}\n`)
 }
 
-function isAllowedUrl(rawUrl, allowedHosts) {
+function withTimeout(promise, ms, fallback = undefined) {
+  let timer = null
+  return Promise.race([
+    Promise.resolve(promise).finally(() => { if (timer) clearTimeout(timer) }),
+    new Promise(resolve => { timer = setTimeout(() => resolve(fallback), ms) }),
+  ])
+}
+
+function isSameSiteUrl(urlA, urlB) {
+  try {
+    const ha = new URL(urlA).hostname.toLowerCase()
+    const hb = new URL(urlB).hostname.toLowerCase()
+    if (ha === hb) return true
+    const pa = ha.split('.')
+    const pb = hb.split('.')
+    return pa.length >= 2 && pb.length >= 2 && pa.slice(-2).join('.') === pb.slice(-2).join('.')
+  } catch {
+    return true
+  }
+}
+
+function isPrivateOrInternalHost(hostname) {
+  const h = String(hostname || '').trim().toLowerCase().replace(/^\[|\]$/g, '')
+  if (!h) return true
+  if (h === 'localhost' || h === '0.0.0.0' || h === '::1' || h.endsWith('.local') || h.endsWith('.internal')) return true
+  if (!h.includes('.') && !h.includes(':')) return true
+  if (/^(127\.|10\.|192\.168\.|169\.254\.)/.test(h)) return true
+  if (/^172\.(1[6-9]|2\d|3[01])\./.test(h)) return true
+  if (/^(fc|fd|fe80)[:0-9a-f]*:/i.test(h)) return true
+  return false
+}
+
+function normalizeRouteKey(rawUrl) {
+  try {
+    const u = new URL(rawUrl)
+    const p = u.pathname.replace(/\/$/, '') || '/'
+    return `${u.origin}${p}${u.search || ''}`
+  } catch {
+    return String(rawUrl || '').split('#')[0].replace(/\/$/, '')
+  }
+}
+
+function isAllowedUrl(rawUrl, allowedHosts, resourceType = 'other') {
   try {
     const u = new URL(rawUrl)
     if (!['http:', 'https:'].includes(u.protocol)) return false
     if (!allowedHosts || allowedHosts.length === 0) return true
     const host = u.hostname.toLowerCase()
-    return allowedHosts.some(h => host === h.toLowerCase())
+    if (allowedHosts.some(h => host === h.toLowerCase())) return true
+    if (isPrivateOrInternalHost(host)) return false
+    const hasPublicTarget = allowedHosts.some(h => !isPrivateOrInternalHost(h))
+    if (!hasPublicTarget) return false
+    if (allowedHosts.some(h => !isPrivateOrInternalHost(h) && host.endsWith(`.${h.toLowerCase()}`))) {
+      return true
+    }
+    return resourceType !== 'document'
   } catch {
     return false
   }
@@ -63,19 +112,24 @@ async function attachCollectors(page, allowedHosts) {
   const failedRequests = []
   const requestCounts = {}
   const pendingBodies = []
+  const abortedUrls = new Set()
 
   await page.route('**/*', route => {
-    const reqUrl = route.request().url()
-    if (reqUrl.startsWith('data:') || reqUrl.startsWith('blob:') || isAllowedUrl(reqUrl, allowedHosts)) {
+    const req = route.request()
+    const reqUrl = req.url()
+    if (reqUrl.startsWith('data:') || reqUrl.startsWith('blob:') || isAllowedUrl(reqUrl, allowedHosts, req.resourceType())) {
       route.continue()
     } else {
+      abortedUrls.add(reqUrl)
       route.abort('blockedbyclient')
     }
   })
 
   page.on('console', msg => {
     if (msg.type() === 'error') {
-      consoleErrors.push(msg.text().slice(0, 400))
+      const txt = msg.text().slice(0, 400)
+      if (/ERR_BLOCKED_BY_CLIENT/i.test(txt)) return
+      consoleErrors.push(txt)
     }
   })
   page.on('pageerror', err => {
@@ -83,7 +137,7 @@ async function attachCollectors(page, allowedHosts) {
   })
   page.on('requestfailed', req => {
     const reason = req.failure()?.errorText || 'net::ERR_FAILED'
-    if (reason === 'net::ERR_BLOCKED_BY_CLIENT') return
+    if (reason.toUpperCase().startsWith('NET::ERR_BLOCKED_BY_CLIENT') || abortedUrls.has(req.url())) return
     failedRequests.push({
       method: req.method(),
       url: req.url(),
@@ -99,12 +153,15 @@ async function attachCollectors(page, allowedHosts) {
       const key = `${req.method()}:${url.split('#')[0]}`
       requestCounts[key] = (requestCounts[key] || 0) + 1
     }
+    const isSameSite = !allowedHosts?.length || allowedHosts.some(h => isSameSiteUrl(url, `https://${h}`))
+    if (!isSameSite && res.status() < 400) return
+    if (pendingBodies.length >= 120) return
     const task = (async () => {
       let bodySnippet = ''
       let setCookies = []
       let headers = {}
       try {
-        headers = await res.allHeaders()
+        headers = await withTimeout(res.allHeaders(), 1000, res.headers() || {}) || {}
         const rawCookieHeader = headers['set-cookie']
         if (rawCookieHeader) {
           setCookies = rawCookieHeader.split(/\r?\n/).filter(Boolean)
@@ -113,11 +170,11 @@ async function attachCollectors(page, allowedHosts) {
         headers = res.headers() || {}
       }
       const ct = String(headers['content-type'] || '').toLowerCase()
-      if (['document', 'xhr', 'fetch'].includes(rType) || res.status() >= 400) {
+      if (!ct.includes('event-stream') && (['document', 'xhr', 'fetch'].includes(rType) || res.status() >= 400)) {
         if (ct.includes('json') || ct.includes('text') || ct.includes('html') || ct.includes('xml') || !ct) {
           try {
-            const text = await res.text()
-            bodySnippet = text.slice(0, 4000)
+            const text = await withTimeout(res.text(), 1200, '')
+            bodySnippet = String(text || '').slice(0, 4000)
           } catch {
             bodySnippet = ''
           }
@@ -150,7 +207,7 @@ async function attachCollectors(page, allowedHosts) {
       return exchanges
     },
     async flush() {
-      await Promise.allSettled(pendingBodies.splice(0, pendingBodies.length))
+      await withTimeout(Promise.allSettled(pendingBodies.splice(0, pendingBodies.length)), 2000)
       return {
         exchanges: exchanges.splice(0, exchanges.length),
         consoleErrors: consoleErrors.splice(0, consoleErrors.length),
@@ -177,14 +234,37 @@ async function inspectDom(page) {
       selector: a.id ? `#${CSS.escape(a.id)}` : `a[href="${(a.getAttribute('href') || '').replace(/"/g, '\\"')}"]`,
     })).filter(l => l.resolvedHref.startsWith('http')).slice(0, 45)
 
+    const isTrulyVisible = el => {
+      const rect = el.getBoundingClientRect()
+      if (rect.width < 4 || rect.height < 4) return false
+      const st = window.getComputedStyle(el)
+      if (!st || st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity || '1') <= 0.05) return false
+      if (el.hasAttribute('hidden') || el.getAttribute('aria-hidden') === 'true') return false
+      if (String(el.id || '').toLowerCase().includes('hidden-input')) return false
+      if (st.clip === 'rect(0px, 0px, 0px, 0px)' || st.clipPath === 'inset(50%)') return false
+      return true
+    }
+
+    const safeInputSelector = (el, fallback) => {
+      const tag = el.tagName.toLowerCase()
+      const testId = el.getAttribute('data-testid')
+      if (testId) return `[data-testid="${testId}"]`
+      const id = el.id || ''
+      const ph = el.getAttribute('placeholder') || ''
+      const isGeneratedId = !id || /^:r|_r_|base-ui-/i.test(id)
+      if (!isGeneratedId) return `#${CSS.escape(id)}`
+      if (el.getAttribute('name')) return `${tag}[name="${el.getAttribute('name')}"]`
+      if (ph) return `${tag}[placeholder="${ph.replace(/"/g, '\\"')}"]`
+      return fallback
+    }
+
     const buttons = Array.from(document.querySelectorAll('button, [role="button"], input[type="submit"], input[type="button"]'))
       .map((b, idx) => {
-        const rect = b.getBoundingClientRect()
-        const visible = rect.width > 0 && rect.height > 0
+        const visible = isTrulyVisible(b)
         const text = (b.innerText || b.getAttribute('value') || b.getAttribute('aria-label') || '').trim().slice(0, 80)
         let selector = ''
         if (b.getAttribute('data-testid')) selector = `[data-testid="${b.getAttribute('data-testid')}"]`
-        else if (b.id) selector = `#${CSS.escape(b.id)}`
+        else if (b.id && !/^:r|_r_|base-ui-/i.test(b.id)) selector = `#${CSS.escape(b.id)}`
         else if (b.name) selector = `${b.tagName.toLowerCase()}[name="${b.name}"]`
         else selector = `${b.tagName.toLowerCase()}:nth-of-type(${idx + 1})`
         return { index: idx, text, type: b.getAttribute('type') || '', visible, selector }
@@ -228,12 +308,45 @@ async function inspectDom(page) {
     }).slice(0, 10)
 
     const searchInputs = Array.from(document.querySelectorAll('input[type="search"], input[placeholder*="search" i], input[placeholder*="tìm" i], input[name*="search" i], input[name="q"]'))
+      .filter(isTrulyVisible)
       .map(inp => ({
-        selector: inp.id ? `#${CSS.escape(inp.id)}` : inp.name ? `input[name="${inp.name}"]` : 'input[type="search"]',
+        selector: safeInputSelector(inp, 'input[type="search"], input[placeholder*="search" i]'),
         placeholder: inp.getAttribute('placeholder') || '',
         name: inp.getAttribute('name') || '',
       }))
       .slice(0, 5)
+
+    const standaloneInputs = Array.from(document.querySelectorAll('input, textarea, [contenteditable="true"]'))
+      .filter(el => {
+        if (el.closest('form')) return false
+        if (!isTrulyVisible(el)) return false
+        const t = (el.getAttribute('type') || el.tagName.toLowerCase()).toLowerCase()
+        return !['hidden', 'submit', 'button', 'checkbox', 'radio', 'file', 'image', 'reset'].includes(t)
+      })
+      .map((el, idx) => {
+        const tag = el.tagName.toLowerCase()
+        const t = (el.getAttribute('type') || tag).toLowerCase()
+        const firstCls = Array.from(el.classList || []).find(c => /^[a-zA-Z_-][a-zA-Z0-9_-]*$/.test(c))
+        const ph = el.getAttribute('placeholder') || ''
+        const fallback = firstCls ? `${tag}.${firstCls}` : `${tag}:nth-of-type(${idx + 1})`
+        const selector = safeInputSelector(el, fallback)
+        return {
+          selector,
+          type: t,
+          placeholder: ph,
+          label: el.getAttribute('aria-label') || '',
+          className: (el.getAttribute('class') || '').slice(0, 80),
+        }
+      })
+      .slice(0, 12)
+
+    const checkboxes = Array.from(document.querySelectorAll('input[type="checkbox"]'))
+      .filter(isTrulyVisible)
+      .map((el, idx) => ({
+        selector: safeInputSelector(el, el.className ? `input.${String(el.className).trim().split(/\s+/)[0]}` : `input[type="checkbox"]:nth-of-type(${idx + 1})`),
+        label: el.getAttribute('aria-label') || '',
+      }))
+      .slice(0, 6)
 
     const brokenImages = Array.from(document.querySelectorAll('img'))
       .filter(img => img.complete && img.naturalWidth === 0)
@@ -259,6 +372,8 @@ async function inspectDom(page) {
       buttons,
       forms,
       searchInputs,
+      standaloneInputs,
+      checkboxes,
       hasPasswordInput,
       domMetrics: {
         brokenImages,
@@ -275,7 +390,7 @@ async function inspectDom(page) {
 
 async function takeShot(page) {
   try {
-    const buf = await page.screenshot({ type: 'jpeg', quality: 50 })
+    const buf = await page.screenshot({ type: 'jpeg', quality: 50, timeout: 3500, animations: 'disabled' })
     return `data:image/jpeg;base64,${buf.toString('base64')}`
   } catch {
     return ''
@@ -299,25 +414,71 @@ async function getBoundingBox(locator) {
   }
 }
 
+async function pickVisibleLocator(locator) {
+  try {
+    const count = Math.min(10, await locator.count())
+    for (let i = 0; i < count; i++) {
+      const nth = locator.nth(i)
+      if (await nth.isVisible().catch(() => false)) {
+        return nth
+      }
+    }
+    return count > 0 ? locator.first() : null
+  } catch {
+    return null
+  }
+}
+
 async function resolveLocator(page, step) {
   const candidates = []
-  if (step.selector) candidates.push(page.locator(step.selector).first())
-  if (step.testId) candidates.push(page.getByTestId(step.testId).first())
+  if (step.selector) candidates.push(page.locator(step.selector))
+  if (step.testId) candidates.push(page.getByTestId(step.testId))
   if (step.fallbackText) {
-    candidates.push(page.getByRole('button', { name: step.fallbackText }).first())
-    candidates.push(page.getByRole('link', { name: step.fallbackText }).first())
-    candidates.push(page.getByPlaceholder(step.fallbackText).first())
-    candidates.push(page.getByLabel(step.fallbackText).first())
-    candidates.push(page.getByText(step.fallbackText).first())
+    candidates.push(page.getByRole('link', { name: step.fallbackText }))
+    candidates.push(page.getByRole('button', { name: step.fallbackText }))
+    candidates.push(page.getByPlaceholder(step.fallbackText))
+    candidates.push(page.getByLabel(step.fallbackText))
+    candidates.push(page.getByText(step.fallbackText))
   }
+  let firstPresent = null
   for (const loc of candidates) {
     try {
-      if (await loc.count() > 0) return loc
+      const count = Math.min(10, await loc.count())
+      if (count <= 0) continue
+      if (!firstPresent) firstPresent = loc.first()
+      for (let i = 0; i < count; i++) {
+        const nth = loc.nth(i)
+        if (await nth.isVisible().catch(() => false)) {
+          return nth
+        }
+      }
     } catch {
       // try next fallback tier
     }
   }
-  return page.locator(step.selector || 'body').first()
+  return firstPresent || page.locator(step.selector || 'body').first()
+}
+
+async function dismissBlockingOverlays(page) {
+  const dismissSelectors = [
+    'button[aria-label*="dismiss" i]',
+    'button[aria-label*="close" i]',
+    'button:has-text("Dismiss")',
+    'button:has-text("Accept")',
+  ]
+  for (const sel of dismissSelectors) {
+    try {
+      const btn = await pickVisibleLocator(page.locator(sel))
+      if (btn && await btn.isVisible().catch(() => false)) {
+        await btn.click({ timeout: 1200 }).catch(() => {})
+        await page.waitForTimeout(200)
+        return true
+      }
+    } catch {
+      // ignore dismiss errors
+    }
+  }
+  return false
 }
 
 async function executeCaseInBrowser(browser, casePayload, allowedHosts, roleStates = {}, onStep = null) {
@@ -336,9 +497,24 @@ async function executeCaseInBrowser(browser, casePayload, allowedHosts, roleStat
   const caseStart = Date.now()
   let lastScreenshot = ''
   const steps = casePayload.steps || []
+  let priorActionFailed = false
 
   try {
     for (let i = 0; i < steps.length; i++) {
+      if (Date.now() - caseStart > 45000) {
+        stepLogs.push({
+          stepNumber: i + 1,
+          action: steps[i].label || `${steps[i].kind} timeout`,
+          status: 'FAILED',
+          durationMs: Date.now() - caseStart,
+          detail: 'Quá thời gian thực thi tối đa cho phép của kịch bản (45s)',
+          screenshot: lastScreenshot,
+          highlightBox: null,
+          currentUrl: page.url(),
+        })
+        if (onStep) onStep(stepLogs[stepLogs.length - 1])
+        break
+      }
       const step = steps[i]
       const stepNum = i + 1
       const sStart = Date.now()
@@ -355,14 +531,14 @@ async function executeCaseInBrowser(browser, casePayload, allowedHosts, roleStat
           if (!step.allowErrorStatus && mainStatus >= 400) stepStatus = 'FAILED'
         } else if (step.kind === 'fill') {
           const loc = await resolveLocator(page, step)
-          await loc.waitFor({ state: 'visible', timeout: 4000 })
+          await loc.waitFor({ state: 'visible', timeout: 6000 })
           highlightBox = await getBoundingBox(loc)
           await loc.fill(String(step.value ?? ''))
           const masked = /pass|mat khau|token|secret/i.test(`${step.selector || ''} ${step.label || ''}`)
           detail = masked ? 'Đã điền dữ liệu bảo mật [ẨN]' : `Đã điền "${String(step.value ?? '').slice(0, 60)}"`
         } else if (step.kind === 'select') {
           const loc = await resolveLocator(page, step)
-          await loc.waitFor({ state: 'visible', timeout: 4000 })
+          await loc.waitFor({ state: 'visible', timeout: 6000 })
           highlightBox = await getBoundingBox(loc)
           await loc.selectOption(String(step.value ?? ''))
           detail = `Đã chọn "${String(step.value ?? '')}"`
@@ -376,28 +552,52 @@ async function executeCaseInBrowser(browser, casePayload, allowedHosts, roleStat
           await page.waitForTimeout(Math.min(4000, Number(step.timeoutMs || 600)))
           detail = 'Chờ trạng thái ổn định'
         } else if (step.kind === 'click') {
-          const loc = await resolveLocator(page, step)
-          await loc.waitFor({ state: 'visible', timeout: 4000 })
+          let loc = await resolveLocator(page, step)
+          await loc.waitFor({ state: 'visible', timeout: 6000 })
           highlightBox = await getBoundingBox(loc)
+          const hrefAttr = await loc.getAttribute('href').catch(() => null)
           const beforeUrl = page.url()
           const beforeTextLen = await page.evaluate(() => (document.body?.innerText || '').length).catch(() => 0)
           const beforeDomNodes = await page.evaluate(() => document.querySelectorAll('*').length).catch(() => 0)
           const beforeExCount = (await page.evaluate(() => window.performance?.getEntriesByType?.('resource')?.length || 0).catch(() => 0))
 
           try {
-            await loc.click({ timeout: 3500 })
+            await loc.click({ timeout: 5000 })
           } catch (clickErr) {
-            stepStatus = 'FAILED'
-            detail = `Không thể bấm phần tử: ${String(clickErr?.message || clickErr).slice(0, 160)}`
-            interactionDefects.push({
-              ruleId: 'UI_ELEMENT_OBSCURED',
-              selector: step.selector || step.fallbackText || 'button',
-              detail,
-            })
+            const dismissed = await dismissBlockingOverlays(page)
+            let retriedOk = false
+            if (dismissed) {
+              loc = await resolveLocator(page, step)
+              try {
+                await loc.click({ timeout: 4000 })
+                retriedOk = true
+              } catch {
+                retriedOk = false
+              }
+            }
+            if (!retriedOk) {
+              stepStatus = 'FAILED'
+              detail = `Không thể bấm phần tử: ${String(clickErr?.message || clickErr).slice(0, 160)}`
+              interactionDefects.push({
+                ruleId: 'UI_ELEMENT_OBSCURED',
+                selector: step.selector || step.fallbackText || 'button',
+                detail,
+              })
+            }
           }
 
           if (stepStatus === 'PASSED') {
-            await page.waitForTimeout(800)
+            const expectsNav = Boolean(hrefAttr && !hrefAttr.startsWith('#') && !hrefAttr.startsWith('javascript:'))
+            if (expectsNav) {
+              await page.waitForURL(u => u.toString() !== beforeUrl, { timeout: 4500 }).catch(() => {})
+              if (page.url() === beforeUrl && hrefAttr.startsWith('/')) {
+                await dismissBlockingOverlays(page)
+                loc = await resolveLocator(page, step)
+                await loc.click({ timeout: 4000 }).catch(() => {})
+                await page.waitForURL(u => u.toString() !== beforeUrl, { timeout: 3500 }).catch(() => {})
+              }
+            }
+            await page.waitForTimeout(expectsNav ? 450 : 800)
             await page.waitForLoadState('networkidle', { timeout: 1500 }).catch(() => {})
             const afterUrl = page.url()
             const afterTextLen = await page.evaluate(() => (document.body?.innerText || '').length).catch(() => 0)
@@ -422,31 +622,50 @@ async function executeCaseInBrowser(browser, casePayload, allowedHosts, roleStat
           }
         } else if (step.kind === 'assert_url') {
           const expected = String(step.value || '')
-          const cur = page.url()
-          if (expected && !cur.toLowerCase().includes(expected.toLowerCase())) {
+          if (priorActionFailed) {
             stepStatus = 'FAILED'
-            detail = `URL hiện tại (${cur}) không chứa '${expected}'`
+            detail = 'Không thể xác minh kết quả vì bước thao tác trước đó đã thất bại'
           } else {
-            detail = `URL hợp lệ: ${cur}`
+            if (expected) {
+              await page.waitForURL(u => u.toString().toLowerCase().includes(expected.toLowerCase()), { timeout: 3500 }).catch(() => {})
+            }
+            const cur = page.url()
+            if (expected && !cur.toLowerCase().includes(expected.toLowerCase())) {
+              stepStatus = 'FAILED'
+              priorActionFailed = true
+              detail = `URL hiện tại (${cur}) không chứa '${expected}'`
+            } else {
+              detail = `URL hợp lệ: ${cur}`
+            }
           }
         } else if (step.kind === 'assert_text') {
           const expected = String(step.value || '')
-          const bodyText = await page.evaluate(() => document.body?.innerText || '').catch(() => '')
-          if (expected && !bodyText.toLowerCase().includes(expected.toLowerCase())) {
+          if (priorActionFailed) {
             stepStatus = 'FAILED'
-            detail = `Không thấy nội dung kỳ vọng: "${expected}"`
+            detail = 'Không thể xác minh kết quả vì bước thao tác trước đó đã thất bại'
           } else {
-            detail = `Khớp nội dung "${expected}"`
+            const bodyText = await page.evaluate(() => document.body?.innerText || '').catch(() => '')
+            if (expected && !bodyText.toLowerCase().includes(expected.toLowerCase())) {
+              stepStatus = 'FAILED'
+              detail = `Không thấy nội dung kỳ vọng: "${expected}"`
+            } else {
+              detail = `Khớp nội dung "${expected}"`
+            }
           }
         } else if (step.kind === 'assert_visible') {
-          const loc = await resolveLocator(page, step)
-          const visible = await loc.isVisible().catch(() => false)
-          if (!visible) {
+          if (priorActionFailed) {
             stepStatus = 'FAILED'
-            detail = `Phần tử kỳ vọng không hiển thị: ${step.selector || step.fallbackText}`
+            detail = 'Không thể xác minh kết quả vì bước thao tác trước đó đã thất bại'
           } else {
-            highlightBox = await getBoundingBox(loc)
-            detail = 'Phần tử hiển thị đúng'
+            const loc = await resolveLocator(page, step)
+            const visible = await loc.isVisible().catch(() => false)
+            if (!visible) {
+              stepStatus = 'FAILED'
+              detail = `Phần tử kỳ vọng không hiển thị: ${step.selector || step.fallbackText}`
+            } else {
+              highlightBox = await getBoundingBox(loc)
+              detail = 'Phần tử hiển thị đúng'
+            }
           }
         } else if (step.kind === 'assert_status') {
           const exp = String(step.value || '<400')
@@ -491,6 +710,10 @@ async function executeCaseInBrowser(browser, casePayload, allowedHosts, roleStat
         detail = String(err?.message || err).slice(0, 220)
       }
 
+      if (stepStatus === 'FAILED' && ['goto', 'fill', 'click', 'select', 'press'].includes(step.kind)) {
+        priorActionFailed = true
+      }
+
       const shot = await takeShot(page)
       if (shot) lastScreenshot = shot
       const stepObj = {
@@ -507,9 +730,10 @@ async function executeCaseInBrowser(browser, casePayload, allowedHosts, roleStat
       if (onStep) onStep(stepObj)
     }
 
-    const dom = await inspectDom(page).catch(() => ({
+    const fallbackDom = {
       url: page.url(), title: '', headings: [], excerpt: '', domMetrics: {}, rawHtml: '',
-    }))
+    }
+    const dom = await withTimeout(inspectDom(page).catch(() => fallbackDom), 4000, fallbackDom)
     const net = await collector.flush()
 
     return {
@@ -524,7 +748,7 @@ async function executeCaseInBrowser(browser, casePayload, allowedHosts, roleStat
       ...net,
     }
   } finally {
-    await context.close().catch(() => {})
+    await withTimeout(context.close().catch(() => {}), 3000)
   }
 }
 
@@ -537,8 +761,9 @@ async function bootstrapRoleSessions(browser, authProfiles, allowedHosts) {
     const page = await ctx.newPage()
     try {
       await page.route('**/*', route => {
-        const reqUrl = route.request().url()
-        if (reqUrl.startsWith('data:') || reqUrl.startsWith('blob:') || isAllowedUrl(reqUrl, allowedHosts)) {
+        const req = route.request()
+        const reqUrl = req.url()
+        if (reqUrl.startsWith('data:') || reqUrl.startsWith('blob:') || isAllowedUrl(reqUrl, allowedHosts, req.resourceType())) {
           route.continue()
         } else {
           route.abort('blockedbyclient')
@@ -625,7 +850,8 @@ async function runSession(cmd) {
       const collector = await attachCollectors(page, cmd.allowedHosts || [])
       const rootOrigin = new URL(cmd.url).origin
       const queue = [{ url: cmd.url, depth: 0 }]
-      const visited = new Set([cmd.url.split('#')[0].replace(/\/$/, '')])
+      const visited = new Set([normalizeRouteKey(cmd.url)])
+      const visitedFinal = new Set()
       const pages = []
       let rootScreenshot = ''
       let rootDom = null
@@ -649,13 +875,20 @@ async function runSession(cmd) {
             continue
           }
           const dom = await inspectDom(page)
+          const finalUrl = dom.url || page.url()
+          const finalKey = normalizeRouteKey(finalUrl)
+          if (item.depth > 0 && visitedFinal.has(finalKey)) {
+            await collector.flush()
+            continue
+          }
+          visitedFinal.add(finalKey)
+          visited.add(finalKey)
           if (item.depth === 0) {
             rootDom = dom
             rootStatus = status
             rootScreenshot = await takeShot(page)
           }
           const net = await collector.flush()
-          const finalUrl = dom.url || page.url()
           const finalPath = (() => { try { return new URL(finalUrl).pathname || '/' } catch { return '/' } })()
           const redirectedToLogin = /login|signin|auth/.test(finalPath.toLowerCase()) && !/login|signin|auth/.test(item.url.toLowerCase())
           pages.push({
@@ -672,6 +905,9 @@ async function runSession(cmd) {
             forms: dom.forms,
             buttons: dom.buttons,
             searchInputs: dom.searchInputs,
+            standaloneInputs: dom.standaloneInputs || [],
+            checkboxes: dom.checkboxes || [],
+            links: (dom.links || []).slice(0, 12),
             linksCount: dom.links.length,
             exchanges: net.exchanges,
             consoleErrors: net.consoleErrors,
@@ -683,7 +919,7 @@ async function runSession(cmd) {
             for (const lnk of dom.links) {
               if (!lnk.resolvedHref.startsWith(rootOrigin)) continue
               const clean = lnk.resolvedHref.split('#')[0]
-              const key = clean.replace(/\/$/, '')
+              const key = normalizeRouteKey(clean)
               if (!visited.has(key) && queue.length + pages.length < maxPages * 2) {
                 visited.add(key)
                 queue.push({ url: clean, depth: item.depth + 1 })
@@ -728,12 +964,40 @@ async function runSession(cmd) {
           const idx = cursor++
           const tc = cases[idx]
           emit({ event: 'case_started', caseId: tc.id })
-          const result = await executeCaseInBrowser(
-            browser,
-            tc,
-            cmd.allowedHosts || [],
-            roleStates,
-            stepObj => emit({ event: 'step', caseId: tc.id, step: stepObj }),
+          const fallbackTimeoutResult = {
+            ok: false,
+            status: 0,
+            latencyMs: 55000,
+            finalUrl: tc.targetUrl || '',
+            screenshot: '',
+            stepLogs: [{
+              stepNumber: 1,
+              action: tc.name || 'Browser execution',
+              status: 'FAILED',
+              durationMs: 55000,
+              detail: 'Phiên duyệt trình duyệt vượt quá giới hạn 55 giây cho kịch bản này.',
+              screenshot: '',
+              highlightBox: null,
+              currentUrl: tc.targetUrl || '',
+            }],
+            interactionDefects: [],
+            dom: { url: tc.targetUrl || '', title: '', headings: [], excerpt: '', domMetrics: {}, rawHtml: '' },
+            exchanges: [],
+            consoleErrors: [],
+            pageErrors: [],
+            failedRequests: [],
+            requestCounts: {},
+          }
+          const result = await withTimeout(
+            executeCaseInBrowser(
+              browser,
+              tc,
+              cmd.allowedHosts || [],
+              roleStates,
+              stepObj => emit({ event: 'step', caseId: tc.id, step: stepObj }),
+            ).catch(() => fallbackTimeoutResult),
+            55000,
+            fallbackTimeoutResult,
           )
           emit({ event: 'case_done', caseId: tc.id, result })
         }

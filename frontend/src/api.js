@@ -28,12 +28,13 @@ export function websocketUrl() {
 }
 
 export const terminal = status => ['COMPLETED', 'STOPPED', 'FAILED'].includes(status)
-export const suiteRunning = runStatus => ['RUNNING_BROWSER', 'RUNNING_LOAD_PROBE'].includes(runStatus)
+export const suiteRunning = runStatus => ['RUNNING_BROWSER', 'GENERATING_REPORT', 'RUNNING_LOAD_PROBE'].includes(runStatus)
 
 export const statusLabels = {
   PENDING: 'Đang chờ',
   RUNNING: 'Đang chạy',
   RUNNING_BROWSER: 'Đang duyệt trình duyệt',
+  GENERATING_REPORT: 'Đang tổng hợp báo cáo AI',
   RUNNING_LOAD_PROBE: 'Đang đo điểm nghẽn',
   COMPLETED: 'Hoàn thành',
   STOPPED: 'Đã dừng',

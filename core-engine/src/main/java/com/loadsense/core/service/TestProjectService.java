@@ -139,7 +139,7 @@ public class TestProjectService {
             }
         }
         if (extractedUrl == null) {
-            throw ApiException.invalid("Vui lòng nhập URL ứng dụng cần kiểm thử (ví dụ http://localhost:3000 hoặc dán URL vào khung mô tả).");
+            return createUrlLessDraft(owner, req, promptText);
         }
         URI uri = policy.validateEndpointForProbe(extractedUrl, "GET", Map.of(), null, owner, true);
         String derivedName = trimOrNull(req.name());
@@ -208,6 +208,9 @@ public class TestProjectService {
     @Transactional
     public TestProjectDetail analyze(UUID owner, UUID projectId) {
         TestProject p = owned(owner, projectId);
+        if (p.baseUrl == null || p.baseUrl.isBlank()) {
+            throw ApiException.invalid("Dự án chưa có URL đích. Hãy dán URL vào khung chat hoặc nhập ở tab Thiết lập trước khi khám phá.");
+        }
         policy.validateEndpointForProbe(p.baseUrl, "GET", Map.of(), null, owner, true);
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("baseUrl", p.baseUrl);
@@ -439,6 +442,9 @@ public class TestProjectService {
 
     public TestSuiteView startProjectRun(UUID owner, UUID projectId, StartProjectRunRequest req) {
         TestProject p = owned(owner, projectId);
+        if (p.baseUrl == null || p.baseUrl.isBlank()) {
+            throw ApiException.invalid("Dự án chưa có URL đích. Hãy dán URL vào khung chat hoặc nhập ở tab Thiết lập trước khi chạy kiểm thử.");
+        }
         List<Map<String, Object>> baseCases = decodeList(p.committedCasesJson);
         if (baseCases.isEmpty()) {
             baseCases = decodeList(p.proposedPlanJson);
@@ -613,7 +619,23 @@ public class TestProjectService {
         JsonNode upd = aiRes.path("updatedState");
         if (upd.isObject()) {
             if (upd.hasNonNull("baseUrl") && !upd.path("baseUrl").asText().isBlank()) {
-                p.baseUrl = upd.path("baseUrl").asText();
+                String candidateUrl = upd.path("baseUrl").asText().trim();
+                if (!candidateUrl.equals(p.baseUrl)) {
+                    URI validatedUri = policy.validateEndpointForProbe(candidateUrl, "GET", Map.of(), null, owner, true);
+                    p.baseUrl = validatedUri.toString();
+                    if (p.name == null || p.name.isBlank() || "Dự án mới".equals(p.name)) {
+                        String host = validatedUri.getHost() == null ? "Project" : validatedUri.getHost();
+                        p.name = validatedUri.getPort() > 0 ? (host + ":" + validatedUri.getPort()) : host;
+                    }
+                }
+            }
+            if (upd.hasNonNull("projectType")) {
+                String pt = upd.path("projectType").asText("").trim().toUpperCase(Locale.ROOT);
+                if ("UI".equals(pt) || "API".equals(pt)) p.projectType = pt;
+            }
+            if (upd.hasNonNull("environmentType")) {
+                String et = upd.path("environmentType").asText("").trim().toUpperCase(Locale.ROOT);
+                if ("STAGING".equals(et) || "PRODUCTION".equals(et)) p.environmentType = et;
             }
             if (upd.hasNonNull("githubRepoUrl")) p.githubRepoUrl = trimOrNull(upd.path("githubRepoUrl").asText());
             if (upd.hasNonNull("codeSummary")) p.codeSummaryJson = writeJsonSafe(upd.path("codeSummary"));
@@ -814,6 +836,71 @@ public class TestProjectService {
             m.id, m.projectId, m.sessionId == null ? "session-1" : m.sessionId,
             m.role, m.content, m.actionType, m.cardType, decodeMap(m.cardPayloadJson), m.createdAt
         );
+    }
+
+    private TestProjectDetail createUrlLessDraft(UUID owner, ConversationalProjectRequest req, String promptText) {
+        TestProject p = new TestProject();
+        p.userId = owner;
+        String derivedName = trimOrNull(req.name());
+        p.name = derivedName != null ? derivedName : "Dự án mới";
+        p.description = promptText.isBlank() ? null : promptText.substring(0, Math.min(300, promptText.length()));
+        p.baseUrl = "";
+        p.githubRepoUrl = trimOrNull(req.githubRepoUrl());
+        p.githubBranch = trimOrNull(req.githubBranch());
+        if (req.githubToken() != null && !req.githubToken().isBlank()) {
+            p.githubTokenEnc = vault.encryptString(req.githubToken().trim());
+        }
+        p.docsContext = trimOrNull(req.docsContext());
+        if (req.authRoles() != null && !req.authRoles().isEmpty()) {
+            p.authProfilesEnc = vault.encryptAuthRoles(req.authRoles());
+        }
+        p.projectType = (req.projectType() != null && !req.projectType().isBlank()) ? req.projectType().trim().toUpperCase(Locale.ROOT) : "UI";
+        p.environmentType = (req.environmentType() != null && !req.environmentType().isBlank()) ? req.environmentType().trim().toUpperCase(Locale.ROOT) : "STAGING";
+        p.activeSessionId = "session-1";
+        p.onboardingStatus = "DRAFT";
+        p.updatedAt = Instant.now();
+        TestProject saved = projects.save(p);
+
+        if (!promptText.isBlank()) {
+            ProjectAgentMessage userOpening = new ProjectAgentMessage();
+            userOpening.projectId = saved.id;
+            userOpening.sessionId = saved.activeSessionId;
+            userOpening.role = "user";
+            userOpening.content = promptText;
+            userOpening.createdAt = saved.createdAt.minusMillis(10);
+            messages.save(userOpening);
+        }
+
+        ProjectAgentMessage welcome = new ProjectAgentMessage();
+        welcome.projectId = saved.id;
+        welcome.sessionId = saved.activeSessionId;
+        welcome.role = "assistant";
+        welcome.actionType = "ONBOARDING_GUIDE";
+        welcome.cardType = "ONBOARDING_GUIDE";
+        welcome.content = String.join("\n",
+            "Chào bạn! Mình là **Project Testing Agent** của LoadSense. Hiện dự án đang ở chế độ **Bản nháp (Draft)** — chưa có bất kỳ kiểm thử nào tự động chạy cả.",
+            "",
+            "Lộ trình 4 bước trước khi kiểm thử:",
+            "1. **Thiết lập & Nguồn**: Cung cấp URL ứng dụng (hoặc PRD/GitHub nếu có).",
+            "2. **Khám phá ứng dụng**: Agent mở trình duyệt rà soát các màn hình & luồng chính.",
+            "3. **Duyệt Kế hoạch Test**: Bạn xem, hỏi làm rõ, chỉnh sửa hoặc bỏ chọn từng Test Case.",
+            "4. **Chạy khi bạn xác nhận**: Agent chỉ thực thi và báo cáo khi bạn bấm nút chạy.",
+            "",
+            "Bạn có thể đọc **Khung Tài liệu** bên phải và hỏi mình bất kỳ điều gì trước khi bắt đầu. Khi sẵn sàng, hãy cho mình biết:",
+            "- **URL ứng dụng** cần kiểm thử (Staging/Local hay Production)?",
+            "- **Cách đăng nhập** (tài khoản test RBAC nếu có, hoặc trang công khai)?",
+            "- **Tài liệu PRD / OpenAPI** hoặc luồng bạn muốn ưu tiên kiểm tra trước?"
+        );
+        welcome.cardPayloadJson = writeJsonSafe(Map.of(
+            "stage", "DRAFT_NO_URL",
+            "suggestedPrompts", List.of(
+                "Quy trình kiểm thử diễn ra thế nào?",
+                "Chạy test có làm thay đổi dữ liệu thật không?",
+                "Tôi cần chuẩn bị gì trước khi chạy test?"
+            )
+        ));
+        messages.save(welcome);
+        return get(owner, saved.id);
     }
 
     private String trimOrNull(String val) {

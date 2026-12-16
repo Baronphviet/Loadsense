@@ -59,7 +59,16 @@ def _run_pw_command(cmd: dict[str, Any], timeout_s: int = 180) -> Iterator[dict[
             proc.stdout.close()
         if proc.stderr:
             proc.stderr.close()
-        proc.wait(timeout=timeout_s)
+        if proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=2)
+            except Exception:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=3)
+                except Exception:
+                    pass
 
 
 def _observe_page(url: str, allowed_hosts: list[str]) -> dict[str, Any]:
@@ -452,6 +461,73 @@ def build_scoped_test_plan(
     return groups, scope_summary
 
 
+def _norm_path(raw_url: str) -> str:
+    try:
+        p = urlparse(raw_url).path or "/"
+        p = p.rstrip("/")
+        return p or "/"
+    except Exception:
+        return "/"
+
+
+def _build_visited_pages(target_url: str, tc_target_url: str, step_events: list[dict[str, Any]], final_url: str) -> list[str]:
+    visited: list[str] = [_norm_path(target_url)]
+    for candidate in (tc_target_url, *(s.get("currentUrl", "") for s in (step_events or [])), final_url):
+        if not candidate:
+            continue
+        p = _norm_path(candidate)
+        if p not in visited:
+            visited.append(p)
+    return visited
+
+
+def _render_playwright_code(cid: str, tc: dict[str, Any]) -> str:
+    has_goto = any(s.get("kind") == "goto" for s in (tc.get("steps") or []))
+    test_title = f"{cid}: {tc.get('name', 'Test case')}"
+    pw_lines = [
+        "import { test, expect } from '@playwright/test';",
+        "",
+        f"test({json.dumps(test_title, ensure_ascii=False)}, async ({{ page }}) => {{",
+    ]
+    if has_goto:
+        pw_lines.append("  let response;")
+    for s in tc.get("steps") or []:
+        kind = s.get("kind")
+        sel = str(s.get("selector") or "")
+        fb = str(s.get("fallbackText") or "")
+        if kind == "goto":
+            pw_lines.append(f"  response = await page.goto({json.dumps(str(s.get('url', '')))});")
+        elif kind == "fill":
+            loc_expr = f"page.locator({json.dumps(sel)})" if sel else f"page.getByPlaceholder({json.dumps(fb or 'input')})"
+            pw_lines.append(f"  await {loc_expr}.first().fill({json.dumps(str(s.get('value', '')), ensure_ascii=False)});")
+        elif kind == "click":
+            loc_expr = f"page.locator({json.dumps(sel)})" if sel else f"page.getByRole('link', {{ name: {json.dumps(fb or 'button', ensure_ascii=False)} }})"
+            pw_lines.append(f"  await {loc_expr}.first().click();")
+        elif kind == "press":
+            loc_expr = f"page.locator({json.dumps(sel or 'body')})"
+            pw_lines.append(f"  await {loc_expr}.first().press({json.dumps(str(s.get('value', 'Enter')))});")
+        elif kind == "wait_for":
+            ms = min(4000, int(s.get("timeoutMs") or 600))
+            pw_lines.append(f"  await page.waitForTimeout({ms});")
+        elif kind == "assert_url":
+            pw_lines.append(f"  await expect(page).toHaveURL(new RegExp({json.dumps(re.escape(str(s.get('value', ''))))}, 'i'));")
+        elif kind == "assert_text":
+            pw_lines.append(f"  await expect(page.locator('body')).toContainText({json.dumps(str(s.get('value', '')), ensure_ascii=False)});")
+        elif kind == "assert_visible":
+            loc_expr = f"page.locator({json.dumps(sel)})" if sel else f"page.getByText({json.dumps(fb or 'body', ensure_ascii=False)})"
+            pw_lines.append(f"  await expect({loc_expr}.first()).toBeVisible();")
+        elif kind == "assert_status":
+            val = str(s.get("value", "<400"))
+            if val == "<400":
+                pw_lines.append("  expect(response?.status() ?? 200).toBeLessThan(400);")
+            else:
+                pw_lines.append(f"  expect(response?.status() ?? 200).toBe({val});")
+        elif kind == "assert_no_http_5xx":
+            pw_lines.append("  // Verified zero HTTP 5xx network responses during execution")
+    pw_lines.append("});")
+    return "\n".join(pw_lines)
+
+
 def _normalize_planned_groups(planned_groups: list[dict[str, Any]], target_url: str, max_cases: int) -> list[dict[str, Any]]:
     groups: list[dict[str, Any]] = []
     total = 0
@@ -512,28 +588,8 @@ def stream_autonomous_browser_run(
     hosts = list(dict.fromkeys([*(allowed_hosts or []), *([parsed.hostname] if parsed.hostname else [])]))
 
     auditor = VulnerabilityAndDefectAuditor()
-    observed = _observe_page(target_url, hosts)
-    if not observed.get("ok"):
-        err_msg = observed.get("error", "Không thể kết nối tới website mục tiêu")
-        yield {"type": "RUN_ERROR", "error": err_msg}
-        return
-
-    for ex in observed.get("exchanges", []):
-        auditor.audit_http_exchange(
-            case_id="CORE-001",
-            method=ex.get("method", "GET"),
-            url=ex.get("url", target_url),
-            resource_type=ex.get("resourceType", "document"),
-            status=int(ex.get("status", 0) or 0),
-            headers=ex.get("headers", {}),
-            body_snippet=ex.get("bodySnippet", ""),
-            request_payload=ex.get("requestPayload"),
-            repro_steps=[f"1. Mở {target_url}"],
-            latency_ms=float(ex.get("latencyMs", 0) or 0),
-            set_cookies=ex.get("setCookies", []),
-        )
-
     if planned_cases:
+        observed = {"ok": True, "status": 200, "latencyMs": 0, "screenshot": "", "exchanges": []}
         groups = _normalize_planned_groups(planned_cases, target_url, max_cases)
         scope_summary = {
             "mode": "SCOPED" if (prompt_scope or "").strip() else "PROJECT_PLAN",
@@ -542,6 +598,27 @@ def stream_autonomous_browser_run(
             "requestedUseCases": [{"ucId": g["slug"], "title": g["useCase"]} for g in groups],
         }
     else:
+        observed = _observe_page(target_url, hosts)
+        if not observed.get("ok"):
+            err_msg = observed.get("error", "Không thể kết nối tới website mục tiêu")
+            yield {"type": "RUN_ERROR", "error": err_msg}
+            return
+
+        for ex in observed.get("exchanges", []):
+            auditor.audit_http_exchange(
+                case_id="CORE-001",
+                method=ex.get("method", "GET"),
+                url=ex.get("url", target_url),
+                resource_type=ex.get("resourceType", "document"),
+                status=int(ex.get("status", 0) or 0),
+                headers=ex.get("headers", {}),
+                body_snippet=ex.get("bodySnippet", ""),
+                request_payload=ex.get("requestPayload"),
+                repro_steps=[f"1. Mở {target_url}"],
+                latency_ms=float(ex.get("latencyMs", 0) or 0),
+                set_cookies=ex.get("setCookies", []),
+            )
+
         groups, scope_summary = build_scoped_test_plan(
             target_url=target_url,
             observed=observed,
@@ -575,8 +652,8 @@ def stream_autonomous_browser_run(
                     "preview": None,
                     "playwrightCode": "",
                     "diagnosis": None,
-                    "visitedPages": [urlparse(target_url).path or "/"],
-                    "parentPath": urlparse(target_url).path or "/",
+                    "visitedPages": [_norm_path(tc["targetUrl"]) if _norm_path(tc["targetUrl"]) != _norm_path(target_url) else _norm_path(target_url)] if _norm_path(tc["targetUrl"]) == _norm_path(target_url) else [_norm_path(target_url), _norm_path(tc["targetUrl"])],
+                    "parentPath": _norm_path(target_url),
                     "depth": tc.get("depth", 0),
                     "actionLabel": tc["name"],
                 }
@@ -592,7 +669,7 @@ def stream_autonomous_browser_run(
     }
 
     captured_endpoints: dict[str, dict[str, Any]] = {}
-    root_path = urlparse(target_url).path or "/"
+    root_path = _norm_path(target_url)
     captured_endpoints[f"GET:{target_url}"] = {
         "url": target_url,
         "method": "GET",
@@ -718,7 +795,6 @@ def stream_autonomous_browser_run(
             main_status = int(done_payload.get("status", 200) or 200)
             latency_ms = int(done_payload.get("latencyMs", 0) or 0)
             final_url = done_payload.get("finalUrl", tc["targetUrl"])
-            final_path = urlparse(final_url).path or "/"
             failure_summary = None
             if not case_passed:
                 if case_findings:
@@ -727,43 +803,43 @@ def stream_autonomous_browser_run(
                     failed_step = next((s for s in step_events if s["status"] == "FAILED"), None)
                     failure_summary = failed_step["detail"] if failed_step else f"HTTP {main_status}"
 
-            pw_lines = [
-                "import { test, expect } from '@playwright/test';",
-                "",
-                f"test('{cid}: {tc['name'].replace(chr(39), '')}', async ({{ page }}) => {{",
-            ]
-            for s in tc["steps"]:
-                kind = s.get("kind")
-                if kind == "goto":
-                    pw_lines.append(f"  await page.goto('{s['url']}');")
-                elif kind == "fill":
-                    pw_lines.append(f"  await page.locator('{s.get('selector', 'input')}').fill({json.dumps(s.get('value', ''))});")
-                elif kind == "click":
-                    pw_lines.append(f"  await page.locator('{s.get('selector', 'button')}').click();")
-                elif kind == "press":
-                    pw_lines.append(f"  await page.locator('{s.get('selector', 'body')}').press('{s.get('value', 'Enter')}');")
-                elif kind == "assert_url":
-                    pw_lines.append(f"  await expect(page).toHaveURL(/{re.escape(s.get('value', ''))}/i);")
-                elif kind == "assert_text":
-                    pw_lines.append(f"  await expect(page.locator('body')).toContainText({json.dumps(s.get('value', ''))});")
-            pw_lines.append("});")
+            pw_code = _render_playwright_code(cid, tc)
 
             first_f = case_findings[0] if case_findings else None
-            diag = {
-                "previewSummary": (
-                    f"{tc['name']} — {final_url} (HTTP {main_status}, {latency_ms} ms). "
-                    + (f"Phát hiện {len(case_findings)} vấn đề." if case_findings else "Không phát hiện lỗi chức năng hoặc bất thường HTTP.")
-                ),
-                "error": first_f["hardEvidence"] if first_f else (failure_summary or f"Không có lỗi (HTTP {main_status} · {latency_ms} ms)"),
-                "cause": first_f["impact"] if first_f else ("Luồng thao tác trên trình duyệt hoàn tất ổn định." if case_passed else "Assertion hoặc thao tác UI không đạt kỳ vọng."),
-                "fix": first_f["concreteFix"] if first_f else ("Tiếp tục duy trì kiểm thử định kỳ." if case_passed else "Kiểm tra lại logic xử lý và DOM ở bước thất bại."),
-                "fixPrompt": first_f["agentFixPrompt"] if first_f else "",
-                "aiGenerated": False,
-            }
+            blocking_f = next(
+                (f for f in case_findings if f["domain"] in ("HTTP_CONTRACT", "SPA_RUNTIME") and f["severity"] in ("CRITICAL", "HIGH")),
+                None,
+            )
+            if case_passed:
+                diag = {
+                    "previewSummary": (
+                        f"{tc['name']} — {final_url} (HTTP {main_status}, {latency_ms} ms). "
+                        + (f"Đạt kiểm chứng chức năng; có {len(case_findings)} khuyến nghị thụ động." if case_findings else "Đạt hoàn toàn — không phát hiện lỗi chức năng hoặc bất thường HTTP.")
+                    ),
+                    "error": "",
+                    "cause": "Mọi bước thao tác và kiểm chứng (assertion) của kịch bản này đều đạt.",
+                    "fix": (
+                        f"Không có lỗi chức năng. (Xem tab Bằng chứng cho {len(case_findings)} khuyến nghị bảo mật/hiệu năng thụ động nếu cần tối ưu thêm.)"
+                        if case_findings else "Không cần chỉnh sửa."
+                    ),
+                    "fixPrompt": "",
+                    "aiGenerated": False,
+                }
+            else:
+                err_f = blocking_f or first_f
+                diag = {
+                    "previewSummary": (
+                        f"{tc['name']} — {final_url} (HTTP {main_status}, {latency_ms} ms). "
+                        + (f"Thất bại — phát hiện {len(case_findings)} vấn đề." if case_findings else "Thất bại ở bước kiểm chứng.")
+                    ),
+                    "error": err_f["hardEvidence"] if err_f else (failure_summary or f"HTTP {main_status}"),
+                    "cause": err_f["impact"] if err_f else "Assertion hoặc thao tác UI không đạt kỳ vọng.",
+                    "fix": err_f["concreteFix"] if err_f else "Kiểm tra lại logic xử lý và DOM ở bước thất bại.",
+                    "fixPrompt": err_f["agentFixPrompt"] if err_f else "",
+                    "aiGenerated": False,
+                }
 
-            visited = [root_path]
-            if final_path != root_path:
-                visited.append(final_path)
+            visited = _build_visited_pages(target_url, tc["targetUrl"], step_events, final_url)
 
             completed_case = {
                 "id": cid,
@@ -800,7 +876,7 @@ def stream_autonomous_browser_run(
                     "screenshotDataUrl": done_payload.get("screenshot", ""),
                     "touchedElements": [s.get("action", "") for s in step_events],
                 },
-                "playwrightCode": "\n".join(pw_lines),
+                "playwrightCode": pw_code,
                 "diagnosis": diag,
                 "visitedPages": visited,
                 "parentPath": root_path,

@@ -4,21 +4,28 @@ import useTheme from './useTheme'
 import Auth from './components/Auth'
 import Charts from './components/Charts'
 import DocChatDrawer from './components/DocChatDrawer'
+import GetStartedView from './components/GetStartedView'
 import Guide from './components/Guide'
+import HomeView from './components/HomeView'
 import NewProjectWizard from './components/NewProjectWizard'
 import ProjectListView from './components/ProjectListView'
 import ProjectWorkspace from './components/ProjectWorkspace'
 import TestSuiteView from './components/TestSuiteView'
 import {
+  ArrowLeftIcon,
   BookOpenIcon,
   BrandMark,
   CheckCircleIcon,
+  ChevronDownIcon,
+  ChevronRightIcon,
+  CompassIcon,
   DownloadIcon,
   FileTextIcon,
   FolderIcon,
   GaugeIcon,
-  GlobeIcon,
+  HomeIcon,
   HistoryIcon,
+  LayersIcon,
   LogOutIcon,
   MessageSquareIcon,
   MoonIcon,
@@ -26,26 +33,35 @@ import {
   PlusIcon,
   RefreshIcon,
   SlidersIcon,
-  SparklesIcon,
   SunIcon,
   TrashIcon,
 } from './components/Icons'
 import { compareExecutions, parseAiAnalysis } from './reportModel'
 
 const ROOT_PAGES = [
+  ['get-started', 'Bắt đầu', CompassIcon],
+  ['home', 'Tổng quan', HomeIcon],
   ['projects', 'Tất cả Dự án', FolderIcon],
   ['history', 'Lịch sử Chạy', HistoryIcon],
-  ['help', 'Trung tâm Hỗ trợ', BookOpenIcon],
 ]
 
-const PROJECT_TABS = [
-  ['setup', 'Thiết lập & Nguồn', SlidersIcon],
-  ['exploration', 'Khám phá & Ghi chú', GlobeIcon],
-  ['plan', 'Đề xuất Kế hoạch', SparklesIcon],
+const PROJECT_RESOURCE_ITEMS = [
+  ['sources', 'Nguồn ngữ cảnh', LayersIcon],
   ['cases', 'Test Cases', FileTextIcon],
   ['runs', 'Test Runs', PlayIcon],
   ['insights', 'Insights', GaugeIcon],
 ]
+
+const TAB_LABELS = {
+  docs: 'Tài liệu',
+  setup: 'Thiết lập',
+  exploration: 'Khám phá',
+  plan: 'Kế hoạch',
+  sources: 'Sources',
+  cases: 'Test Cases',
+  runs: 'Test Runs',
+  insights: 'Insights',
+}
 
 function readSession() {
   try {
@@ -59,10 +75,12 @@ function readSession() {
 export default function App() {
   const { theme, toggleTheme } = useTheme()
   const [session, setSession] = useState(readSession)
-  const [page, setPage] = useState('projects')
+  const [page, setPage] = useState('home')
   const [projects, setProjects] = useState([])
   const [activeProject, setActiveProject] = useState(null)
-  const [projectTab, setProjectTab] = useState('setup')
+  const [projectTab, setProjectTab] = useState('docs')
+  const [openProjectPages, setOpenProjectPages] = useState([])
+  const [checklistOpen, setChecklistOpen] = useState(false)
   const [activeSuiteId, setActiveSuiteId] = useState(null)
   const [helpArticleId, setHelpArticleId] = useState(null)
   const [chatOpen, setChatOpen] = useState(false)
@@ -140,28 +158,61 @@ export default function App() {
     }
   }, [session])
 
+  const handleProjectUpdated = useCallback(updated => {
+    setActiveProject(updated)
+    void refresh()
+  }, [refresh])
+
   const openProjectWorkspace = useCallback(async (projectId, targetTab = null, runId = null) => {
     if (!session || !projectId) return
     try {
       const proj = await api(`/projects/${projectId}`, { token: session.token })
       setActiveProject(proj)
       setActiveSuiteId(runId || proj.runs?.[0]?.id || null)
+      const isResourceTab = t => ['sources', 'cases', 'runs', 'insights'].includes(t)
       if (targetTab) {
+        setOpenProjectPages(isResourceTab(targetTab) ? [targetTab] : [])
         setProjectTab(targetTab)
+      } else if (proj.onboardingStatus === 'DRAFT' && !proj.baseUrl) {
+        setOpenProjectPages([])
+        setProjectTab('docs')
+      } else if (proj.onboardingStatus === 'DRAFT') {
+        setOpenProjectPages([])
+        setProjectTab('setup')
       } else if (proj.proposedPlan?.length) {
+        setOpenProjectPages([])
         setProjectTab('plan')
       } else if (proj.runs?.length) {
+        setOpenProjectPages(['runs'])
         setProjectTab('runs')
       } else if (proj.committedCases?.length) {
+        setOpenProjectPages(['cases'])
         setProjectTab('cases')
       } else {
-        setProjectTab('setup')
+        setOpenProjectPages([])
+        setProjectTab('docs')
       }
       setPage('project-workspace')
     } catch (e) {
       setError(e.message)
     }
   }, [session])
+
+  const openProjectResourcePage = useCallback(tabId => {
+    if (['sources', 'cases', 'runs', 'insights'].includes(tabId)) {
+      setOpenProjectPages(prev => (prev.includes(tabId) ? prev : [...prev, tabId]))
+    }
+    setProjectTab(tabId)
+  }, [])
+
+  const closeProjectResourcePage = useCallback(tabId => {
+    setOpenProjectPages(prev => prev.filter(p => p !== tabId))
+    setProjectTab(curr => {
+      if (curr !== tabId) return curr
+      if (activeProject?.proposedPlan?.length) return 'plan'
+      return 'docs'
+    })
+  }, [activeProject?.proposedPlan?.length])
 
   async function switchProjectSession(sessionId) {
     if (!session || !activeProject?.id) return
@@ -280,9 +331,11 @@ export default function App() {
   const activeNavLabel =
     page === 'new-project'
       ? 'Dự án mới'
-      : page === 'project-workspace' && activeProject
-        ? `${activeProject.name} · ${PROJECT_TABS.find(t => t[0] === projectTab)?.[1] || ''}`
-        : ROOT_PAGES.find(p => p[0] === page)?.[1] || 'Tất cả Dự án'
+      : page === 'help'
+        ? 'Tài liệu hướng dẫn'
+        : page === 'project-workspace' && activeProject
+          ? `${activeProject.name} · ${TAB_LABELS[projectTab] || 'Tài liệu'}`
+          : ROOT_PAGES.find(p => p[0] === page)?.[1] || 'Tổng quan'
   const filteredSuites = suites.filter(s =>
     `${s.name} ${s.targetUrl} ${s.promptScope || ''}`.toLowerCase().includes(historySearch.toLowerCase()),
   )
@@ -294,110 +347,135 @@ export default function App() {
       <aside className="sidebar">
         <a
           className="brand-link"
-          href="#projects"
+          href="#home"
           onClick={e => {
             e.preventDefault()
             setActiveProject(null)
-            setPage('projects')
+            setPage('home')
           }}
         >
           <span className="brand-box"><BrandMark size={16} /></span>
           <span>LoadSense</span>
         </a>
 
-        {page === 'project-workspace' && activeProject ? (
-          <>
-            <button
-              type="button"
-              className="btn btn-sm"
-              style={{ justifyContent: 'flex-start', marginBottom: 4 }}
-              onClick={() => {
-                setActiveProject(null)
-                setPage('projects')
-              }}
-            >
-              ← Tất cả Dự án
-            </button>
-
-            <div className="sidebar-proj-card">
-              <div style={{ display: 'flex', justifyContent: 'space-between', gap: 6, alignItems: 'center' }}>
-                <strong style={{ fontSize: 13, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+        {page === 'project-workspace' && activeProject ? (() => {
+          const isDraftNoUrl = activeProject.onboardingStatus === 'DRAFT' && !(activeProject.baseUrl && activeProject.baseUrl.trim())
+          const committedCnt = (activeProject.committedCases || []).reduce((s, g) => s + (g.testCases?.length || 0), 0)
+          const runsCnt = activeProject.runs?.length || 0
+          const hasInsight = activeProject.runs?.some(r => r.qualityScore != null)
+          const projChecklist = [
+            { label: 'Gắn URL & Thiết lập', done: Boolean(activeProject.baseUrl && activeProject.baseUrl.trim()), tab: 'setup' },
+            { label: 'Khám phá & Kế hoạch', done: committedCnt > 0 || (activeProject.proposedPlan || []).length > 0, tab: 'plan' },
+            { label: 'Chạy Test đầu tiên', done: runsCnt > 0, tab: 'runs' },
+            { label: 'Xem Insights', done: Boolean(hasInsight), tab: 'insights' },
+          ]
+          const doneCount = projChecklist.filter(x => x.done).length
+          return (
+            <>
+              <button
+                type="button"
+                className="project-back-btn"
+                onClick={() => {
+                  setActiveProject(null)
+                  setPage('projects')
+                }}
+                title="Quay lại Tất cả Dự án"
+              >
+                <ArrowLeftIcon size={14} />
+                <span style={{ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                   {activeProject.name}
-                </strong>
-                <span className="mono-badge subtle" style={{ fontSize: 10 }}>
-                  {activeProject.onboardingStatus === 'DRAFT' ? 'Draft' : activeProject.projectType || 'UI'}
                 </span>
-              </div>
-              <small style={{ fontSize: 10.5, fontFamily: 'var(--font-mono)', color: 'var(--fg-tertiary)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                {activeProject.baseUrl}
-              </small>
-            </div>
+                {activeProject.onboardingStatus === 'DRAFT' && (
+                  <span className="mono-badge subtle" style={{ fontSize: 10 }}>Draft</span>
+                )}
+              </button>
 
-            <span className="nav-section-label">Quy trình Kiểm thử</span>
-            <nav className="nav-list" aria-label="Phân hệ Dự án">
-              {PROJECT_TABS.map(([id, label, IconComp]) => {
-                const proposedCnt = (activeProject.proposedPlan || []).reduce((s, g) => s + (g.testCases?.length || 0), 0)
-                const committedCnt = (activeProject.committedCases || []).reduce((s, g) => s + (g.testCases?.length || 0), 0)
-                const badge =
-                  id === 'plan' && proposedCnt > 0
-                    ? `+${proposedCnt}`
-                    : id === 'cases' && committedCnt > 0
-                      ? committedCnt
-                      : id === 'runs' && activeProject.runs?.length
-                        ? activeProject.runs.length
-                        : null
-                return (
-                  <button
-                    key={id}
-                    type="button"
-                    className={`nav-btn ${projectTab === id ? 'active' : ''}`}
-                    onClick={() => setProjectTab(id)}
-                  >
-                    <IconComp size={15} />
-                    <span style={{ flex: 1, textAlign: 'left' }}>{label}</span>
-                    {badge != null && <span className="mono-count">{badge}</span>}
+              <nav className="nav-list" aria-label="Tài nguyên Dự án" style={{ marginTop: 6 }}>
+                {PROJECT_RESOURCE_ITEMS.map(([id, label, IconComp]) => {
+                  const badge =
+                    id === 'cases'
+                      ? (committedCnt > 0 ? committedCnt : 'Chưa tạo')
+                      : id === 'runs'
+                        ? (runsCnt > 0 ? runsCnt : 'Chưa chạy')
+                        : id === 'insights'
+                          ? (hasInsight ? 'Sẵn sàng' : 'Chưa có')
+                          : null
+                  return (
+                    <button
+                      key={id}
+                      type="button"
+                      disabled={isDraftNoUrl}
+                      title={isDraftNoUrl ? 'Dán URL và xác nhận tạo dự án để mở khóa' : label}
+                      className={`nav-btn ${projectTab === id ? 'active' : ''} ${isDraftNoUrl ? 'locked' : ''}`}
+                      onClick={() => openProjectResourcePage(id)}
+                    >
+                      <IconComp size={15} />
+                      <span style={{ flex: 1, textAlign: 'left' }}>{label}</span>
+                      {badge != null && (
+                        <span className={typeof badge === 'number' ? 'mono-count' : 'sidebar-muted-tag'}>
+                          {badge}
+                        </span>
+                      )}
+                    </button>
+                  )
+                })}
+              </nav>
+
+              <div className="sidebar-sessions">
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
+                  <span className="nav-section-label" style={{ padding: 0 }}>Phiên Agent</span>
+                  <button type="button" className="btn btn-sm" style={{ padding: '2px 7px', fontSize: 11 }} onClick={() => void createNewProjectSession()}>
+                    + Mới
                   </button>
-                )
-              })}
-            </nav>
-
-            <div className="sidebar-sessions">
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
-                <span className="nav-section-label" style={{ padding: 0 }}>Phiên Agent</span>
-                <button type="button" className="btn btn-sm" style={{ padding: '2px 7px', fontSize: 11 }} onClick={() => void createNewProjectSession()}>
-                  + Mới
-                </button>
+                </div>
+                {(activeProject.sessions || []).slice(-5).map(sess => (
+                  <button
+                    key={sess.sessionId}
+                    type="button"
+                    className={`sidebar-mini-link ${activeProject.activeSessionId === sess.sessionId ? 'active' : ''}`}
+                    onClick={() => void switchProjectSession(sess.sessionId)}
+                  >
+                    <MessageSquareIcon size={12} />
+                    <span>{sess.title}</span>
+                  </button>
+                ))}
               </div>
-              {(activeProject.sessions || []).slice(-4).map(sess => (
-                <button
-                  key={sess.sessionId}
-                  type="button"
-                  className={`sidebar-mini-link ${activeProject.activeSessionId === sess.sessionId ? 'active' : ''}`}
-                  onClick={() => void switchProjectSession(sess.sessionId)}
-                >
-                  <MessageSquareIcon size={12} />
-                  <span>{sess.title}</span>
-                </button>
-              ))}
-            </div>
-          </>
-        ) : (
-          <>
-            <button
-              type="button"
-              className="btn btn-primary"
-              style={{ width: '100%', justifyContent: 'center' }}
-              onClick={() => {
-                setActiveProject(null)
-                setPage('new-project')
-              }}
-            >
-              <PlusIcon size={15} />
-              Dự án mới
-            </button>
 
-            <span className="nav-section-label">Không gian làm việc</span>
-            <nav className="nav-list" aria-label="Điều hướng chính">
+              <div className="sidebar-checklist-card">
+                <button
+                  type="button"
+                  className="sidebar-checklist-toggle"
+                  onClick={() => setChecklistOpen(v => !v)}
+                  aria-expanded={checklistOpen}
+                >
+                  <div style={{ textAlign: 'left' }}>
+                    <strong style={{ fontSize: 12, display: 'block' }}>Tiến độ Bắt đầu</strong>
+                    <small style={{ fontSize: 11, color: 'var(--fg-tertiary)' }}>{doneCount}/4 bước hoàn thành</small>
+                  </div>
+                  {checklistOpen ? <ChevronDownIcon size={14} /> : <ChevronRightIcon size={14} />}
+                </button>
+                {checklistOpen && (
+                  <div className="sidebar-checklist-items">
+                    {projChecklist.map(item => (
+                      <button
+                        key={item.label}
+                        type="button"
+                        className={`sidebar-checklist-item ${item.done ? 'done' : ''}`}
+                        disabled={isDraftNoUrl && item.tab !== 'setup'}
+                        onClick={() => openProjectResourcePage(item.tab)}
+                      >
+                        <CheckCircleIcon size={12} />
+                        <span>{item.label}</span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </>
+          )
+        })() : (
+          <>
+            <nav className="nav-list" aria-label="Điều hướng chính" style={{ marginTop: 10 }}>
               {ROOT_PAGES.map(([id, label, IconComp]) => (
                 <button
                   key={id}
@@ -409,28 +487,59 @@ export default function App() {
                   <span>{label}</span>
                 </button>
               ))}
+              <button
+                type="button"
+                className={`nav-btn ${settingsOpen ? 'active' : ''}`}
+                onClick={() => setSettingsOpen(true)}
+              >
+                <SlidersIcon size={16} />
+                <span>Cài đặt</span>
+              </button>
             </nav>
 
-            {projects.length > 0 && (
-              <div className="sidebar-sessions">
-                <span className="nav-section-label" style={{ padding: '0 4px 4px' }}>Dự án gần đây</span>
-                {projects.slice(0, 6).map(p => (
-                  <button
-                    key={p.id}
-                    type="button"
-                    className="sidebar-mini-link"
-                    onClick={() => void openProjectWorkspace(p.id)}
-                  >
-                    <CheckCircleIcon size={12} />
-                    <span>{p.name}</span>
-                  </button>
-                ))}
-              </div>
-            )}
+            <div className="sidebar-sessions" style={{ marginTop: 12 }}>
+              <span className="nav-section-label" style={{ padding: '4px 4px 4px' }}>Dự án gần đây</span>
+              <button
+                type="button"
+                className={`nav-btn ${page === 'new-project' ? 'active' : ''}`}
+                style={{ marginBottom: 4 }}
+                onClick={() => {
+                  setActiveProject(null)
+                  setPage('new-project')
+                }}
+              >
+                <PlusIcon size={15} />
+                <span>Dự án mới</span>
+              </button>
+              {projects.slice(0, 6).map(p => (
+                <button
+                  key={p.id}
+                  type="button"
+                  className="sidebar-mini-link"
+                  onClick={() => void openProjectWorkspace(p.id)}
+                >
+                  <CheckCircleIcon size={12} />
+                  <span style={{ flex: 1 }}>{p.name}</span>
+                  {p.onboardingStatus === 'DRAFT' && <span className="sidebar-muted-tag">Draft</span>}
+                </button>
+              ))}
+            </div>
           </>
         )}
 
         <div className="sidebar-footer">
+          <button
+            type="button"
+            className={`nav-btn ${page === 'help' ? 'active' : ''}`}
+            style={{ minHeight: 34, padding: '6px 8px' }}
+            onClick={() => {
+              setActiveProject(null)
+              setPage('help')
+            }}
+          >
+            <BookOpenIcon size={15} />
+            <span>Tài liệu</span>
+          </button>
           <div className="engine-status">
             <span className={`dot-live ${capabilities ? '' : 'warn'}`} />
             <span>{capabilities ? 'Core Engine & Agent sẵn sàng' : 'Đang kết nối…'}</span>
@@ -481,20 +590,48 @@ export default function App() {
               <span>{theme === 'light' ? 'Tối' : 'Sáng'}</span>
             </button>
 
-            <button type="button" className="btn btn-sm" onClick={() => setSettingsOpen(true)}>
-              <SlidersIcon size={14} />
-              <span>Cài đặt</span>
-            </button>
-
             <button type="button" className="btn-icon" onClick={refresh} disabled={loading} title="Làm mới" aria-label="Làm mới dữ liệu">
               <RefreshIcon size={14} />
             </button>
           </div>
         </header>
 
-        <div className="page-content">
+        <div className={`page-content ${page === 'new-project' || page === 'project-workspace' ? 'page-content-split' : ''}`}>
           {error && <div className="alert-bar error" role="alert"><span>{error}</span><button type="button" className="btn btn-sm" onClick={() => setError('')}>Đóng</button></div>}
           {notice && <div className="alert-bar success" role="status"><span>{notice}</span></div>}
+
+          {page === 'get-started' && (
+            <GetStartedView
+              projects={projects}
+              suites={suites}
+              onNewProject={() => {
+                setActiveProject(null)
+                setPage('new-project')
+              }}
+              onOpenProject={(id, tab) => void openProjectWorkspace(id, tab)}
+              onOpenDocs={artId => {
+                setHelpArticleId(artId || 'project-agent-quickstart')
+                setPage('help')
+              }}
+            />
+          )}
+
+          {page === 'home' && (
+            <HomeView
+              projects={projects}
+              suites={suites}
+              onNewProject={() => {
+                setActiveProject(null)
+                setPage('new-project')
+              }}
+              onOpenProject={id => void openProjectWorkspace(id)}
+              onNavigate={target => setPage(target)}
+              onOpenDocs={artId => {
+                setHelpArticleId(artId || 'project-agent-quickstart')
+                setPage('help')
+              }}
+            />
+          )}
 
           {page === 'projects' && (
             <ProjectListView
@@ -503,16 +640,24 @@ export default function App() {
               onProjectsChanged={refresh}
               onNewProject={() => setPage('new-project')}
               onOpenProject={id => void openProjectWorkspace(id)}
+              onOpenDocs={artId => {
+                setHelpArticleId(artId || 'project-agent-quickstart')
+                setPage('help')
+              }}
             />
           )}
 
           {page === 'new-project' && (
             <NewProjectWizard
               token={session.token}
-              onCancel={() => setPage('projects')}
+              onOpenDocs={artId => {
+                setHelpArticleId(artId || 'project-agent-quickstart')
+                setPage('help')
+              }}
               onCreated={created => {
                 setActiveProject(created)
-                setProjectTab('setup')
+                setOpenProjectPages([])
+                setProjectTab(created.baseUrl ? 'setup' : 'docs')
                 setPage('project-workspace')
                 void refresh()
               }}
@@ -526,15 +671,16 @@ export default function App() {
               theme={theme}
               project={activeProject}
               activeTab={projectTab}
+              openPages={openProjectPages}
               onTabChange={setProjectTab}
+              onOpenPage={openProjectResourcePage}
+              onClosePage={closeProjectResourcePage}
               initialRunId={activeSuiteId}
-              onProjectUpdated={updated => {
-                setActiveProject(updated)
-                void refresh()
-              }}
-              onBackToProjects={() => {
+              onProjectUpdated={handleProjectUpdated}
+              onOpenFullDocs={artId => {
                 setActiveProject(null)
-                setPage('projects')
+                setHelpArticleId(artId || 'project-agent-quickstart')
+                setPage('help')
               }}
             />
           )}
@@ -546,10 +692,7 @@ export default function App() {
               selectedSuiteId={activeSuiteId}
               onSuiteIdChange={setActiveSuiteId}
               activeProject={activeProject}
-              onProjectUpdated={updated => {
-                setActiveProject(updated)
-                void refresh()
-              }}
+              onProjectUpdated={handleProjectUpdated}
               onBackToProjects={() => setPage('projects')}
             />
           )}

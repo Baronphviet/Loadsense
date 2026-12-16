@@ -5,6 +5,8 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 RUN npm install --no-save playwright@1.49.1
 COPY app app
-ENV PLAYWRIGHT_MODULE=/app/node_modules/playwright/index.mjs
-EXPOSE 8000
-CMD ["uvicorn","app.main:app","--host","0.0.0.0","--port","8000"]
+ENV PLAYWRIGHT_MODULE=/app/node_modules/playwright/index.mjs \
+    AI_SERVICE_HOST=0.0.0.0 \
+    AI_SERVICE_PORT=8000
+EXPOSE 8000 18000
+CMD ["sh", "-c", "uvicorn app.main:app --host ${AI_SERVICE_HOST} --port ${AI_SERVICE_PORT}"]

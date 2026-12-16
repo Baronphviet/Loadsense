@@ -171,7 +171,7 @@ public class TestSuiteService {
         TestSuite entity = owned(owner, suiteId);
         AtomicBoolean flag = activeAutonomousRuns.get(suiteId);
         if (flag != null) flag.set(true);
-        if (entity.runStatus != null && entity.runStatus.startsWith("RUNNING")) {
+        if (entity.runStatus != null && (entity.runStatus.startsWith("RUNNING") || "GENERATING_REPORT".equals(entity.runStatus))) {
             entity.runStatus = "STOPPED";
             entity.updatedAt = Instant.now();
             entity = suites.save(entity);
@@ -307,11 +307,17 @@ public class TestSuiteService {
                         s.planYaml = toPlanYaml(currentGroups);
                         s.findingsJson = writeJsonSafe(findings);
                         s.scopeSummaryJson = writeJsonSafe(finalScope);
+                        s.runStatus = "GENERATING_REPORT";
                         recount(s, currentGroups);
                         recountFindings(s, findings);
                         s.lastRunAt = Instant.now();
                         s.updatedAt = s.lastRunAt;
                         suites.save(s);
+                        publishSuiteEvent(owner, suiteId, new SuiteLiveEventDto(
+                            suiteId, "RUN_SUMMARY", "GENERATING_REPORT", null,
+                            "Trình duyệt đã chạy xong — Đang tổng hợp báo cáo AI...", targetUrl,
+                            null, null, null, null, null, view(s)
+                        ));
                     }
                     case "AI_REPORT_READY" -> {
                         Map<String, Object> aiReport = json.convertValue(
@@ -321,7 +327,7 @@ public class TestSuiteService {
                         s.updatedAt = Instant.now();
                         suites.save(s);
                         publishSuiteEvent(owner, suiteId, new SuiteLiveEventDto(
-                            suiteId, "AI_REPORT_READY", "RUNNING_BROWSER", null,
+                            suiteId, "AI_REPORT_READY", "GENERATING_REPORT", null,
                             "AI đã tổng hợp xong báo cáo nguyên nhân gốc", targetUrl,
                             null, null, null, null, null, view(s)
                         ));

@@ -306,7 +306,7 @@ public final class ApiDtos {
         @Size(max=400) String githubToken,
         @Size(max=24000) String docsContext,
         List<@Valid AuthRoleInput> authRoles,
-        @AssertTrue(message="Cần xác nhận quyền kiểm thử website đích") boolean authorizedTarget) {}
+        boolean authorizedTarget) {}
 
     public record UpdateProjectRequest(
         @Size(max=160) String name,

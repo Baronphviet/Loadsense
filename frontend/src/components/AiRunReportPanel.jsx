@@ -147,7 +147,7 @@ export default function AiRunReportPanel({ suite, onCopyText }) {
         </section>
 
         <section className="surface-card" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-          <div className="card-head" style={{ marginBottom: 0 }}>
+          <div className="card-head" style={{ marginBottom: 0, flexWrap: 'wrap', gap: 8 }}>
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center' }}>
               <span className={`status-pill ${report.releaseReadiness === 'READY' ? 'passed' : 'failed'}`}>
                 {report.releaseReadiness === 'READY' ? <CheckCircleIcon size={12} /> : <AlertTriangleIcon size={12} />}
@@ -160,8 +160,8 @@ export default function AiRunReportPanel({ suite, onCopyText }) {
                 </span>
               )}
             </div>
-            <div style={{ display: 'flex', gap: 6 }}>
-              <button type="button" className="btn btn-sm" onClick={exportPrintableReport}>
+            <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
+              <button type="button" className="btn btn-sm" style={{ whiteSpace: 'nowrap' }} onClick={exportPrintableReport}>
                 <DownloadIcon size={13} />
                 Xuất HTML / In PDF
               </button>
