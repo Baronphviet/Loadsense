@@ -107,13 +107,21 @@ public class GitHubIntegrationService {
         String state = Base64.getUrlEncoder().withoutPadding().encodeToString(buf);
         pendingStates.put(state, new OAuthState(ownerId, Instant.now().plusSeconds(600)));
 
-        String url = GITHUB_OAUTH_AUTHORIZE
-            + "?client_id=" + UriUtils.encodeQueryParam(clientId.trim(), StandardCharsets.UTF_8)
-            + "&redirect_uri=" + UriUtils.encodeQueryParam(redirectUri.trim(), StandardCharsets.UTF_8)
-            + "&scope=" + UriUtils.encodeQueryParam("read:user repo", StandardCharsets.UTF_8)
-            + "&state=" + UriUtils.encodeQueryParam(state, StandardCharsets.UTF_8);
+        String url;
+        if (hasText(appSlug)) {
+            // True GitHub App flow: user picks specific repositories (Read-only) and authorizes OAuth in 1 step
+            url = "https://github.com/apps/" + UriUtils.encodePathSegment(appSlug.trim(), StandardCharsets.UTF_8)
+                + "/installations/new?state=" + UriUtils.encodeQueryParam(state, StandardCharsets.UTF_8);
+        } else {
+            // Legacy OAuth App fallback when GITHUB_APP_SLUG is not set
+            url = GITHUB_OAUTH_AUTHORIZE
+                + "?client_id=" + UriUtils.encodeQueryParam(clientId.trim(), StandardCharsets.UTF_8)
+                + "&redirect_uri=" + UriUtils.encodeQueryParam(redirectUri.trim(), StandardCharsets.UTF_8)
+                + "&scope=" + UriUtils.encodeQueryParam("read:user repo", StandardCharsets.UTF_8)
+                + "&state=" + UriUtils.encodeQueryParam(state, StandardCharsets.UTF_8);
+        }
 
-        return Map.of("authorizeUrl", url, "state", state);
+        return Map.of("authorizeUrl", url, "state", state, "mode", hasText(appSlug) ? "GITHUB_APP" : "OAUTH");
     }
 
     @Transactional
@@ -130,28 +138,16 @@ public class GitHubIntegrationService {
             throw ApiException.invalid("GitHub không trả về authorization code.");
         }
 
-        HttpHeaders headers = new HttpHeaders();
-        headers.setAccept(List.of(MediaType.APPLICATION_JSON));
-        headers.setContentType(MediaType.APPLICATION_JSON);
-        Map<String, Object> tokenBody = Map.of(
+        JsonNode tokJson = exchangeOAuthToken(Map.of(
             "client_id", clientId.trim(),
             "client_secret", clientSecret.trim(),
             "code", code.trim(),
             "redirect_uri", redirectUri.trim()
-        );
-        ResponseEntity<String> tokResp = http.exchange(
-            GITHUB_OAUTH_TOKEN, HttpMethod.POST, new HttpEntity<>(tokenBody, headers), String.class
-        );
-        JsonNode tokJson;
-        try {
-            tokJson = json.readTree(tokResp.getBody() == null ? "{}" : tokResp.getBody());
-        } catch (Exception e) {
-            throw ApiException.invalid("Không thể đọc phản hồi OAuth token từ GitHub.");
-        }
+        ));
         String accessToken = tokJson.path("access_token").asText("");
         if (!hasText(accessToken)) {
             String errDesc = tokJson.path("error_description").asText(tokJson.path("error").asText("Lỗi đổi OAuth token"));
-            throw ApiException.invalid("GitHub OAuth thất bại: " + errDesc);
+            throw ApiException.invalid("GitHub App xác thực thất bại: " + errDesc);
         }
         String refreshToken = tokJson.path("refresh_token").asText(null);
         String scope = tokJson.path("scope").asText("");
@@ -221,46 +217,129 @@ public class GitHubIntegrationService {
     public List<Map<String, Object>> listRepos(UUID ownerId, UUID connectionId, String query, int page) {
         GitHubConnection conn = connections.findByIdAndOwnerId(connectionId, ownerId)
             .orElseThrow(ApiException::missing);
+        String token = validAccessToken(conn);
+        int safePage = Math.max(1, Math.min(20, page));
+        String needle = query == null ? "" : query.trim().toLowerCase(Locale.ROOT);
+        List<Map<String, Object>> out = new ArrayList<>();
+        Set<Long> seenRepoIds = new HashSet<>();
+
+        if ("GITHUB_APP".equalsIgnoreCase(conn.provider)) {
+            // Only list repositories explicitly granted by the user to this GitHub App installation(s)
+            List<Long> instIds = new ArrayList<>();
+            try {
+                JsonNode instRoot = githubGetJson(GITHUB_API + "/user/installations?per_page=100", token);
+                for (JsonNode inst : instRoot.path("installations")) {
+                    String slug = inst.path("app_slug").asText("");
+                    if (hasText(appSlug) && hasText(slug) && !appSlug.trim().equalsIgnoreCase(slug)) {
+                        continue;
+                    }
+                    long id = inst.path("id").asLong(0);
+                    if (id > 0 && !instIds.contains(id)) instIds.add(id);
+                }
+            } catch (Exception ignored) {
+                // Fallback to stored installationId below
+            }
+            if (conn.installationId != null && !instIds.contains(conn.installationId)) {
+                instIds.add(conn.installationId);
+            }
+            for (Long instId : instIds) {
+                String url = GITHUB_API + "/user/installations/" + instId + "/repositories?per_page=100&page=" + safePage;
+                JsonNode repoPage = githubGetJson(url, token);
+                JsonNode reposArr = repoPage.has("repositories") ? repoPage.path("repositories") : repoPage;
+                for (JsonNode r : reposArr) {
+                    long repoId = r.path("id").asLong(0);
+                    if (repoId > 0 && !seenRepoIds.add(repoId)) continue;
+                    Map<String, Object> item = mapRepoItem(r, needle);
+                    if (item != null) out.add(item);
+                }
+            }
+            return out;
+        }
+
+        String url = GITHUB_API + "/user/repos?sort=updated&per_page=100&page=" + safePage + "&affiliation=owner,collaborator,organization_member";
+        JsonNode root = githubGetJson(url, token);
+        for (JsonNode r : root) {
+            Map<String, Object> item = mapRepoItem(r, needle);
+            if (item != null) out.add(item);
+        }
+        return out;
+    }
+
+    private Map<String, Object> mapRepoItem(JsonNode r, String needle) {
+        String fullName = r.path("full_name").asText("");
+        String desc = r.path("description").asText("");
+        if (!needle.isEmpty()
+            && !fullName.toLowerCase(Locale.ROOT).contains(needle)
+            && !desc.toLowerCase(Locale.ROOT).contains(needle)) {
+            return null;
+        }
+        Map<String, Object> item = new LinkedHashMap<>();
+        item.put("id", r.path("id").asLong());
+        item.put("fullName", fullName);
+        item.put("name", r.path("name").asText(""));
+        item.put("owner", r.path("owner").path("login").asText(""));
+        item.put("htmlUrl", r.path("html_url").asText(""));
+        item.put("defaultBranch", r.path("default_branch").asText("main"));
+        item.put("private", r.path("private").asBoolean(false));
+        item.put("language", r.path("language").asText(""));
+        item.put("description", desc);
+        item.put("updatedAt", r.path("updated_at").asText(""));
+        return item;
+    }
+
+    private JsonNode exchangeOAuthToken(Map<String, Object> tokenBody) {
+        HttpHeaders headers = new HttpHeaders();
+        headers.setAccept(List.of(MediaType.APPLICATION_JSON));
+        headers.setContentType(MediaType.APPLICATION_JSON);
+        ResponseEntity<String> tokResp = http.exchange(
+            GITHUB_OAUTH_TOKEN, HttpMethod.POST, new HttpEntity<>(tokenBody, headers), String.class
+        );
+        try {
+            return json.readTree(tokResp.getBody() == null ? "{}" : tokResp.getBody());
+        } catch (Exception e) {
+            throw ApiException.invalid("Không thể đọc phản hồi OAuth token từ GitHub.");
+        }
+    }
+
+    @Transactional
+    protected String validAccessToken(GitHubConnection conn) {
         String token = vault.decryptString(conn.accessTokenEnc);
         if (!hasText(token)) {
             throw ApiException.invalid("Token kết nối GitHub đã bị thu hồi hoặc không đọc được.");
         }
-        int safePage = Math.max(1, Math.min(20, page));
-        String url = GITHUB_API + "/user/repos?sort=updated&per_page=100&page=" + safePage + "&affiliation=owner,collaborator,organization_member";
-        JsonNode root = githubGetJson(url, token);
-        String needle = query == null ? "" : query.trim().toLowerCase(Locale.ROOT);
-        List<Map<String, Object>> out = new ArrayList<>();
-        for (JsonNode r : root) {
-            String fullName = r.path("full_name").asText("");
-            String desc = r.path("description").asText("");
-            if (!needle.isEmpty()
-                && !fullName.toLowerCase(Locale.ROOT).contains(needle)
-                && !desc.toLowerCase(Locale.ROOT).contains(needle)) {
-                continue;
+        if (conn.tokenExpiresAt != null
+            && conn.tokenExpiresAt.isBefore(Instant.now().plusSeconds(60))
+            && hasText(conn.refreshTokenEnc)
+            && hasText(clientId)
+            && hasText(clientSecret)) {
+            String refresh = vault.decryptString(conn.refreshTokenEnc);
+            if (hasText(refresh)) {
+                JsonNode tokJson = exchangeOAuthToken(Map.of(
+                    "client_id", clientId.trim(),
+                    "client_secret", clientSecret.trim(),
+                    "grant_type", "refresh_token",
+                    "refresh_token", refresh
+                ));
+                String newAccess = tokJson.path("access_token").asText("");
+                if (hasText(newAccess)) {
+                    conn.accessTokenEnc = vault.encryptString(newAccess);
+                    String newRefresh = tokJson.path("refresh_token").asText("");
+                    if (hasText(newRefresh)) conn.refreshTokenEnc = vault.encryptString(newRefresh);
+                    long expiresIn = tokJson.path("expires_in").asLong(0);
+                    if (expiresIn > 0) conn.tokenExpiresAt = Instant.now().plusSeconds(expiresIn);
+                    conn.updatedAt = Instant.now();
+                    connections.save(conn);
+                    return newAccess;
+                }
             }
-            Map<String, Object> item = new LinkedHashMap<>();
-            item.put("id", r.path("id").asLong());
-            item.put("fullName", fullName);
-            item.put("name", r.path("name").asText(""));
-            item.put("owner", r.path("owner").path("login").asText(""));
-            item.put("htmlUrl", r.path("html_url").asText(""));
-            item.put("defaultBranch", r.path("default_branch").asText("main"));
-            item.put("private", r.path("private").asBoolean(false));
-            item.put("language", r.path("language").asText(""));
-            item.put("description", desc);
-            item.put("updatedAt", r.path("updated_at").asText(""));
-            out.add(item);
         }
-        return out;
+        return token;
     }
 
     public List<Map<String, Object>> listBranches(UUID ownerId, UUID connectionId, String repoOwner, String repoName) {
         GitHubConnection conn = connections.findByIdAndOwnerId(connectionId, ownerId)
             .orElseThrow(ApiException::missing);
-        String token = vault.decryptString(conn.accessTokenEnc);
-        if (!hasText(token)) {
-            throw ApiException.invalid("Token kết nối GitHub đã bị thu hồi.");
-        }
+        String token = validAccessToken(conn);
         String encOwner = UriUtils.encodePathSegment(repoOwner, StandardCharsets.UTF_8);
         String encRepo = UriUtils.encodePathSegment(repoName, StandardCharsets.UTF_8);
         JsonNode root = githubGetJson(GITHUB_API + "/repos/" + encOwner + "/" + encRepo + "/branches?per_page=100", token);
@@ -277,10 +356,7 @@ public class GitHubIntegrationService {
     public List<Map<String, Object>> listContents(UUID ownerId, UUID connectionId, String repoOwner, String repoName, String path, String ref) {
         GitHubConnection conn = connections.findByIdAndOwnerId(connectionId, ownerId)
             .orElseThrow(ApiException::missing);
-        String token = vault.decryptString(conn.accessTokenEnc);
-        if (!hasText(token)) {
-            throw ApiException.invalid("Token kết nối GitHub đã bị thu hồi.");
-        }
+        String token = validAccessToken(conn);
         String safePath = sanitizeRepoPath(path);
         String encOwner = UriUtils.encodePathSegment(repoOwner, StandardCharsets.UTF_8);
         String encRepo = UriUtils.encodePathSegment(repoName, StandardCharsets.UTF_8);
@@ -330,10 +406,7 @@ public class GitHubIntegrationService {
     public Map<String, Object> readRepoFiles(UUID ownerId, UUID connectionId, String repoOwner, String repoName, String ref, List<String> paths) {
         GitHubConnection conn = connections.findByIdAndOwnerId(connectionId, ownerId)
             .orElseThrow(ApiException::missing);
-        String token = vault.decryptString(conn.accessTokenEnc);
-        if (!hasText(token)) {
-            throw ApiException.invalid("Token kết nối GitHub đã bị thu hồi.");
-        }
+        String token = validAccessToken(conn);
         if (paths == null || paths.isEmpty()) {
             throw ApiException.invalid("Hãy chọn ít nhất 1 file trên GitHub.");
         }
@@ -546,7 +619,7 @@ public class GitHubIntegrationService {
         GitHubProjectBinding binding = bindings.findByProjectId(projectId).orElse(null);
         if (!hasText(pat) && binding != null && binding.connectionId != null) {
             pat = connections.findByIdAndOwnerId(binding.connectionId, ownerId)
-                .map(c -> vault.decryptString(c.accessTokenEnc))
+                .map(this::validAccessToken)
                 .orElse(null);
         }
 
@@ -645,6 +718,12 @@ public class GitHubIntegrationService {
         m.put("githubLogin", c.githubLogin);
         m.put("githubAvatarUrl", c.githubAvatarUrl);
         m.put("installationId", c.installationId);
+        if ("GITHUB_APP".equalsIgnoreCase(c.provider)) {
+            String manageUrl = c.installationId != null
+                ? "https://github.com/settings/installations/" + c.installationId
+                : (hasText(appSlug) ? "https://github.com/apps/" + appSlug.trim() + "/installations/new" : null);
+            m.put("manageReposUrl", manageUrl);
+        }
         m.put("scopes", c.scopes);
         m.put("status", c.status);
         m.put("updatedAt", c.updatedAt);

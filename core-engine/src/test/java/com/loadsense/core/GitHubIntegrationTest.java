@@ -15,6 +15,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.mock.mockito.MockBean;
 import org.springframework.test.context.ActiveProfiles;
+import org.springframework.test.util.ReflectionTestUtils;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.util.Map;
@@ -107,5 +108,31 @@ class GitHubIntegrationTest {
         assertEquals(1, list.size());
         assertFalse(list.get(0).containsKey("accessTokenEnc"));
         assertFalse(json.writeValueAsString(list).contains("ghp_shouldNotLeak987654321"));
+    }
+
+    @Test
+    void githubAppModeUsesInstallUrlWithoutBroadRepoScopeAndExposesManageUrl() {
+        ReflectionTestUtils.setField(github, "clientId", "Iv1.testclientid");
+        ReflectionTestUtils.setField(github, "clientSecret", "test-secret");
+        ReflectionTestUtils.setField(github, "appSlug", "loadsenseqa");
+
+        UUID ownerId = UUID.randomUUID();
+        Map<String, Object> auth = github.createAuthorizeUrl(ownerId);
+        String url = String.valueOf(auth.get("authorizeUrl"));
+        assertEquals("GITHUB_APP", auth.get("mode"));
+        assertTrue(url.startsWith("https://github.com/apps/loadsenseqa/installations/new?state="));
+        assertFalse(url.contains("scope="));
+
+        GitHubConnection conn = new GitHubConnection();
+        conn.ownerId = ownerId;
+        conn.provider = "GITHUB_APP";
+        conn.githubLogin = "vietpq";
+        conn.installationId = 987654L;
+        conn.accessTokenEnc = vault.encryptString("ghu_testUserToken");
+        connRepo.save(conn);
+
+        var list = github.listConnections(ownerId);
+        assertEquals(1, list.size());
+        assertEquals("https://github.com/settings/installations/987654", list.get(0).get("manageReposUrl"));
     }
 }

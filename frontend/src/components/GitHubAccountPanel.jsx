@@ -111,7 +111,9 @@ export default function GitHubAccountPanel({ token, onConnectionsChanged }) {
             <GitBranchIcon size={15} /> Tài khoản GitHub
           </h3>
           <p style={{ fontSize: 12.5, color: 'var(--fg-secondary)' }}>
-            Kết nối một lần để chọn repo và duyệt file Markdown, code, PDF từ dấu <strong>+</strong> trong khung chat.
+            {config.appInstallUrl
+              ? <>Ủy quyền <strong>GitHub App (chỉ đọc)</strong> — chỉ chia sẻ đúng những repo bạn chọn, sau đó duyệt file từ dấu <strong>+</strong> trong chat.</>
+              : <>Kết nối một lần để chọn repo và duyệt file Markdown, code, PDF từ dấu <strong>+</strong> trong khung chat.</>}
           </p>
         </div>
         <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
@@ -186,14 +188,26 @@ export default function GitHubAccountPanel({ token, onConnectionsChanged }) {
                 <span className="mono-badge subtle">{c.provider}</span>
                 <span className="status-pill passed">Hoạt động</span>
               </div>
-              <button
-                type="button"
-                className="btn btn-sm btn-danger"
-                disabled={busy}
-                onClick={() => void disconnect(c.id)}
-              >
-                <TrashIcon size={12} /> Ngắt
-              </button>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                {(c.manageReposUrl || (c.provider === 'GITHUB_APP' && config.appInstallUrl)) && (
+                  <a
+                    className="btn btn-sm"
+                    href={c.manageReposUrl || config.appInstallUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                  >
+                    Chọn lại repo
+                  </a>
+                )}
+                <button
+                  type="button"
+                  className="btn btn-sm btn-danger"
+                  disabled={busy}
+                  onClick={() => void disconnect(c.id)}
+                >
+                  <TrashIcon size={12} /> Ngắt
+                </button>
+              </div>
             </div>
           ))}
         </div>
