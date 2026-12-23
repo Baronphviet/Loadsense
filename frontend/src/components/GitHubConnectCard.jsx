@@ -4,10 +4,9 @@ import {
   AlertTriangleIcon,
   CheckCircleIcon,
   GitBranchIcon,
-  LockIcon,
   RefreshIcon,
   SearchIcon,
-  TrashIcon,
+  SlidersIcon,
 } from './Icons'
 
 const STATUS_BADGE = {
@@ -27,6 +26,8 @@ const STATUS_BADGE = {
 export default function GitHubConnectCard({
   token,
   project,
+  githubAccountsVersion = 0,
+  onOpenSettings,
   onProjectUpdated,
   onNotice,
 }) {
@@ -39,8 +40,6 @@ export default function GitHubConnectCard({
   const [branches, setBranches] = useState([])
   const [selectedBranch, setSelectedBranch] = useState('main')
 
-  const [showPatBox, setShowPatBox] = useState(false)
-  const [patInput, setPatInput] = useState('')
   const [showManualUrl, setShowManualUrl] = useState(false)
   const [manualUrl, setManualUrl] = useState(project?.githubRepoUrl || '')
   const [manualPat, setManualPat] = useState('')
@@ -93,7 +92,7 @@ export default function GitHubConnectCard({
   useEffect(() => {
     void loadMeta()
     void loadBinding()
-  }, [loadMeta, loadBinding])
+  }, [loadMeta, loadBinding, githubAccountsVersion])
 
   useEffect(() => {
     setCodeSummary(project?.codeSummary || null)
@@ -140,80 +139,6 @@ export default function GitHubConnectCard({
       void loadBranches(selectedConnId, selectedRepo)
     }
   }, [selectedConnId, selectedRepo, loadBranches])
-
-  // Listen for OAuth popup postMessage
-  useEffect(() => {
-    function onMsg(event) {
-      const data = event?.data
-      if (!data || typeof data !== 'object') return
-      if (data.type === 'loadsense:github-connected') {
-        setError('')
-        onNotice?.(`Đã kết nối tài khoản GitHub (${data.githubLogin}).`)
-        void loadMeta().then(() => {
-          if (data.connectionId) setSelectedConnId(data.connectionId)
-        })
-      } else if (data.type === 'loadsense:github-error') {
-        setError(data.error || 'Kết nối GitHub thất bại.')
-      }
-    }
-    window.addEventListener('message', onMsg)
-    return () => window.removeEventListener('message', onMsg)
-  }, [loadMeta, onNotice])
-
-  async function handleOAuthConnect() {
-    setError('')
-    try {
-      const res = await api('/integrations/github/connect/url', { token, method: 'POST', body: {} })
-      if (!res?.authorizeUrl) throw new Error('Không tạo được đường dẫn ủy quyền GitHub.')
-      const w = 640
-      const h = 720
-      const left = Math.max(0, (window.screen.width - w) / 2)
-      const top = Math.max(0, (window.screen.height - h) / 2)
-      window.open(res.authorizeUrl, 'loadsense-github-oauth', `width=${w},height=${h},left=${left},top=${top},resizable=yes,scrollbars=yes`)
-    } catch (e) {
-      setError(e.message)
-      setShowPatBox(true)
-    }
-  }
-
-  async function handleConnectPat(e) {
-    e.preventDefault()
-    if (!patInput.trim()) return
-    setBusy(true)
-    setError('')
-    try {
-      const conn = await api('/integrations/github/connect-pat', {
-        token,
-        method: 'POST',
-        body: { token: patInput.trim() },
-      })
-      setPatInput('')
-      setShowPatBox(false)
-      await loadMeta()
-      if (conn?.id) setSelectedConnId(conn.id)
-      onNotice?.(`Đã kết nối GitHub (${conn.githubLogin}) qua PAT.`)
-    } catch (err) {
-      setError(err.message)
-    } finally {
-      setBusy(false)
-    }
-  }
-
-  async function handleDeleteConnection(connId) {
-    setBusy(true)
-    setError('')
-    try {
-      await api(`/integrations/github/connections/${connId}`, { token, method: 'DELETE' })
-      setRepos([])
-      setSelectedConnId('')
-      await loadMeta()
-      onNotice?.('Đã ngắt kết nối tài khoản GitHub.')
-    } catch (err) {
-      setError(err.message)
-    } finally {
-      setBusy(false)
-    }
-  }
 
   async function handleBindAndSync() {
     if (!selectedRepo) return
@@ -318,7 +243,6 @@ export default function GitHubConnectCard({
   const cs = codeSummary || {}
   const statusKey = cs.connected ? 'OK' : (cs.status || binding?.syncStatus || '')
   const badge = STATUS_BADGE[statusKey] || null
-  const activeConn = connections.find(c => c.id === selectedConnId) || null
   const endpoints = cs.endpoints || []
   const feRoutes = cs.frontendRoutes || []
   const selectors = cs.uiSelectors || []
@@ -334,7 +258,7 @@ export default function GitHubConnectCard({
           <p>
             {cs.connected
               ? `${cs.repoFullName} · ${cs.defaultBranch}${cs.commitSha ? ` · ${cs.commitSha.slice(0, 7)}` : ''} · ${cs.filesIndexed || 0}/${cs.filesScanned || cs.fileCount || 0} file`
-              : 'Chọn repository bằng tài khoản GitHub hoặc Fine-Grained PAT.'}
+              : 'Chọn repository từ tài khoản GitHub đã kết nối trong Cài đặt.'}
           </p>
         </div>
         <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
@@ -343,15 +267,9 @@ export default function GitHubConnectCard({
               <RefreshIcon size={13} /> {busy ? 'Đang quét…' : 'Đồng bộ lại'}
             </button>
           )}
-          {config.oauthEnabled ? (
-            <button type="button" className="btn btn-primary btn-sm" onClick={() => void handleOAuthConnect()}>
-              <GitBranchIcon size={13} /> Kết nối GitHub
-            </button>
-          ) : (
-            <button type="button" className="btn btn-primary btn-sm" onClick={() => setShowPatBox(v => !v)}>
-              <LockIcon size={13} /> {connections.length ? '+ Thêm tài khoản' : 'Kết nối GitHub'}
-            </button>
-          )}
+          <button type="button" className="btn btn-sm" onClick={() => onOpenSettings?.('github')}>
+            <SlidersIcon size={13} /> Tài khoản GitHub
+          </button>
         </div>
       </div>
 
@@ -366,33 +284,13 @@ export default function GitHubConnectCard({
         </div>
       )}
 
-      {/* PAT Connection Form (fallback for local dev without GitHub App) */}
-      {(showPatBox || (!connections.length && !config.oauthEnabled && !project?.githubRepoUrl)) && (
-        <form onSubmit={e => void handleConnectPat(e)} className="secret-card-box">
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
-            <strong style={{ fontSize: 12 }}>
-              {config.oauthEnabled ? 'Hoặc kết nối bằng Fine-Grained PAT' : 'Kết nối bằng Fine-Grained PAT (Local dev)'}
-            </strong>
-            {config.oauthEnabled && (
-              <button type="button" className="btn btn-sm" onClick={() => setShowPatBox(false)}>Đóng</button>
-            )}
-          </div>
-          <div style={{ display: 'flex', gap: 8 }}>
-            <input
-              type="password"
-              placeholder="github_pat_… hoặc ghp_…"
-              value={patInput}
-              onChange={e => setPatInput(e.target.value)}
-              style={{ flex: 1 }}
-            />
-            <button type="submit" className="btn btn-primary btn-sm" disabled={busy || patInput.trim().length < 12}>
-              Xác thực
-            </button>
-          </div>
-          <small style={{ fontSize: 11.5, color: 'var(--fg-tertiary)' }}>
-            Quyền tối thiểu: <code>Contents: Read</code>, <code>Metadata: Read</code>. Mã hóa AES-256-GCM trên server.
-          </small>
-        </form>
+      {connections.length === 0 && !cs.connected && (
+        <div style={{ fontSize: 12.5, color: 'var(--fg-secondary)', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap', border: '1px dashed var(--border-strong)', borderRadius: 8, padding: '10px 12px' }}>
+          <span>Chưa kết nối tài khoản GitHub. Kết nối trong Cài đặt để chọn repo từ dấu <strong>+</strong> trong chat.</span>
+          <button type="button" className="btn btn-primary btn-sm" onClick={() => onOpenSettings?.('github')}>
+            Kết nối trong Cài đặt
+          </button>
+        </div>
       )}
 
       {/* Connected Account + Repo & Branch Dropdown Picker (TestSprite-style) */}
@@ -412,28 +310,12 @@ export default function GitHubConnectCard({
                   </option>
                 ))}
               </select>
-              {config.oauthEnabled && (
-                <button type="button" className="btn btn-sm" onClick={() => setShowPatBox(v => !v)}>
-                  + PAT
-                </button>
-              )}
               {config.appInstallUrl && (
                 <a className="btn btn-sm" href={config.appInstallUrl} target="_blank" rel="noreferrer">
                   Quản lý quyền App
                 </a>
               )}
             </div>
-            {activeConn && (
-              <button
-                type="button"
-                className="btn btn-sm btn-danger"
-                disabled={busy}
-                onClick={() => void handleDeleteConnection(activeConn.id)}
-                title="Ngắt kết nối tài khoản GitHub"
-              >
-                <TrashIcon size={12} /> Ngắt kết nối
-              </button>
-            )}
           </div>
 
           <div style={{ display: 'grid', gridTemplateColumns: '1fr 160px auto', gap: 8, alignItems: 'center' }}>

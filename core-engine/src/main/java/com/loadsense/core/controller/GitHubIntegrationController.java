@@ -87,6 +87,49 @@ public class GitHubIntegrationController {
         return github.listBranches(UUID.fromString(jwt.getSubject()), connectionId, owner, repo);
     }
 
+    @GetMapping("/api/integrations/github/connections/{connectionId}/repos/{owner}/{repo}/contents")
+    public List<Map<String, Object>> listContents(
+        @AuthenticationPrincipal Jwt jwt,
+        @PathVariable UUID connectionId,
+        @PathVariable String owner,
+        @PathVariable String repo,
+        @RequestParam(required = false, defaultValue = "") String path,
+        @RequestParam(required = false, defaultValue = "") String ref
+    ) {
+        return github.listContents(UUID.fromString(jwt.getSubject()), connectionId, owner, repo, path, ref);
+    }
+
+    @PostMapping("/api/integrations/github/connections/{connectionId}/repos/{owner}/{repo}/read-files")
+    @SuppressWarnings("unchecked")
+    public Map<String, Object> readFiles(
+        @AuthenticationPrincipal Jwt jwt,
+        @PathVariable UUID connectionId,
+        @PathVariable String owner,
+        @PathVariable String repo,
+        @RequestBody Map<String, Object> body
+    ) {
+        String ref = body.get("ref") == null ? "" : String.valueOf(body.get("ref"));
+        List<String> paths = body.get("paths") instanceof List<?> raw
+            ? raw.stream().map(String::valueOf).toList()
+            : List.of();
+        return github.readRepoFiles(UUID.fromString(jwt.getSubject()), connectionId, owner, repo, ref, paths);
+    }
+
+    @PostMapping("/api/projects/{projectId}/github/import-files")
+    public Map<String, Object> importFiles(
+        @AuthenticationPrincipal Jwt jwt,
+        @PathVariable UUID projectId,
+        @RequestBody Map<String, Object> body
+    ) {
+        UUID connId = UUID.fromString(String.valueOf(body.get("connectionId")).trim());
+        String repoFullName = String.valueOf(body.getOrDefault("repoFullName", "")).trim();
+        String ref = body.get("ref") == null ? "" : String.valueOf(body.get("ref")).trim();
+        List<String> paths = body.get("paths") instanceof List<?> raw
+            ? raw.stream().map(String::valueOf).toList()
+            : List.of();
+        return github.importFilesToProject(UUID.fromString(jwt.getSubject()), projectId, connId, repoFullName, ref, paths);
+    }
+
     @GetMapping("/api/projects/{projectId}/github/binding")
     public Map<String, Object> getBinding(@AuthenticationPrincipal Jwt jwt, @PathVariable UUID projectId) {
         return github.getProjectBinding(UUID.fromString(jwt.getSubject()), projectId);

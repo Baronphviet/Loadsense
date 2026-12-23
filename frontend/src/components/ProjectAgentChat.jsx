@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
-import { api, resolveMediaUrl, statusLabels } from '../api'
+import { api, apiUpload, resolveMediaUrl, statusLabels } from '../api'
+import ChatGitHubPicker from './ChatGitHubPicker'
 import {
   BookOpenIcon,
   ClockIcon,
@@ -133,6 +134,8 @@ function renderMessageContent(text) {
 export default function ProjectAgentChat({
   project,
   token,
+  githubAccountsVersion = 0,
+  onOpenSettings,
   latestRun = null,
   activeRun = null,
   isRunning = false,
@@ -160,9 +163,8 @@ export default function ProjectAgentChat({
 
   // Temporary attachment drafts (cleared after send so secrets never linger)
   const [attUrl, setAttUrl] = useState('')
-  const [attGithubUrl, setAttGithubUrl] = useState('')
-  const [attGithubPat, setAttGithubPat] = useState('')
   const [attDocs, setAttDocs] = useState('')
+  const [uploadingDoc, setUploadingDoc] = useState(false)
   const [attRoles, setAttRoles] = useState([{ roleName: 'admin', loginUrl: '', username: '', password: '' }])
 
   // Interactive card state
@@ -263,7 +265,6 @@ export default function ProjectAgentChat({
       }
       setInput('')
       setAttachOpen(false)
-      setAttGithubPat('')
       setAttRoles([{ roleName: 'admin', loginUrl: project?.baseUrl || '', username: '', password: '' }])
     } catch (e) {
       if (cancelledByUserRef.current || e?.name === 'AbortError' || String(e?.message || '').includes('Đã ngắt')) {
@@ -334,10 +335,6 @@ export default function ProjectAgentChat({
   function submitAttachments() {
     const payload = {}
     if (attachMode === 'url' && attUrl.trim()) payload.targetUrl = attUrl.trim()
-    if (attachMode === 'github' && attGithubUrl.trim()) {
-      payload.githubRepoUrl = attGithubUrl.trim()
-      if (attGithubPat.trim()) payload.githubToken = attGithubPat.trim()
-    }
     if (attachMode === 'docs' && attDocs.trim()) payload.docsContext = attDocs.trim()
     if (attachMode === 'rbac') {
       const valid = attRoles.filter(r => r.roleName.trim() && r.username.trim())
@@ -353,12 +350,27 @@ export default function ProjectAgentChat({
     })
   }
 
-  function handleDocFile(e) {
+  async function handleDocFile(e) {
     const file = e.target.files?.[0]
+    e.target.value = ''
     if (!file) return
-    const reader = new FileReader()
-    reader.onload = () => setAttDocs(String(reader.result || '').slice(0, 22000))
-    reader.readAsText(file)
+    if (file.size > 10 * 1024 * 1024) {
+      setError('Tài liệu vượt quá giới hạn tối đa 10 MB.')
+      return
+    }
+    setUploadingDoc(true)
+    setError('')
+    try {
+      const res = await apiUpload(`/projects/${project.id}/docs/upload`, { token, file })
+      const updated = await api(`/projects/${project.id}`, { token })
+      onProjectUpdated?.(updated)
+      setInfoNotice(`Đã nạp ${res?.docMeta?.filename || file.name} (${res?.docMeta?.pageCount || 1} trang).`)
+      setAttachOpen(false)
+    } catch (err) {
+      setError(err.message)
+    } finally {
+      setUploadingDoc(false)
+    }
   }
 
   const showSlashMenu = input.startsWith('/') && !input.includes(' ')
@@ -989,34 +1001,66 @@ export default function ProjectAgentChat({
             </div>
 
             {attachMode === 'github' && (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                <label className="field-label">
-                  GitHub Repository URL
-                  <input type="url" placeholder="https://github.com/org/repo" value={attGithubUrl} onChange={e => setAttGithubUrl(e.target.value)} />
-                </label>
-                <div className="secret-card-box">
-                  <span style={{ fontSize: 11.5, fontWeight: 600, display: 'flex', alignItems: 'center', gap: 6 }}>
-                    <LockIcon size={12} /> GitHub PAT (tùy chọn)
-                  </span>
-                  <input
-                    type="password"
-                    placeholder="Token (nếu private)"
-                    value={attGithubPat}
-                    onChange={e => setAttGithubPat(e.target.value)}
-                  />
-                </div>
-              </div>
+              <ChatGitHubPicker
+                token={token}
+                accountsVersion={githubAccountsVersion}
+                onOpenSettings={onOpenSettings}
+                busy={busy || uploadingDoc}
+                onBindRepo={async ({ connectionId, repoFullName, branch }) => {
+                  setUploadingDoc(true)
+                  setError('')
+                  try {
+                    const res = await api(`/projects/${project.id}/github/bind`, {
+                      token,
+                      method: 'POST',
+                      body: { connectionId, repoFullName, branch },
+                    })
+                    const updated = await api(`/projects/${project.id}`, { token })
+                    onProjectUpdated?.(updated)
+                    setAttachOpen(false)
+                    if (res?.connected) {
+                      setInfoNotice(`Đã gắn & đồng bộ ${repoFullName} (${res?.codeSummary?.filesIndexed || 0} file).`)
+                    } else {
+                      setError(res?.syncError || 'Đồng bộ repository thất bại.')
+                    }
+                  } catch (err) {
+                    setError(err.message)
+                  } finally {
+                    setUploadingDoc(false)
+                  }
+                }}
+                onImportFiles={async ({ connectionId, repoFullName, branch, paths }) => {
+                  setUploadingDoc(true)
+                  setError('')
+                  try {
+                    const res = await api(`/projects/${project.id}/github/import-files`, {
+                      token,
+                      method: 'POST',
+                      body: { connectionId, repoFullName, ref: branch, paths },
+                    })
+                    const updated = await api(`/projects/${project.id}`, { token })
+                    onProjectUpdated?.(updated)
+                    setAttachOpen(false)
+                    setInfoNotice(`Đã lấy ${paths.length} file từ ${repoFullName} (${res?.charCount || 0} ký tự).`)
+                  } catch (err) {
+                    setError(err.message)
+                  } finally {
+                    setUploadingDoc(false)
+                  }
+                }}
+              />
             )}
 
             {attachMode === 'docs' && (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
                 <label className="field-label">
-                  Tải file PRD / OpenAPI
-                  <input type="file" accept=".md,.txt,.json,.yaml,.yml" onChange={handleDocFile} />
+                  Tải PRD (PDF / MD / OpenAPI · tối đa 10 MB)
+                  <input type="file" accept=".pdf,.md,.txt,.json,.yaml,.yml" onChange={e => void handleDocFile(e)} disabled={uploadingDoc} />
                 </label>
+                {uploadingDoc && <small style={{ fontSize: 11.5, color: 'var(--fg-secondary)' }}>Đang trích xuất tài liệu…</small>}
                 <label className="field-label">
-                  Nội dung đặc tả
-                  <textarea rows={5} placeholder="Dán PRD hoặc OpenAPI…" value={attDocs} onChange={e => setAttDocs(e.target.value)} />
+                  Hoặc dán nội dung đặc tả
+                  <textarea rows={4} placeholder="Dán PRD hoặc OpenAPI…" value={attDocs} onChange={e => setAttDocs(e.target.value)} />
                 </label>
               </div>
             )}
@@ -1056,9 +1100,11 @@ export default function ProjectAgentChat({
               </label>
             )}
 
-            <button type="button" className="btn btn-primary btn-sm" onClick={submitAttachments} disabled={busy}>
-              Đính kèm &amp; Yêu cầu Agent phân tích
-            </button>
+            {attachMode !== 'github' && (
+              <button type="button" className="btn btn-primary btn-sm" onClick={submitAttachments} disabled={busy}>
+                Đính kèm &amp; Yêu cầu Agent phân tích
+              </button>
+            )}
           </div>
         )}
 

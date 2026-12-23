@@ -4,6 +4,7 @@ import useTheme from './useTheme'
 import Auth from './components/Auth'
 import DocChatDrawer from './components/DocChatDrawer'
 import GetStartedView from './components/GetStartedView'
+import GitHubAccountPanel from './components/GitHubAccountPanel'
 import Guide from './components/Guide'
 import HomeView from './components/HomeView'
 import NewProjectWizard from './components/NewProjectWizard'
@@ -96,6 +97,7 @@ export default function App() {
   const [capabilities, setCapabilities] = useState(null)
   const [settings, setSettings] = useState(null)
   const [settingsOpen, setSettingsOpen] = useState(false)
+  const [githubAccountsVersion, setGithubAccountsVersion] = useState(0)
   const [historySearch, setHistorySearch] = useState('')
   const [busy, setBusy] = useState(false)
   const [loading, setLoading] = useState(false)
@@ -615,6 +617,8 @@ export default function App() {
           {page === 'new-project' && (
             <NewProjectWizard
               token={session.token}
+              githubAccountsVersion={githubAccountsVersion}
+              onOpenSettings={() => setSettingsOpen(true)}
               onOpenDocs={artId => {
                 setHelpArticleId(artId || 'project-agent-quickstart')
                 setPage('help')
@@ -636,6 +640,8 @@ export default function App() {
               username={session.username}
               theme={theme}
               project={activeProject}
+              githubAccountsVersion={githubAccountsVersion}
+              onOpenSettings={() => setSettingsOpen(true)}
               activeTab={projectTab}
               openPages={openProjectPages}
               onTabChange={setProjectTab}
@@ -783,13 +789,14 @@ export default function App() {
           busy={busy}
           onClose={() => setSettingsOpen(false)}
           onSave={saveSettings}
+          onGitHubChanged={() => setGithubAccountsVersion(v => v + 1)}
         />
       )}
     </div>
   )
 }
 
-function SettingsDialog({ token, settings, busy, onClose, onSave }) {
+function SettingsDialog({ token, settings, busy, onClose, onSave, onGitHubChanged }) {
   const [autoAiAnalyze, setAutoAiAnalyze] = useState(settings?.autoAiAnalyze ?? true)
   const [apiKeys, setApiKeys] = useState([])
   const [newKeyName, setNewKeyName] = useState('')
@@ -861,7 +868,7 @@ function SettingsDialog({ token, settings, busy, onClose, onSave }) {
     <div className="modal-backdrop" onClick={onClose}>
       <section className="modal-card" style={{ maxWidth: 640, maxHeight: '88vh', overflowY: 'auto' }} role="dialog" aria-modal="true" aria-label="Cài đặt hệ thống" onClick={e => e.stopPropagation()}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-          <h2 style={{ fontSize: 18 }}>Cài đặt &amp; API Key</h2>
+          <h2 style={{ fontSize: 18 }}>Cài đặt, GitHub &amp; API Key</h2>
           <button type="button" className="btn btn-sm" onClick={onClose}>Đóng</button>
         </div>
 
@@ -887,6 +894,12 @@ function SettingsDialog({ token, settings, busy, onClose, onSave }) {
             <button type="submit" className="btn btn-primary" disabled={busy}>{busy ? 'Đang lưu…' : 'Lưu cài đặt'}</button>
           </div>
         </form>
+
+        <hr style={{ border: 'none', borderTop: '1px solid var(--border-hairline)', margin: '16px 0' }} />
+        <GitHubAccountPanel
+          token={token}
+          onConnectionsChanged={onGitHubChanged}
+        />
 
         <hr style={{ border: 'none', borderTop: '1px solid var(--border-hairline)', margin: '16px 0' }} />
         <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>

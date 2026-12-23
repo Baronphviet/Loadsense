@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { api, date, resolveMediaUrl, statusLabels, suiteRunning } from '../api'
+import { api, apiUpload, date, resolveMediaUrl, statusLabels, suiteRunning } from '../api'
 import useSuiteStream from '../useSuiteStream'
 import AgentActionGraph from './AgentActionGraph'
 import AiRunReportPanel from './AiRunReportPanel'
@@ -58,6 +58,8 @@ const RESOURCE_TAB_META = {
 export default function ProjectWorkspace({
   token,
   username = '',
+  githubAccountsVersion = 0,
+  onOpenSettings,
   project,
   activeTab = 'docs',
   openPages = [],
@@ -332,12 +334,26 @@ export default function ProjectWorkspace({
     }
   }
 
-  function handleDocsFileUpload(e) {
+  async function handleDocsFileUpload(e) {
     const file = e.target.files?.[0]
+    e.target.value = ''
     if (!file) return
-    const reader = new FileReader()
-    reader.onload = () => setSetupDocs(String(reader.result || '').slice(0, 22000))
-    reader.readAsText(file)
+    if (file.size > 10 * 1024 * 1024) {
+      setError('Tài liệu vượt quá giới hạn tối đa 10 MB.')
+      return
+    }
+    setBusy(true)
+    setError('')
+    try {
+      const res = await apiUpload(`/projects/${project.id}/docs/upload`, { token, file })
+      const updated = await refreshProject()
+      setSetupDocs(updated?.docsContext || '')
+      setNotice(`Đã nạp ${res?.docMeta?.filename || file.name} (${res?.docMeta?.pageCount || 1} trang).`)
+    } catch (err) {
+      setError(err.message)
+    } finally {
+      setBusy(false)
+    }
   }
 
   async function triggerConfirmAndExplore() {
@@ -953,6 +969,8 @@ export default function ProjectWorkspace({
             project={project}
             token={token}
             username={username}
+            githubAccountsVersion={githubAccountsVersion}
+            onOpenSettings={onOpenSettings}
             latestRun={activeSuite}
             activeRun={activeSuite}
             isRunning={isRunning}
@@ -1604,6 +1622,8 @@ export default function ProjectWorkspace({
                   <GitHubConnectCard
                     token={token}
                     project={project}
+                    githubAccountsVersion={githubAccountsVersion}
+                    onOpenSettings={onOpenSettings}
                     onProjectUpdated={onProjectUpdated}
                     onNotice={msg => setNotice(msg)}
                   />
@@ -1611,15 +1631,15 @@ export default function ProjectWorkspace({
                   <section className="surface-card">
                     <div className="card-head">
                       <div>
-                        <h3>Tài liệu đặc tả (PRD / OpenAPI)</h3>
-                        <p>Đính kèm yêu cầu sản phẩm để trích xuất Requirement và thiết kế Test Case.</p>
+                        <h3>Tài liệu đặc tả (PRD PDF / MD / OpenAPI)</h3>
+                        <p>Tải file PDF, Markdown hoặc OpenAPI tối đa 10 MB để trích xuất yêu cầu.</p>
                       </div>
                     </div>
 
                     <form onSubmit={saveSetup} style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
                       <label className="field-label">
-                        Tải file PRD / OpenAPI
-                        <input type="file" accept=".md,.txt,.json,.yaml,.yml" onChange={handleDocsFileUpload} />
+                        Tải file PRD (PDF / MD / OpenAPI · tối đa 10 MB)
+                        <input type="file" accept=".pdf,.md,.txt,.json,.yaml,.yml" onChange={e => void handleDocsFileUpload(e)} disabled={busy} />
                       </label>
 
                       <label className="field-label">

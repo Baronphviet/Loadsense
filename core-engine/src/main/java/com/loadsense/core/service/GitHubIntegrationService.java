@@ -5,9 +5,11 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.loadsense.core.client.AiClient;
 import com.loadsense.core.entity.GitHubConnection;
 import com.loadsense.core.entity.GitHubProjectBinding;
+import com.loadsense.core.entity.ProjectContextSource;
 import com.loadsense.core.entity.TestProject;
 import com.loadsense.core.repository.GitHubConnectionRepository;
 import com.loadsense.core.repository.GitHubProjectBindingRepository;
+import com.loadsense.core.repository.ProjectContextSourceRepository;
 import com.loadsense.core.repository.TestProjectRepository;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpEntity;
@@ -36,11 +38,19 @@ public class GitHubIntegrationService {
     private final GitHubConnectionRepository connections;
     private final GitHubProjectBindingRepository bindings;
     private final TestProjectRepository projects;
+    private final ProjectContextSourceRepository sources;
     private final SecretVaultService vault;
     private final AiClient ai;
     private final ObjectMapper json;
     private final RestTemplate http = new RestTemplate();
     private final SecureRandom random = new SecureRandom();
+    private static final long MAX_REST_FILE_BYTES = 10L * 1024L * 1024L;
+    private static final Set<String> SUPPORTED_DOC_EXTS = Set.of(
+        ".pdf", ".md", ".markdown", ".txt", ".json", ".yaml", ".yml", ".csv",
+        ".py", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".java", ".kt",
+        ".go", ".cs", ".rb", ".php", ".rs", ".vue", ".svelte", ".html", ".sql",
+        ".prisma", ".xml", ".toml", ".graphql", ".gql"
+    );
 
     private final Map<String, OAuthState> pendingStates = new ConcurrentHashMap<>();
 
@@ -62,6 +72,7 @@ public class GitHubIntegrationService {
         GitHubConnectionRepository connections,
         GitHubProjectBindingRepository bindings,
         TestProjectRepository projects,
+        ProjectContextSourceRepository sources,
         SecretVaultService vault,
         AiClient ai,
         ObjectMapper json
@@ -69,6 +80,7 @@ public class GitHubIntegrationService {
         this.connections = connections;
         this.bindings = bindings;
         this.projects = projects;
+        this.sources = sources;
         this.vault = vault;
         this.ai = ai;
         this.json = json;
@@ -262,7 +274,215 @@ public class GitHubIntegrationService {
         return out;
     }
 
+    public List<Map<String, Object>> listContents(UUID ownerId, UUID connectionId, String repoOwner, String repoName, String path, String ref) {
+        GitHubConnection conn = connections.findByIdAndOwnerId(connectionId, ownerId)
+            .orElseThrow(ApiException::missing);
+        String token = vault.decryptString(conn.accessTokenEnc);
+        if (!hasText(token)) {
+            throw ApiException.invalid("Token kết nối GitHub đã bị thu hồi.");
+        }
+        String safePath = sanitizeRepoPath(path);
+        String encOwner = UriUtils.encodePathSegment(repoOwner, StandardCharsets.UTF_8);
+        String encRepo = UriUtils.encodePathSegment(repoName, StandardCharsets.UTF_8);
+        StringBuilder url = new StringBuilder(GITHUB_API)
+            .append("/repos/").append(encOwner).append("/").append(encRepo).append("/contents");
+        if (!safePath.isEmpty()) {
+            for (String seg : safePath.split("/")) {
+                if (!seg.isEmpty()) {
+                    url.append("/").append(UriUtils.encodePathSegment(seg, StandardCharsets.UTF_8));
+                }
+            }
+        }
+        if (hasText(ref)) {
+            url.append("?ref=").append(UriUtils.encodeQueryParam(ref.trim(), StandardCharsets.UTF_8));
+        }
+
+        JsonNode root = githubGetJson(url.toString(), token);
+        List<Map<String, Object>> items = new ArrayList<>();
+        Iterable<JsonNode> nodes = root.isArray() ? root : List.of(root);
+        for (JsonNode n : nodes) {
+            String name = n.path("name").asText("");
+            String itemPath = n.path("path").asText("");
+            String type = n.path("type").asText("file");
+            long size = n.path("size").asLong(0);
+            if (!hasText(name) || isSecretFilePath(itemPath)) continue;
+            String ext = fileExtension(name);
+            boolean supported = "dir".equals(type) || (SUPPORTED_DOC_EXTS.contains(ext) && size <= MAX_REST_FILE_BYTES);
+            Map<String, Object> m = new LinkedHashMap<>();
+            m.put("name", name);
+            m.put("path", itemPath);
+            m.put("type", type);
+            m.put("size", size);
+            m.put("sha", n.path("sha").asText(""));
+            m.put("extension", ext);
+            m.put("supported", supported);
+            items.add(m);
+        }
+        items.sort((a, b) -> {
+            boolean ad = "dir".equals(a.get("type"));
+            boolean bd = "dir".equals(b.get("type"));
+            if (ad != bd) return ad ? -1 : 1;
+            return String.valueOf(a.get("name")).compareToIgnoreCase(String.valueOf(b.get("name")));
+        });
+        return items;
+    }
+
+    public Map<String, Object> readRepoFiles(UUID ownerId, UUID connectionId, String repoOwner, String repoName, String ref, List<String> paths) {
+        GitHubConnection conn = connections.findByIdAndOwnerId(connectionId, ownerId)
+            .orElseThrow(ApiException::missing);
+        String token = vault.decryptString(conn.accessTokenEnc);
+        if (!hasText(token)) {
+            throw ApiException.invalid("Token kết nối GitHub đã bị thu hồi.");
+        }
+        if (paths == null || paths.isEmpty()) {
+            throw ApiException.invalid("Hãy chọn ít nhất 1 file trên GitHub.");
+        }
+        if (paths.size() > 10) {
+            throw ApiException.invalid("Mỗi lần chỉ nhập tối đa 10 file từ GitHub.");
+        }
+
+        String encOwner = UriUtils.encodePathSegment(repoOwner, StandardCharsets.UTF_8);
+        String encRepo = UriUtils.encodePathSegment(repoName, StandardCharsets.UTF_8);
+        List<Map<String, Object>> fileResults = new ArrayList<>();
+        StringBuilder combined = new StringBuilder();
+        long totalBytes = 0L;
+
+        for (String rawPath : paths) {
+            String safePath = sanitizeRepoPath(rawPath);
+            if (safePath.isEmpty() || isSecretFilePath(safePath)) {
+                fileResults.add(Map.of("path", String.valueOf(rawPath), "ok", false, "error", "Đường dẫn bị chặn bảo mật."));
+                continue;
+            }
+            StringBuilder url = new StringBuilder(GITHUB_API)
+                .append("/repos/").append(encOwner).append("/").append(encRepo).append("/contents");
+            for (String seg : safePath.split("/")) {
+                if (!seg.isEmpty()) {
+                    url.append("/").append(UriUtils.encodePathSegment(seg, StandardCharsets.UTF_8));
+                }
+            }
+            if (hasText(ref)) {
+                url.append("?ref=").append(UriUtils.encodeQueryParam(ref.trim(), StandardCharsets.UTF_8));
+            }
+            try {
+                byte[] rawBytes = githubGetRawBytes(url.toString(), token);
+                if (rawBytes.length > MAX_REST_FILE_BYTES) {
+                    fileResults.add(Map.of("path", safePath, "ok", false, "error", "File vượt quá 10 MB."));
+                    continue;
+                }
+                totalBytes += rawBytes.length;
+                if (totalBytes > MAX_REST_FILE_BYTES) {
+                    fileResults.add(Map.of("path", safePath, "ok", false, "error", "Tổng dung lượng các file vượt quá 10 MB."));
+                    break;
+                }
+                String ext = fileExtension(safePath);
+                String mime = ".pdf".equals(ext) ? "application/pdf" : "text/plain";
+                String extracted;
+                int pageCount = 1;
+                if (".pdf".equals(ext)) {
+                    Map<String, Object> aiReq = new LinkedHashMap<>();
+                    aiReq.put("filename", safePath.contains("/") ? safePath.substring(safePath.lastIndexOf('/') + 1) : safePath);
+                    aiReq.put("contentType", mime);
+                    aiReq.put("contentBase64", Base64.getEncoder().encodeToString(rawBytes));
+                    JsonNode exNode = ai.call("/agent/docs/extract-base64", aiReq);
+                    extracted = exNode.path("extractedText").asText("");
+                    pageCount = exNode.path("pageCount").asInt(1);
+                } else {
+                    extracted = new String(rawBytes, StandardCharsets.UTF_8);
+                }
+                if (combined.length() > 0) combined.append("\n\n");
+                combined.append("---\n# [GitHub: ").append(repoOwner).append("/").append(repoName).append("] ").append(safePath).append("\n")
+                    .append(extracted);
+                Map<String, Object> fr = new LinkedHashMap<>();
+                fr.put("path", safePath);
+                fr.put("ok", true);
+                fr.put("sizeBytes", rawBytes.length);
+                fr.put("charCount", extracted.length());
+                fr.put("pageCount", pageCount);
+                fileResults.add(fr);
+            } catch (Exception ex) {
+                fileResults.add(Map.of("path", safePath, "ok", false, "error", ex.getMessage() == null ? "Lỗi đọc file" : ex.getMessage()));
+            }
+        }
+        String text = combined.toString();
+        if (text.length() > 200_000) text = text.substring(0, 200_000);
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("ok", fileResults.stream().anyMatch(m -> Boolean.TRUE.equals(m.get("ok"))));
+        out.put("files", fileResults);
+        out.put("combinedText", text);
+        out.put("charCount", text.length());
+        return out;
+    }
+
     @Transactional
+    public Map<String, Object> importFilesToProject(UUID ownerId, UUID projectId, UUID connectionId, String repoFullName, String ref, List<String> paths) {
+        TestProject p = ownedProject(ownerId, projectId);
+        if (repoFullName == null || !repoFullName.matches("^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")) {
+            throw ApiException.invalid("Tên repository không hợp lệ.");
+        }
+        String[] parts = repoFullName.split("/");
+        Map<String, Object> res = readRepoFiles(ownerId, connectionId, parts[0], parts[1], ref, paths);
+        String text = String.valueOf(res.getOrDefault("combinedText", "")).trim();
+        if (!text.isEmpty()) {
+            String merged = (!hasText(p.docsContext)) ? text : (p.docsContext + "\n\n" + text);
+            if (merged.length() > 200_000) merged = merged.substring(0, 200_000);
+            p.docsContext = merged;
+            p.githubRepoUrl = "https://github.com/" + repoFullName;
+            if (hasText(ref)) p.githubBranch = ref.trim();
+            p.updatedAt = Instant.now();
+            projects.save(p);
+
+            if (sources != null) {
+                ProjectContextSource s = new ProjectContextSource();
+                s.projectId = projectId;
+                s.sourceType = "PRD_DOC";
+                s.title = "GitHub: " + repoFullName + " (" + paths.size() + " file)";
+                s.repoUrl = p.githubRepoUrl;
+                s.repoBranch = p.githubBranch;
+                s.contentText = text.length() > 50_000 ? text.substring(0, 50_000) : text;
+                s.updatedAt = Instant.now();
+                sources.save(s);
+            }
+        }
+        return res;
+    }
+
+    private byte[] githubGetRawBytes(String url, String token) {
+        HttpHeaders headers = new HttpHeaders();
+        headers.setAccept(List.of(MediaType.valueOf("application/vnd.github.raw")));
+        headers.set("X-GitHub-Api-Version", "2022-11-28");
+        headers.set("User-Agent", "LoadSense-GitHubIntegration/4.0");
+        headers.setBearerAuth(token);
+        try {
+            ResponseEntity<byte[]> resp = http.exchange(url, HttpMethod.GET, new HttpEntity<>(headers), byte[].class);
+            return resp.getBody() == null ? new byte[0] : resp.getBody();
+        } catch (HttpStatusCodeException ex) {
+            throw ApiException.invalid("GitHub trả lỗi HTTP " + ex.getStatusCode().value() + " khi đọc file.");
+        }
+    }
+
+    private static String sanitizeRepoPath(String raw) {
+        if (raw == null) return "";
+        String norm = raw.replace("\\", "/").trim().replaceAll("^/+", "").replaceAll("/+$", "");
+        if (norm.contains("..")) {
+            throw ApiException.invalid("Đường dẫn repository không hợp lệ.");
+        }
+        return norm;
+    }
+
+    private static boolean isSecretFilePath(String path) {
+        String low = (path == null ? "" : path).toLowerCase(Locale.ROOT);
+        String name = low.contains("/") ? low.substring(low.lastIndexOf('/') + 1) : low;
+        return name.equals(".env") || name.startsWith(".env.")
+            || name.endsWith(".pem") || name.endsWith(".key") || name.endsWith(".p12")
+            || name.equals("id_rsa") || name.equals("id_ed25519") || name.startsWith("credentials.");
+    }
+
+    private static String fileExtension(String name) {
+        if (name == null) return "";
+        int dot = name.lastIndexOf('.');
+        return dot >= 0 ? name.substring(dot).toLowerCase(Locale.ROOT) : "";
+    }
+
     public Map<String, Object> bindProjectRepo(UUID ownerId, UUID projectId, UUID connectionId, String repoFullName, String branch) {
         TestProject p = ownedProject(ownerId, projectId);
         if (repoFullName == null || !repoFullName.matches("^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")) {

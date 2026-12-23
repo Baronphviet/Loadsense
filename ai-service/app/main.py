@@ -2,7 +2,8 @@ import json
 import os
 import secrets
 import re
-from fastapi import FastAPI, HTTPException, Request, Query
+import base64
+from fastapi import FastAPI, HTTPException, Request, Query, UploadFile, File
 from fastapi.responses import JSONResponse, StreamingResponse
 from jsonschema import validators, exceptions as schema_errors
 from pydantic import ValidationError
@@ -15,6 +16,7 @@ from .context_engine import ContextIndex
 from .doc_chatbot import DocKnowledgeBase
 from .explorer_agent import explore_application
 from .github_context import fetch_github_code_summary
+from .pdf_extractor import MAX_DOC_BYTES, extract_document_text
 from .repo_index import list_repo_tree, load_repo_snapshot, read_repo_file, search_repo_code
 from .product_memory import curate_post_run_memory
 from .project_agent import _crawl_target, handle_project_agent_chat
@@ -34,7 +36,7 @@ from .schemas import (
     ProjectGeneratePlanRequest, ProjectRefinePlanRequest, ProjectAgentChatRequest,
     SummarizeRunReportRequest, CurateMemoryRequest, AutoSignupRequest, InvestigateCaseRequest,
     ExtractRequirementsRequest, ExploreV2Request, DesignPlanV2Request, RunAgenticCaseRequest,
-    GitHubSyncRequest, GitHubSearchRequest, GitHubReadFileRequest,
+    GitHubSyncRequest, GitHubSearchRequest, GitHubReadFileRequest, ExtractDocBase64Request,
 )
 
 app = FastAPI(title="LoadSense Browser Agent & AI Service", version="0.5.0")
@@ -486,6 +488,31 @@ def browser_agent_run(request: BrowserAgentRunRequest):
     if summary is None:
         raise HTTPException(502, detail={"code": "BROWSER_AGENT_ERROR", "message": "Browser Agent không trả về kết quả tổng hợp"})
     return {"summary": summary, "aiReport": ai_report, "eventCount": len(events)}
+
+
+@app.post("/agent/docs/extract")
+async def agent_docs_extract_multipart(file: UploadFile = File(...)):
+    raw = await file.read(MAX_DOC_BYTES + 1)
+    if len(raw) > MAX_DOC_BYTES:
+        raise HTTPException(413, detail={"code": "FILE_TOO_LARGE", "message": "Tài liệu vượt quá giới hạn tối đa 10 MB."})
+    res = extract_document_text(file.filename or "document", raw, file.content_type or "")
+    if not res.get("ok"):
+        status = 413 if res.get("code") == "FILE_TOO_LARGE" else 400
+        raise HTTPException(status, detail={"code": res.get("code", "DOC_EXTRACT_ERROR"), "message": res.get("error", "Không thể trích xuất tài liệu.")})
+    return res
+
+
+@app.post("/agent/docs/extract-base64")
+def agent_docs_extract_base64(request: ExtractDocBase64Request):
+    try:
+        raw = base64.b64decode(request.contentBase64, validate=False)
+    except Exception:
+        raise HTTPException(400, detail={"code": "INVALID_BASE64", "message": "Dữ liệu file base64 không hợp lệ."}) from None
+    res = extract_document_text(request.filename, raw, request.contentType)
+    if not res.get("ok"):
+        status = 413 if res.get("code") == "FILE_TOO_LARGE" else 400
+        raise HTTPException(status, detail={"code": res.get("code", "DOC_EXTRACT_ERROR"), "message": res.get("error", "Không thể trích xuất tài liệu.")})
+    return res
 
 
 @app.post("/agent/github/sync")

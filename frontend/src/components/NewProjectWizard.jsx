@@ -1,5 +1,6 @@
 import { useRef, useState } from 'react'
-import { api } from '../api'
+import { api, apiUpload } from '../api'
+import ChatGitHubPicker from './ChatGitHubPicker'
 import ProjectDocsPanel from './ProjectDocsPanel'
 import {
   BookOpenIcon,
@@ -23,7 +24,7 @@ const SLASH_COMMANDS = [
   { cmd: '/failures', desc: 'Cần có dự án trước khi phân tích lỗi', enabled: false },
 ]
 
-export default function NewProjectWizard({ token, onCreated, onOpenDocs }) {
+export default function NewProjectWizard({ token, githubAccountsVersion = 0, onOpenSettings, onCreated, onOpenDocs }) {
   const [prompt, setPrompt] = useState('')
   const [docsOpen, setDocsOpen] = useState(false)
   const [attachOpen, setAttachOpen] = useState(false)
@@ -33,6 +34,8 @@ export default function NewProjectWizard({ token, onCreated, onOpenDocs }) {
   const [githubRepoUrl, setGithubRepoUrl] = useState('')
   const [githubToken, setGithubToken] = useState('')
   const [docsContext, setDocsContext] = useState('')
+  const [docsMeta, setDocsMeta] = useState(null)
+  const [uploadingDoc, setUploadingDoc] = useState(false)
   const [authRoles, setAuthRoles] = useState([])
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
@@ -43,12 +46,25 @@ export default function NewProjectWizard({ token, onCreated, onOpenDocs }) {
     setTimeout(() => textareaRef.current?.focus(), 0)
   }
 
-  function handleDocUpload(e) {
+  async function handleDocUpload(e) {
     const file = e.target.files?.[0]
+    e.target.value = ''
     if (!file) return
-    const reader = new FileReader()
-    reader.onload = () => setDocsContext(String(reader.result || '').slice(0, 22000))
-    reader.readAsText(file)
+    if (file.size > 10 * 1024 * 1024) {
+      setError('Tài liệu vượt quá giới hạn tối đa 10 MB.')
+      return
+    }
+    setUploadingDoc(true)
+    setError('')
+    try {
+      const parsed = await apiUpload('/docs/parse', { token, file })
+      setDocsContext(prev => (prev ? `${prev}\n\n---\n${parsed.extractedText}` : (parsed.extractedText || '')))
+      setDocsMeta({ filename: parsed.filename, pageCount: parsed.pageCount, charCount: parsed.charCount })
+    } catch (err) {
+      setError(err.message)
+    } finally {
+      setUploadingDoc(false)
+    }
   }
 
   function addRoleRow() {
@@ -138,8 +154,8 @@ export default function NewProjectWizard({ token, onCreated, onOpenDocs }) {
                 {docsContext.trim() && (
                   <span className="mono-badge subtle">
                     <FileTextIcon size={11} />
-                    PRD / Docs ({docsContext.trim().length} ký tự)
-                    <button type="button" className="chip-x" aria-label="Bỏ tài liệu" onClick={() => setDocsContext('')}>
+                    {docsMeta ? `${docsMeta.filename} (${docsMeta.pageCount} trang)` : `PRD / Docs (${docsContext.trim().length} ký tự)`}
+                    <button type="button" className="chip-x" aria-label="Bỏ tài liệu" onClick={() => { setDocsContext(''); setDocsMeta(null) }}>
                       <XIcon size={11} />
                     </button>
                   </span>
@@ -208,13 +224,14 @@ export default function NewProjectWizard({ token, onCreated, onOpenDocs }) {
 
                 {attachMode === 'docs' && (
                   <div className="secret-card-box">
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
-                      <span style={{ fontSize: 12, fontWeight: 600 }}>PRD, OpenAPI hoặc Quy tắc nghiệp vụ</span>
-                      <input type="file" accept=".md,.txt,.json,.yaml,.yml" onChange={handleDocUpload} style={{ width: 'auto', fontSize: 11.5 }} />
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                      <span style={{ fontSize: 12, fontWeight: 600 }}>PRD (PDF / MD / OpenAPI · tối đa 10 MB)</span>
+                      <input type="file" accept=".pdf,.md,.txt,.json,.yaml,.yml" onChange={e => void handleDocUpload(e)} disabled={uploadingDoc} style={{ width: 'auto', fontSize: 11.5 }} />
                     </div>
+                    {uploadingDoc && <small style={{ fontSize: 11.5, color: 'var(--fg-secondary)' }}>Đang trích xuất nội dung file…</small>}
                     <textarea
                       rows={4}
-                      placeholder="Dán PRD hoặc OpenAPI…"
+                      placeholder="Hoặc dán PRD / OpenAPI…"
                       value={docsContext}
                       onChange={e => setDocsContext(e.target.value)}
                     />
@@ -222,16 +239,40 @@ export default function NewProjectWizard({ token, onCreated, onOpenDocs }) {
                 )}
 
                 {attachMode === 'github' && (
-                  <div className="secret-card-box">
-                    <span style={{ fontSize: 12, fontWeight: 600 }}>Kết nối GitHub</span>
-                    <input type="url" placeholder="https://github.com/org/repo" value={githubRepoUrl} onChange={e => setGithubRepoUrl(e.target.value)} />
-                    <input
-                      type="password"
-                      placeholder="Token (nếu repo riêng tư)"
-                      value={githubToken}
-                      onChange={e => setGithubToken(e.target.value)}
-                    />
-                  </div>
+                  <ChatGitHubPicker
+                    token={token}
+                    accountsVersion={githubAccountsVersion}
+                    onOpenSettings={onOpenSettings}
+                    busy={busy}
+                    onBindRepo={({ repoUrl }) => {
+                      setGithubRepoUrl(repoUrl)
+                      setAttachOpen(false)
+                    }}
+                    onImportFiles={async ({ connectionId, repoFullName, branch, paths }) => {
+                      const [owner, repo] = repoFullName.split('/')
+                      setUploadingDoc(true)
+                      setError('')
+                      try {
+                        const res = await api(`/integrations/github/connections/${connectionId}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/read-files`, {
+                          token,
+                          method: 'POST',
+                          body: { ref: branch, paths },
+                        })
+                        if (res?.combinedText) {
+                          setDocsContext(prev => (prev ? `${prev}\n\n${res.combinedText}` : res.combinedText))
+                          setDocsMeta({ filename: `${repoFullName} (${paths.length} file)`, pageCount: paths.length, charCount: res.charCount || 0 })
+                          setGithubRepoUrl(`https://github.com/${repoFullName}`)
+                          setAttachOpen(false)
+                        } else {
+                          setError('Không đọc được nội dung các file đã chọn.')
+                        }
+                      } catch (err) {
+                        setError(err.message)
+                      } finally {
+                        setUploadingDoc(false)
+                      }
+                    }}
+                  />
                 )}
 
                 {attachMode === 'rbac' && (

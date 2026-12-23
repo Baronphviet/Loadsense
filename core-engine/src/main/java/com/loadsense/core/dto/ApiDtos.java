@@ -353,7 +353,7 @@ public final class ApiDtos {
         @Size(max=1024) String githubRepoUrl,
         @Size(max=120) String githubBranch,
         @Size(max=400) String githubToken,
-        @Size(max=24000) String docsContext,
+        @Size(max=200000) String docsContext,
         List<@Valid AuthRoleInput> authRoles,
         @AssertTrue(message="Cần xác nhận quyền kiểm thử website đích") boolean authorizedTarget,
         @Pattern(regexp="UI|API") String projectType,
@@ -373,7 +373,7 @@ public final class ApiDtos {
         @Size(max=1024) String githubRepoUrl,
         @Size(max=120) String githubBranch,
         @Size(max=400) String githubToken,
-        @Size(max=24000) String docsContext,
+        @Size(max=200000) String docsContext,
         List<@Valid AuthRoleInput> authRoles,
         boolean authorizedTarget) {}
 
@@ -384,7 +384,7 @@ public final class ApiDtos {
         @Size(max=1024) String githubRepoUrl,
         @Size(max=120) String githubBranch,
         @Size(max=400) String githubToken,
-        @Size(max=24000) String docsContext,
+        @Size(max=200000) String docsContext,
         List<@Valid AuthRoleInput> authRoles,
         @Pattern(regexp="UI|API") String projectType,
         @Pattern(regexp="STAGING|PRODUCTION") String environmentType) {}
@@ -439,7 +439,7 @@ public final class ApiDtos {
         @Size(max=1024) String githubRepoUrl,
         @Size(max=120) String githubBranch,
         @Size(max=400) String githubToken,
-        @Size(max=24000) String docsContext,
+        @Size(max=200000) String docsContext,
         List<@Valid AuthRoleInput> authRoles) {}
 
     public record ProjectAgentChatRequestDto(

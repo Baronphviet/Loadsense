@@ -167,7 +167,7 @@ class ProjectAnalyzeRequest(Contract):
     githubRepoUrl: str | None = None
     githubBranch: str | None = None
     githubToken: str | None = None
-    docsContext: str = Field(default="", max_length=24000)
+    docsContext: str = Field(default="", max_length=200000)
     allowedHosts: list[str] = Field(default_factory=list, max_length=32)
 
 
@@ -175,7 +175,7 @@ class ProjectGeneratePlanRequest(Contract):
     baseUrl: str = Field(min_length=1, max_length=2048)
     explorationNotes: dict[str, Any] = Field(default_factory=dict)
     codeSummary: dict[str, Any] = Field(default_factory=dict)
-    docsContext: str = Field(default="", max_length=24000)
+    docsContext: str = Field(default="", max_length=200000)
     clarificationQa: list[dict[str, Any]] = Field(default_factory=list)
     authRoles: list[dict[str, Any]] = Field(default_factory=list)
     promptScope: str = Field(default="", max_length=4000)
@@ -314,3 +314,9 @@ class GitHubReadFileRequest(Contract):
     path: str = Field(min_length=1, max_length=512)
     startLine: int = Field(default=1, ge=1)
     endLine: int = Field(default=160, ge=1)
+
+
+class ExtractDocBase64Request(Contract):
+    filename: str = Field(min_length=1, max_length=255)
+    contentType: str = Field(default="", max_length=120)
+    contentBase64: str = Field(min_length=1, max_length=15_000_000)

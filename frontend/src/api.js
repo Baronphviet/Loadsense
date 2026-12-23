@@ -20,6 +20,24 @@ export async function api(path, { token, method = 'GET', body, raw = false, sign
   return raw ? response.text() : response.json()
 }
 
+export async function apiUpload(path, { token, file, fieldName = 'file' } = {}) {
+  const form = new FormData()
+  form.append(fieldName, file)
+  const response = await fetch(`${BASE}/api${path}`, {
+    method: 'POST',
+    headers: {
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    },
+    body: form,
+  })
+  if (!response.ok) {
+    const problem = await response.json().catch(() => ({}))
+    if (response.status === 401 && token) window.dispatchEvent(new Event('loadsense:expired'))
+    throw new Error(problem.message || `Tải file thất bại (HTTP ${response.status})`)
+  }
+  return response.json()
+}
+
 export function websocketUrl() {
   const base = new URL(BASE || window.location.origin)
   base.protocol = base.protocol === 'https:' ? 'wss:' : 'ws:'
