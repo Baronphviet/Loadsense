@@ -20,6 +20,24 @@ export async function api(path, { token, method = 'GET', body, raw = false, sign
   return raw ? response.text() : response.json()
 }
 
+export async function apiUpload(path, { token, file, fieldName = 'file' } = {}) {
+  const form = new FormData()
+  form.append(fieldName, file)
+  const response = await fetch(`${BASE}/api${path}`, {
+    method: 'POST',
+    headers: {
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    },
+    body: form,
+  })
+  if (!response.ok) {
+    const problem = await response.json().catch(() => ({}))
+    if (response.status === 401 && token) window.dispatchEvent(new Event('loadsense:expired'))
+    throw new Error(problem.message || `Tải file thất bại (HTTP ${response.status})`)
+  }
+  return response.json()
+}
+
 export function websocketUrl() {
   const base = new URL(BASE || window.location.origin)
   base.protocol = base.protocol === 'https:' ? 'wss:' : 'ws:'
@@ -28,18 +46,37 @@ export function websocketUrl() {
 }
 
 export const terminal = status => ['COMPLETED', 'STOPPED', 'FAILED'].includes(status)
-export const suiteRunning = runStatus => ['RUNNING_BROWSER', 'RUNNING_LOAD_PROBE'].includes(runStatus)
+export const suiteRunning = runStatus => ['RUNNING_BROWSER', 'GENERATING_REPORT', 'RUNNING_LOAD_PROBE'].includes(runStatus)
 
 export const statusLabels = {
   PENDING: 'Đang chờ',
   RUNNING: 'Đang chạy',
   RUNNING_BROWSER: 'Đang duyệt trình duyệt',
-  RUNNING_LOAD_PROBE: 'Đang đo điểm nghẽn',
+  GENERATING_REPORT: 'Đang tổng hợp báo cáo AI',
+  RUNNING_LOAD_PROBE: 'Đang xử lý',
   COMPLETED: 'Hoàn thành',
   STOPPED: 'Đã dừng',
+  PASSED: 'Đạt',
+  FAILED: 'Lỗi',
+  APP_BUG: 'Lỗi ứng dụng',
+  BLOCKED: 'Bị chặn',
+  INCONCLUSIVE: 'Chưa đủ',
+  TEST_ERROR: 'Lỗi kịch bản',
+  FLAKY: 'Chập chờn',
   SKIPPED: 'Bỏ qua',
-  FAILED: 'Thất bại',
+  PLANNED: 'Dự kiến',
+  INCOMPLETE: 'Chưa hoàn tất',
   IDLE: 'Sẵn sàng',
+}
+
+export function resolveMediaUrl(src, token) {
+  if (!src) return ''
+  const s = String(src)
+  if (s.startsWith('/api/') && token && !s.includes('access_token=')) {
+    const sep = s.includes('?') ? '&' : '?'
+    return `${BASE}${s}${sep}access_token=${encodeURIComponent(token)}`
+  }
+  return s
 }
 
 export const number = (value, digits = 0) => new Intl.NumberFormat('vi-VN', { maximumFractionDigits: digits }).format(value || 0)

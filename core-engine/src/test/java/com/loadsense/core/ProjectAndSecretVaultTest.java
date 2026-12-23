@@ -74,6 +74,14 @@ class ProjectAndSecretVaultTest {
                     "cardPayload", Map.of("diff", Map.of("addedCount", 1, "totalCases", 2, "summaryText", "+1 mới")),
                     "updatedState", Map.of("onboardingStatus", "PLAN_PROPOSED")
                 );
+            } else if (msg.contains("http://127.0.0.1:8080/demo/echo")) {
+                resp = Map.of(
+                    "assistantMessage", "Đã đề xuất thiết lập cho http://127.0.0.1:8080/demo/echo.",
+                    "actionType", "PROPOSE_SETUP",
+                    "cardType", "SETUP_PROPOSAL",
+                    "cardPayload", Map.of("baseUrl", "http://127.0.0.1:8080/demo/echo", "readyToExplore", true),
+                    "updatedState", Map.of("baseUrl", "http://127.0.0.1:8080/demo/echo", "onboardingStatus", "DRAFT")
+                );
             } else {
                 resp = Map.of(
                     "assistantMessage", "Đã phân tích xong ứng dụng và bảo mật RBAC.",
@@ -193,6 +201,29 @@ class ProjectAndSecretVaultTest {
             assertThat(newSess.sessions()).hasSize(2);
             assertThat(newSess.committedCases()).hasSize(1);
             assertThat(newSess.messages()).hasSize(1);
+
+            // URL-less Draft onboarding + safe URL binding via agentChat
+            TestProjectDetail urlLessDraft = projSvc.createConversational(user.id, new ConversationalProjectRequest(
+                "Xin chào, mình mới học test, bắt đầu như thế nào?",
+                null, null, "UI", "STAGING", null, null, null, null, List.of(), false
+            ));
+            assertThat(urlLessDraft.onboardingStatus()).isEqualTo("DRAFT");
+            assertThat(urlLessDraft.name()).isEqualTo("Dự án mới");
+            assertThat(urlLessDraft.baseUrl()).isEmpty();
+            assertThat(urlLessDraft.messages()).hasSize(2);
+            assertThat(urlLessDraft.messages().get(1).cardType()).isEqualTo("ONBOARDING_GUIDE");
+
+            ProjectAgentChatResponseDto boundUrl = projSvc.agentChat(user.id, urlLessDraft.id(), new ProjectAgentChatRequestDto(
+                "Kiểm thử thử trang http://127.0.0.1:8080/demo/echo giúp mình",
+                null,
+                null
+            ));
+            assertThat(boundUrl.project().baseUrl()).isEqualTo("http://127.0.0.1:8080/demo/echo");
+            assertThat(boundUrl.project().name()).isEqualTo("127.0.0.1:8080");
+
+            // SPA hash-routed URLs (#/) are allowed while preserving host/SSRF policy
+            assertThat(policy.validateEndpointForProbe("http://127.0.0.1:8080/demo/echo#/todos", "GET", Map.of(), null, user.id, true).toString())
+                .isEqualTo("http://127.0.0.1:8080/demo/echo#/todos");
         } finally {
             mockAiSrv.stop(0);
         }

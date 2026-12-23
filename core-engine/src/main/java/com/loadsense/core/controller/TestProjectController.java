@@ -70,6 +70,11 @@ public class TestProjectController {
         return projects.agentChat(UUID.fromString(jwt.getSubject()), id, input);
     }
 
+    @PostMapping("/{id}/agent/cancel")
+    public Map<String, Object> cancelAgentChat(@AuthenticationPrincipal Jwt jwt, @PathVariable UUID id) {
+        return projects.cancelAgentChat(UUID.fromString(jwt.getSubject()), id);
+    }
+
     @PostMapping("/{id}/analyze")
     public TestProjectDetail analyze(@AuthenticationPrincipal Jwt jwt, @PathVariable UUID id) {
         chatLimiter.checkOrThrow(jwt.getSubject(), "AI_RATE_LIMITED", "Thao tác phân tích quá nhanh; hãy thử lại sau");
@@ -130,6 +135,166 @@ public class TestProjectController {
     public TestSuiteView run(@AuthenticationPrincipal Jwt jwt, @PathVariable UUID id,
                              @RequestBody(required = false) StartProjectRunRequest input) {
         return projects.startProjectRun(UUID.fromString(jwt.getSubject()), id,
-            input == null ? new StartProjectRunRequest(null, null, false, "STANDARD") : input);
+            input == null ? new StartProjectRunRequest(null, null, false, "STANDARD", false) : input);
+    }
+
+    @GetMapping("/{id}/knowledge")
+    public List<KnowledgeItemDto> listKnowledge(@AuthenticationPrincipal Jwt jwt, @PathVariable UUID id) {
+        return projects.listKnowledge(UUID.fromString(jwt.getSubject()), id);
+    }
+
+    @PostMapping("/{id}/knowledge")
+    @ResponseStatus(HttpStatus.CREATED)
+    public KnowledgeItemDto createKnowledge(@AuthenticationPrincipal Jwt jwt, @PathVariable UUID id,
+                                            @Valid @RequestBody CreateKnowledgeItemRequest input) {
+        return projects.createKnowledge(UUID.fromString(jwt.getSubject()), id, input);
+    }
+
+    @PatchMapping("/{id}/knowledge/{itemId}")
+    public KnowledgeItemDto updateKnowledge(@AuthenticationPrincipal Jwt jwt, @PathVariable UUID id,
+                                            @PathVariable UUID itemId,
+                                            @Valid @RequestBody UpdateKnowledgeItemRequest input) {
+        return projects.updateKnowledge(UUID.fromString(jwt.getSubject()), id, itemId, input);
+    }
+
+    @DeleteMapping("/{id}/knowledge/{itemId}")
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    public void deleteKnowledge(@AuthenticationPrincipal Jwt jwt, @PathVariable UUID id,
+                                @PathVariable UUID itemId) {
+        projects.deleteKnowledge(UUID.fromString(jwt.getSubject()), id, itemId);
+    }
+
+    @GetMapping("/{id}/heal-proposals")
+    public List<HealProposalDto> listHealProposals(@AuthenticationPrincipal Jwt jwt, @PathVariable UUID id,
+                                                   @RequestParam(required = false) String status) {
+        return projects.listHealProposals(UUID.fromString(jwt.getSubject()), id, status);
+    }
+
+    @PostMapping("/{id}/heal-proposals/{proposalId}/approve")
+    public HealProposalDto approveHealProposal(@AuthenticationPrincipal Jwt jwt, @PathVariable UUID id,
+                                               @PathVariable UUID proposalId) {
+        return projects.approveHealProposal(UUID.fromString(jwt.getSubject()), id, proposalId);
+    }
+
+    @PostMapping("/{id}/heal-proposals/{proposalId}/reject")
+    public HealProposalDto rejectHealProposal(@AuthenticationPrincipal Jwt jwt, @PathVariable UUID id,
+                                              @PathVariable UUID proposalId) {
+        return projects.rejectHealProposal(UUID.fromString(jwt.getSubject()), id, proposalId);
+    }
+
+    @GetMapping("/{id}/environments")
+    public List<ProjectEnvironmentDto> listEnvironments(@AuthenticationPrincipal Jwt jwt, @PathVariable UUID id) {
+        return projects.listEnvironments(UUID.fromString(jwt.getSubject()), id);
+    }
+
+    @PostMapping("/{id}/environments")
+    @ResponseStatus(HttpStatus.CREATED)
+    public ProjectEnvironmentDto createEnvironment(@AuthenticationPrincipal Jwt jwt, @PathVariable UUID id,
+                                                   @Valid @RequestBody UpsertEnvironmentRequest input) {
+        return projects.createEnvironment(UUID.fromString(jwt.getSubject()), id, input);
+    }
+
+    @PutMapping("/{id}/environments/{envId}")
+    public ProjectEnvironmentDto updateEnvironment(@AuthenticationPrincipal Jwt jwt, @PathVariable UUID id,
+                                                   @PathVariable UUID envId,
+                                                   @Valid @RequestBody UpsertEnvironmentRequest input) {
+        return projects.updateEnvironment(UUID.fromString(jwt.getSubject()), id, envId, input);
+    }
+
+    @PostMapping("/{id}/environments/{envId}/auto-signup")
+    public Map<String, Object> autoSignup(@AuthenticationPrincipal Jwt jwt, @PathVariable UUID id,
+                                          @PathVariable UUID envId) {
+        return projects.autoSignupForEnvironment(UUID.fromString(jwt.getSubject()), id, envId);
+    }
+
+    @PostMapping("/{id}/environments/{envId}/rerun-blocked")
+    @ResponseStatus(HttpStatus.ACCEPTED)
+    public TestSuiteView rerunBlocked(@AuthenticationPrincipal Jwt jwt, @PathVariable UUID id,
+                                      @PathVariable UUID envId) {
+        return projects.rerunBlockedForEnvironment(UUID.fromString(jwt.getSubject()), id, envId);
+    }
+
+    @GetMapping("/{id}/sources")
+    public List<ContextSourceDto> listSources(@AuthenticationPrincipal Jwt jwt, @PathVariable UUID id) {
+        return projects.listSources(UUID.fromString(jwt.getSubject()), id);
+    }
+
+    @PostMapping("/{id}/sources")
+    @ResponseStatus(HttpStatus.CREATED)
+    public ContextSourceDto createSource(@AuthenticationPrincipal Jwt jwt, @PathVariable UUID id,
+                                         @Valid @RequestBody CreateContextSourceRequest input) {
+        return projects.createSource(UUID.fromString(jwt.getSubject()), id, input);
+    }
+
+    @DeleteMapping("/{id}/sources/{sourceId}")
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    public void deleteSource(@AuthenticationPrincipal Jwt jwt, @PathVariable UUID id,
+                             @PathVariable UUID sourceId) {
+        projects.deleteSource(UUID.fromString(jwt.getSubject()), id, sourceId);
+    }
+
+    @GetMapping("/{id}/explorations")
+    public List<ProjectExplorationDto> listExplorations(@AuthenticationPrincipal Jwt jwt, @PathVariable UUID id) {
+        return projects.listExplorations(UUID.fromString(jwt.getSubject()), id);
+    }
+
+    @GetMapping("/{id}/bugs")
+    public List<BugTicketDto> listBugs(@AuthenticationPrincipal Jwt jwt, @PathVariable UUID id,
+                                       @RequestParam(required = false) String status,
+                                       @RequestParam(required = false) String severity) {
+        return projects.listBugTickets(UUID.fromString(jwt.getSubject()), id, status, severity);
+    }
+
+    @PostMapping("/{id}/bugs")
+    @ResponseStatus(HttpStatus.CREATED)
+    public BugTicketDto createBug(@AuthenticationPrincipal Jwt jwt, @PathVariable UUID id,
+                                  @Valid @RequestBody CreateBugTicketRequest input) {
+        return projects.createBugTicket(UUID.fromString(jwt.getSubject()), id, input);
+    }
+
+    @PatchMapping("/{id}/bugs/{bugId}")
+    public BugTicketDto updateBug(@AuthenticationPrincipal Jwt jwt, @PathVariable UUID id,
+                                  @PathVariable UUID bugId,
+                                  @Valid @RequestBody UpdateBugTicketRequest input) {
+        return projects.updateBugTicket(UUID.fromString(jwt.getSubject()), id, bugId, input);
+    }
+
+    @DeleteMapping("/{id}/bugs/{bugId}")
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    public void deleteBug(@AuthenticationPrincipal Jwt jwt, @PathVariable UUID id,
+                          @PathVariable UUID bugId) {
+        projects.deleteBugTicket(UUID.fromString(jwt.getSubject()), id, bugId);
+    }
+
+    @PostMapping("/{id}/requirements/extract")
+    public List<ProjectRequirementDto> extractRequirements(@AuthenticationPrincipal Jwt jwt, @PathVariable UUID id) {
+        return projects.extractRequirements(UUID.fromString(jwt.getSubject()), id);
+    }
+
+    @GetMapping("/{id}/requirements")
+    public List<ProjectRequirementDto> listRequirements(@AuthenticationPrincipal Jwt jwt, @PathVariable UUID id) {
+        return projects.listRequirements(UUID.fromString(jwt.getSubject()), id);
+    }
+
+    @PutMapping("/{id}/requirements/{reqCode}")
+    public ProjectRequirementDto upsertRequirement(@AuthenticationPrincipal Jwt jwt, @PathVariable UUID id,
+                                                   @PathVariable String reqCode,
+                                                   @Valid @RequestBody UpsertRequirementRequest input) {
+        return projects.upsertRequirement(UUID.fromString(jwt.getSubject()), id, reqCode, input);
+    }
+
+    @PostMapping("/{id}/explore-v2")
+    public ProjectStateGraphDto exploreV2(@AuthenticationPrincipal Jwt jwt, @PathVariable UUID id) {
+        return projects.exploreV2(UUID.fromString(jwt.getSubject()), id);
+    }
+
+    @GetMapping("/{id}/state-graph")
+    public ProjectStateGraphDto getStateGraph(@AuthenticationPrincipal Jwt jwt, @PathVariable UUID id) {
+        return projects.getLatestStateGraph(UUID.fromString(jwt.getSubject()), id);
+    }
+
+    @GetMapping("/{id}/plan-versions")
+    public List<TestPlanVersionDto> listPlanVersions(@AuthenticationPrincipal Jwt jwt, @PathVariable UUID id) {
+        return projects.listPlanVersions(UUID.fromString(jwt.getSubject()), id);
     }
 }

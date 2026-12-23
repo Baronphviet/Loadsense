@@ -94,7 +94,7 @@ export default function Guide({ initialArticleId = null, onOpenChat }) {
               type="search"
               value={query}
               onChange={e => setQuery(e.target.value)}
-              placeholder="Tìm kiếm bài hướng dẫn (ví dụ: 400 Bad Request, viết prompt UC, điểm nghẽn, localhost...)"
+              placeholder="Tìm hướng dẫn…"
               aria-label="Tìm kiếm tài liệu hướng dẫn"
             />
           </div>

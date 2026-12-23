@@ -12,6 +12,7 @@ import {
 const READINESS_LABELS = {
   READY: 'Sẵn sàng phát hành',
   NEEDS_FIX: 'Cần xử lý lỗi trước',
+  INCOMPLETE: 'Chưa đủ kết luận',
   BLOCKED: 'Không đạt ngưỡng phát hành',
 }
 
@@ -147,7 +148,7 @@ export default function AiRunReportPanel({ suite, onCopyText }) {
         </section>
 
         <section className="surface-card" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-          <div className="card-head" style={{ marginBottom: 0 }}>
+          <div className="card-head" style={{ marginBottom: 0, flexWrap: 'wrap', gap: 8 }}>
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center' }}>
               <span className={`status-pill ${report.releaseReadiness === 'READY' ? 'passed' : 'failed'}`}>
                 {report.releaseReadiness === 'READY' ? <CheckCircleIcon size={12} /> : <AlertTriangleIcon size={12} />}
@@ -160,8 +161,8 @@ export default function AiRunReportPanel({ suite, onCopyText }) {
                 </span>
               )}
             </div>
-            <div style={{ display: 'flex', gap: 6 }}>
-              <button type="button" className="btn btn-sm" onClick={exportPrintableReport}>
+            <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
+              <button type="button" className="btn btn-sm" style={{ whiteSpace: 'nowrap' }} onClick={exportPrintableReport}>
                 <DownloadIcon size={13} />
                 Xuất HTML / In PDF
               </button>
@@ -171,6 +172,60 @@ export default function AiRunReportPanel({ suite, onCopyText }) {
           <p style={{ fontSize: 13.5, lineHeight: 1.6, color: 'var(--fg-primary)' }}>
             {report.executiveSummary}
           </p>
+
+          {(report.verdictCounts || report.flakyCases > 0 || report.inconclusiveCases > 0 || report.testErrorCases > 0) && (() => {
+            const vc = report.verdictCounts || {
+              PASSED: report.passedCases || 0,
+              APP_BUG: report.failedCases || 0,
+              BLOCKED: report.blockedCases || 0,
+              INCONCLUSIVE: report.inconclusiveCases || 0,
+              TEST_ERROR: report.testErrorCases || 0,
+              FLAKY: report.flakyCases || 0,
+            }
+            return (
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center', borderTop: '1px solid var(--border-hairline)', paddingTop: 8 }}>
+                <span className="status-pill passed">Đạt: {vc.PASSED ?? 0}</span>
+                <span className="status-pill failed">Lỗi ứng dụng: {vc.APP_BUG ?? 0}</span>
+                <span className="status-pill blocked">Bị chặn: {vc.BLOCKED ?? 0}</span>
+                <span className="status-pill inconclusive">Chưa đủ bằng chứng: {vc.INCONCLUSIVE ?? 0}</span>
+                <span className="status-pill test_error">Lỗi kịch bản: {vc.TEST_ERROR ?? 0}</span>
+                <span className="status-pill flaky">Chập chờn: {vc.FLAKY ?? 0}</span>
+              </div>
+            )
+          })()}
+
+          {(suite?.regressionDiff?.hasBaseline || report?.regressionDiff?.hasBaseline) && (() => {
+            const rd = suite?.regressionDiff?.hasBaseline ? suite.regressionDiff : report.regressionDiff
+            return (
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center', borderTop: '1px solid var(--border-hairline)', paddingTop: 8 }}>
+                <span className="block-label" style={{ marginRight: 4 }}>So sánh hồi quy:</span>
+                <span className={`status-pill ${(rd.newFailures?.length || 0) > 0 ? 'failed' : 'passed'}`}>
+                  Mới lỗi: {rd.newFailures?.length || 0}
+                </span>
+                <span className="status-pill passed">Đã khắc phục: {rd.fixedCases?.length || 0}</span>
+                <span className="mono-badge subtle">Lỗi lặp lại: {rd.persistentFailures?.length || 0}</span>
+                {rd.summaryText && <span style={{ fontSize: 12, color: 'var(--fg-secondary)' }}>{rd.summaryText}</span>}
+              </div>
+            )
+          })()}
+
+          {(suite?.telemetry || report?.telemetry) && (() => {
+            const tm = suite?.telemetry || report.telemetry
+            const hitRate = tm?.cache?.hitRate ?? tm?.cacheHitRate ?? 0
+            const healed = tm?.healedSteps ?? 0
+            const tokens = tm?.totalTokens ?? 0
+            const fastCalls = tm?.callsByTier?.fast ?? 0
+            const plannerCalls = tm?.callsByTier?.planner ?? 0
+            return (
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center', borderTop: '1px solid var(--border-hairline)', paddingTop: 8 }}>
+                <span className="block-label">Hiệu quả AI:</span>
+                <span className="mono-badge">Cache Hit: {number(hitRate, 1)}%</span>
+                <span className="mono-badge">Self-Healed: {number(healed)}</span>
+                <span className="mono-badge subtle">Tokens: {number(tokens)}</span>
+                <span className="mono-badge subtle">Calls: fast={fastCalls} · planner={plannerCalls}</span>
+              </div>
+            )
+          })()}
 
           {report.nextRecommendations?.length > 0 && (
             <div style={{ borderTop: '1px solid var(--border-hairline)', paddingTop: 8 }}>

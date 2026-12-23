@@ -1,142 +1,163 @@
-"""Model boundary for third-party OpenAI-compatible LLM providers (e.g. NVIDIA NIM)."""
+"""Model boundary facade delegating to the multi-provider LLMGateway.
+
+Preserves backward compatibility for ``NvidiaModel``, ``TokenTracker``,
+``_extract_json_payload``, and ``patch('app.model.requests.post')`` mocks while
+unlocking Google Gemini (native API), OpenAI, Anthropic, configurable thinking,
+and normalized tool calling.
+"""
 from __future__ import annotations
 
 import json
-import logging
 import os
-import re
+import threading
 import time
+from dataclasses import dataclass, field
 from typing import Any
+
 import requests
 from fastapi import HTTPException
 
-logger = logging.getLogger(__name__)
-TRANSIENT_STATUSES = frozenset({429, 502, 503, 504})
+from .llm.config import DEFAULT_NVIDIA_MODEL, GatewayConfig
+from .llm.gateway import LLMGateway, TRANSIENT_STATUSES, extract_json_payload
+from .llm.schemas import LLMMessage, LLMResponse, ToolDefinition
+from .safety import SecretRedactor
+
+DEFAULT_LLM_MODEL = DEFAULT_NVIDIA_MODEL
+_extract_json_payload = extract_json_payload
+
+__all__ = [
+    "DEFAULT_LLM_MODEL",
+    "TRANSIENT_STATUSES",
+    "NvidiaModel",
+    "TokenTracker",
+    "_extract_json_payload",
+]
 
 
-def _try_load_json_dict(raw: str) -> dict[str, Any] | None:
-    for strict in (True, False):
-        try:
-            parsed = json.loads(raw, strict=strict)
-            if isinstance(parsed, dict):
-                return parsed
-        except ValueError:
-            pass
-    return None
+@dataclass
+class TokenTracker:
+    """Thread-safe call budget, token accounting, and execution telemetry tracker."""
 
+    max_calls: int | None = None
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    total_tokens: int = 0
+    calls_by_tier: dict[str, int] = field(default_factory=dict)
+    total_latency_ms: int = 0
+    cache_hits: int = 0
+    cache_misses: int = 0
+    healed_steps: int = 0
+    _lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False, compare=False)
 
-def _extract_json_payload(raw_text: str) -> dict[str, Any]:
-    """Parses JSON reliably even if wrapped in <think> blocks or markdown fences."""
-    text = (raw_text or "").strip()
-    if not text:
-        raise ValueError("Empty model response")
+    @property
+    def total_calls(self) -> int:
+        with self._lock:
+            return sum(self.calls_by_tier.values())
 
-    text = re.sub(r"<think>[\s\S]*?</think>", "", text, flags=re.IGNORECASE).strip()
+    def can_call(self) -> bool:
+        if self.max_calls is None:
+            return True
+        with self._lock:
+            return sum(self.calls_by_tier.values()) < self.max_calls
 
-    parsed = _try_load_json_dict(text)
-    if parsed is not None:
-        return parsed
+    def record_call(self, tier: str, usage: dict[str, Any] | None, latency_ms: int) -> None:
+        u = usage if isinstance(usage, dict) else {}
+        p_tok = int(u.get("prompt_tokens") or 0)
+        c_tok = int(u.get("completion_tokens") or 0)
+        t_tok = int(u.get("total_tokens") or (p_tok + c_tok))
+        with self._lock:
+            self.prompt_tokens += max(0, p_tok)
+            self.completion_tokens += max(0, c_tok)
+            self.total_tokens += max(0, t_tok)
+            self.calls_by_tier[tier] = self.calls_by_tier.get(tier, 0) + 1
+            self.total_latency_ms += max(0, int(latency_ms))
 
-    fence_match = re.search(r"```(?:json)?\s*([\s\S]*?)```", text, flags=re.IGNORECASE)
-    if fence_match:
-        parsed = _try_load_json_dict(fence_match.group(1).strip())
-        if parsed is not None:
-            return parsed
-
-    first_brace = text.find("{")
-    last_brace = text.rfind("}")
-    if first_brace != -1 and last_brace > first_brace:
-        parsed = _try_load_json_dict(text[first_brace:last_brace + 1])
-        if parsed is not None:
-            return parsed
-
-    raise ValueError("No valid JSON object found in model output")
+    def to_dict(self) -> dict[str, Any]:
+        with self._lock:
+            calls_copy = dict(self.calls_by_tier)
+            total_cache_ops = self.cache_hits + self.cache_misses
+            hit_rate = round((self.cache_hits / total_cache_ops) * 100.0, 1) if total_cache_ops > 0 else 0.0
+            return {
+                "promptTokens": self.prompt_tokens,
+                "completionTokens": self.completion_tokens,
+                "totalTokens": self.total_tokens,
+                "totalCalls": sum(calls_copy.values()),
+                "callsByTier": calls_copy,
+                "totalLatencyMs": self.total_latency_ms,
+                "maxCalls": self.max_calls,
+                "cacheHits": self.cache_hits,
+                "cacheMisses": self.cache_misses,
+                "cacheHitRate": hit_rate,
+                "healedSteps": self.healed_steps,
+            }
 
 
 class NvidiaModel:
+    """Backward-compatible facade over ``LLMGateway`` (supports Gemini, NVIDIA, OpenAI, Anthropic)."""
+
+    def __init__(self, gateway: LLMGateway | None = None) -> None:
+        self._gateway = gateway or LLMGateway()
+
+    def _cfg(self) -> GatewayConfig:
+        return self._gateway.config()
+
     def is_configured(self) -> bool:
-        return bool((os.getenv("LLM_API_KEY") or os.getenv("NVIDIA_API_KEY") or "").strip())
+        return self._cfg().is_any_configured()
 
-    def model_name(self) -> str:
-        return (
-            os.getenv("LLM_MODEL")
-            or os.getenv("NVIDIA_MODEL")
-            or "nvidia/nemotron-3-ultra-550b-a55b"
-        ).strip()
+    def provider_name(self, tier: str = "planner") -> str:
+        return self._cfg().resolve_tier(tier).provider
 
-    def _endpoint_and_headers(self) -> tuple[str, dict[str, str], str, float]:
-        key = (os.getenv("LLM_API_KEY") or os.getenv("NVIDIA_API_KEY") or "").strip()
-        if not key:
-            raise HTTPException(
-                503,
-                detail={"code": "AI_NOT_CONFIGURED", "message": "Chưa cấu hình LLM_API_KEY / NVIDIA_API_KEY"},
-            )
-        base_url = (
-            os.getenv("LLM_BASE_URL")
-            or os.getenv("NVIDIA_BASE_URL")
-            or "https://integrate.api.nvidia.com/v1"
-        ).rstrip("/")
-        url = base_url + "/chat/completions"
-        model_name = self.model_name()
-        timeout = float(os.getenv("LLM_TIMEOUT_SECONDS") or os.getenv("NVIDIA_TIMEOUT_SECONDS") or "90")
-        return url, {"Authorization": f"Bearer {key}"}, model_name, timeout
+    def thinking_enabled(self, tier: str = "planner") -> bool:
+        return self._cfg().resolve_tier(tier).enable_thinking
 
-    def _post_with_retry(self, payload: dict[str, Any], *, expect_json: bool) -> Any:
-        url, headers, model_name, timeout = self._endpoint_and_headers()
-        base_url = url.rsplit("/chat/completions", 1)[0]
-        if "nemotron" in model_name.lower() or "integrate.api.nvidia.com" in base_url.lower():
-            payload.setdefault("chat_template_kwargs", {"enable_thinking": False})
+    def model_name(self, tier: str = "planner") -> str:
+        return self._cfg().resolve_tier(tier).model
 
-        for attempt in range(3):
-            try:
-                response = requests.post(url, headers=headers, json=payload, timeout=timeout)
-                if response.status_code in (401, 403):
-                    logger.warning("LLM provider rejected credentials with status %s", response.status_code)
-                    raise HTTPException(503, detail={"code": "AI_AUTH_FAILED", "message": "Nhà cung cấp AI từ chối API key"})
-                if response.status_code in TRANSIENT_STATUSES:
-                    logger.warning("Transient LLM HTTP %s (attempt %d/3)", response.status_code, attempt + 1)
-                    if attempt < 2:
-                        time.sleep(0.5 * (attempt + 1))
-                        continue
-                    if response.status_code == 429:
-                        raise HTTPException(503, detail={"code": "AI_RATE_LIMIT", "message": "API AI đã giới hạn lượt gọi; hãy thử lại sau"})
-                    raise HTTPException(503, detail={"code": "AI_UNAVAILABLE", "message": "Dịch vụ AI tạm thời quá tải; hãy thử lại sau"})
-                response.raise_for_status()
-                content = response.json()["choices"][0]["message"]["content"]
-                if not expect_json:
-                    cleaned = re.sub(r"<think>[\s\S]*?</think>", "", str(content or ""), flags=re.IGNORECASE).strip()
-                    if not cleaned:
-                        raise ValueError("Empty chat content")
-                    return cleaned
-                return _extract_json_payload(content)
-            except HTTPException:
-                raise
-            except requests.Timeout:
-                logger.warning("LLM request timed out after %ss", timeout)
-                raise HTTPException(504, detail={"code": "AI_TIMEOUT", "message": "Nhà cung cấp AI phản hồi quá chậm"}) from None
-            except requests.RequestException as exc:
-                logger.warning("LLM network error: %s", type(exc).__name__)
-                raise HTTPException(503, detail={"code": "AI_UNAVAILABLE", "message": "Không thể kết nối tới API AI"}) from None
-            except (ValueError, KeyError, IndexError, TypeError) as exc:
-                logger.warning("LLM output parse failure on attempt %d/3: %s", attempt + 1, exc)
-                if attempt == 2:
-                    raise HTTPException(502, detail={"code": "AI_INVALID_OUTPUT", "message": "Model trả kết quả không hợp lệ"}) from None
+    def has_vision(self) -> bool:
+        return bool(self.model_name("vision"))
 
-    def generate(self, instruction: str, data: dict, schema: dict, *, max_tokens: int = 8192) -> dict:
-        payload: dict[str, Any] = {
-            "model": self.model_name(),
-            "messages": [
-                {
-                    "role": "system",
-                    "content": instruction + " Return only a JSON object matching this schema: " + json.dumps(schema, ensure_ascii=False),
-                },
-                {"role": "user", "content": json.dumps(data, ensure_ascii=False)},
-            ],
-            "max_tokens": max_tokens,
-            "temperature": 0.2,
-            "response_format": {"type": "json_object"},
+    def tier_summary(self) -> dict[str, str | None]:
+        return {
+            "planner": self.model_name("planner"),
+            "fast": self.model_name("fast"),
+            "vision": self.model_name("vision") or None,
         }
-        return self._post_with_retry(payload, expect_json=True)
+
+    def generate(
+        self,
+        instruction: str,
+        data: dict,
+        schema: dict,
+        *,
+        max_tokens: int = 8192,
+        tier: str = "planner",
+        context_block: str | None = None,
+        redactor: SecretRedactor | None = None,
+        tracker: TokenTracker | None = None,
+    ) -> dict:
+        messages: list[LLMMessage] = [
+            LLMMessage(
+                role="system",
+                content=instruction + " Return only a JSON object matching this schema: " + json.dumps(schema, ensure_ascii=False),
+            ),
+        ]
+        if context_block and str(context_block).strip():
+            messages.append(LLMMessage(role="system", content=str(context_block).strip()))
+        messages.append(LLMMessage(role="user", content=json.dumps(data, ensure_ascii=False)))
+        resp = self._gateway.complete(
+            messages,
+            tier=tier,
+            max_tokens=max_tokens,
+            temperature=0.2,
+            expect_json=True,
+            redactor=redactor,
+            tracker=tracker,
+            post_fn=requests.post,
+            sleep_fn=time.sleep,
+        )
+        if resp.parsed_json is None:
+            raise HTTPException(502, detail={"code": "AI_INVALID_OUTPUT", "message": "Model trả kết quả không hợp lệ"})
+        return resp.parsed_json
 
     def generate_chat(
         self,
@@ -144,19 +165,57 @@ class NvidiaModel:
         messages: list[dict[str, str]],
         temperature: float = 0.35,
         max_tokens: int = 2048,
+        *,
+        tier: str = "fast",
+        context_block: str | None = None,
+        redactor: SecretRedactor | None = None,
+        tracker: TokenTracker | None = None,
     ) -> str:
-        chat_messages = [{"role": "system", "content": system_prompt}]
+        chat_messages: list[LLMMessage] = [LLMMessage(role="system", content=system_prompt)]
+        if context_block and str(context_block).strip():
+            chat_messages.append(LLMMessage(role="system", content=str(context_block).strip()))
         for m in messages:
             role = m.get("role", "user")
             if role not in ("user", "assistant"):
                 role = "user"
             content = str(m.get("content", "")).strip()
             if content:
-                chat_messages.append({"role": role, "content": content})
-        payload: dict[str, Any] = {
-            "model": self.model_name(),
-            "messages": chat_messages,
-            "max_tokens": max_tokens,
-            "temperature": temperature,
-        }
-        return str(self._post_with_retry(payload, expect_json=False))
+                chat_messages.append(LLMMessage(role=role, content=content))
+        resp = self._gateway.complete(
+            chat_messages,
+            tier=tier,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            expect_json=False,
+            redactor=redactor,
+            tracker=tracker,
+            post_fn=requests.post,
+            sleep_fn=time.sleep,
+        )
+        return resp.content
+
+    def chat_with_tools(
+        self,
+        messages: list[LLMMessage],
+        tools: list[ToolDefinition],
+        *,
+        tier: str = "executor",
+        max_tokens: int = 2048,
+        temperature: float = 0.1,
+        tool_choice: str | None = "auto",
+        redactor: SecretRedactor | None = None,
+        tracker: TokenTracker | None = None,
+    ) -> LLMResponse:
+        return self._gateway.complete(
+            messages,
+            tier=tier,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            expect_json=False,
+            tools=tools,
+            tool_choice=tool_choice,
+            redactor=redactor,
+            tracker=tracker,
+            post_fn=requests.post,
+            sleep_fn=time.sleep,
+        )

@@ -10,7 +10,7 @@ const INITIAL_ASSISTANT_MSG = {
   relatedQuestions: [
     { question: 'Khởi tạo Project với GitHub Repo & PRD như thế nào?', targetId: 'project-agent-quickstart' },
     { question: 'Cách tinh chỉnh Kế hoạch Test Case động bằng chat?', targetId: 'dynamic-plan-diff' },
-    { question: 'Đo thông lượng & Dò điểm nghẽn đọc kết quả thế nào?', targetId: 'reading-knee-point' },
+    { question: 'Đọc báo cáo lỗi gốc và Fix Prompt thế nào?', targetId: 'ai-executive-report' },
   ],
 }
 
@@ -44,7 +44,7 @@ function localDocFallback(question) {
   )
   if (!matched) {
     return {
-      answer: 'Hiện chưa kết nối được tới AI Service và chưa có tài liệu khớp chính xác câu hỏi này. Bạn hãy thử gõ tên chức năng cụ thể (ví dụ: Project, RBAC, HTTP 400, Điểm nghẽn).',
+      answer: 'Hiện chưa kết nối được tới AI Service và chưa có tài liệu khớp chính xác câu hỏi này. Bạn hãy thử gõ tên chức năng cụ thể (ví dụ: Project, RBAC, HTTP 400).',
       citations: [],
       relatedQuestions: [],
       mode: 'no_match',
@@ -223,7 +223,7 @@ export default function DocChatDrawer({
             type="text"
             value={input}
             onChange={e => setInput(e.target.value)}
-            placeholder="Nhập câu hỏi hoặc lời chào…"
+            placeholder="Hỏi về tài liệu…"
             aria-label="Câu hỏi cho Trợ lý Tài liệu AI"
           />
           <button type="submit" className="btn btn-primary btn-sm" disabled={busy || !input.trim()} aria-label="Gửi câu hỏi">

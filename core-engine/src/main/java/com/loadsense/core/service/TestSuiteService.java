@@ -6,9 +6,17 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.loadsense.core.client.AiClient;
 import com.loadsense.core.client.TargetHttpClient;
 import com.loadsense.core.dto.ApiDtos.*;
+import com.loadsense.core.entity.ActionLocatorCacheEntry;
+import com.loadsense.core.entity.HealProposal;
 import com.loadsense.core.entity.ProjectAgentMessage;
+import com.loadsense.core.entity.ProjectEnvironment;
+import com.loadsense.core.entity.ProjectKnowledgeItem;
 import com.loadsense.core.entity.TestSuite;
+import com.loadsense.core.repository.ActionLocatorCacheRepository;
+import com.loadsense.core.repository.HealProposalRepository;
 import com.loadsense.core.repository.ProjectAgentMessageRepository;
+import com.loadsense.core.repository.ProjectEnvironmentRepository;
+import com.loadsense.core.repository.ProjectKnowledgeItemRepository;
 import com.loadsense.core.repository.TestSuiteRepository;
 import jakarta.annotation.PreDestroy;
 import org.slf4j.Logger;
@@ -91,6 +99,21 @@ public class TestSuiteService {
     private final BottleneckProbeService bottleneckProbe;
     private final SimpMessagingTemplate realtime;
     private final ProjectAgentMessageRepository agentMessages;
+    private final ProjectKnowledgeItemRepository knowledgeRepo;
+    private final ActionLocatorCacheRepository cacheRepo;
+    private final HealProposalRepository healRepo;
+    private ProjectMediaStorageService mediaStorage;
+    private ProjectEnvironmentRepository envRepo;
+
+    @Autowired(required = false)
+    public void setMediaStorage(ProjectMediaStorageService mediaStorage) {
+        this.mediaStorage = mediaStorage;
+    }
+
+    @Autowired(required = false)
+    public void setEnvironmentRepository(ProjectEnvironmentRepository envRepo) {
+        this.envRepo = envRepo;
+    }
     private final ExecutorService autonomousExecutor = new ThreadPoolExecutor(
         2, 4, 60L, TimeUnit.SECONDS, new LinkedBlockingQueue<>(16));
     private final Map<UUID, CompletableFuture<Void>> activeAutonomousRuns = new ConcurrentHashMap<>();
@@ -98,13 +121,22 @@ public class TestSuiteService {
     public TestSuiteService(TestSuiteRepository suites, TargetPolicy policy, TargetHttpClient http,
                             AiClient ai, ObjectMapper json, BottleneckProbeService bottleneckProbe,
                             SimpMessagingTemplate realtime) {
-        this(suites, policy, http, ai, json, bottleneckProbe, realtime, null);
+        this(suites, policy, http, ai, json, bottleneckProbe, realtime, null, null, null, null);
+    }
+
+    public TestSuiteService(TestSuiteRepository suites, TargetPolicy policy, TargetHttpClient http,
+                            AiClient ai, ObjectMapper json, BottleneckProbeService bottleneckProbe,
+                            SimpMessagingTemplate realtime, ProjectAgentMessageRepository agentMessages) {
+        this(suites, policy, http, ai, json, bottleneckProbe, realtime, agentMessages, null, null, null);
     }
 
     @Autowired
     public TestSuiteService(TestSuiteRepository suites, TargetPolicy policy, TargetHttpClient http,
                             AiClient ai, ObjectMapper json, BottleneckProbeService bottleneckProbe,
-                            SimpMessagingTemplate realtime, ProjectAgentMessageRepository agentMessages) {
+                            SimpMessagingTemplate realtime, ProjectAgentMessageRepository agentMessages,
+                            ProjectKnowledgeItemRepository knowledgeRepo,
+                            ActionLocatorCacheRepository cacheRepo,
+                            HealProposalRepository healRepo) {
         this.suites = suites;
         this.policy = policy;
         this.http = http;
@@ -113,6 +145,9 @@ public class TestSuiteService {
         this.bottleneckProbe = bottleneckProbe;
         this.realtime = realtime;
         this.agentMessages = agentMessages;
+        this.knowledgeRepo = knowledgeRepo;
+        this.cacheRepo = cacheRepo;
+        this.healRepo = healRepo;
     }
 
     @PreDestroy
@@ -162,6 +197,9 @@ public class TestSuiteService {
         entity.runStatus = "RUNNING_BROWSER";
         entity.loadProbeEnabled = req.enableLoadProbe();
         entity.loadProbeLevel = probeLevel;
+        entity.isGateRun = req.gateRun();
+        entity.planVersionId = req.planVersionId();
+        entity.requirementsSnapshotJson = req.requirementsSnapshotJson();
         entity.planYaml = "# Đang khởi tạo kế hoạch từ Browser Agent...\nuseCases: []\n";
         entity.casesJson = "[]";
         entity.findingsJson = "[]";
@@ -174,9 +212,10 @@ public class TestSuiteService {
                 activeAutonomousRuns.put(saved.id, cancelled);
             }
             autonomousExecutor.submit(() -> executeBrowserLifecycle(
-                owner, saved.id, startUri.toString(), promptScope, maxCases,
-                req.enableLoadProbe(), probeLevel, req.plannedCases(),
-                req.authProfiles(), req.normalizedSpec(), cancelled, functional
+                owner, saved.id, req.projectId(), startUri.toString(), promptScope, maxCases,
+                req.enableLoadProbe(), probeLevel, req.gateRun(), req.plannedCases(),
+                req.authProfiles(), req.normalizedSpec(), req.resolvedEnvironmentType(), req.allowMutations(),
+                cancelled, functional
             ));
         };
         if (functional && TransactionSynchronizationManager.isActualTransactionActive()) {
@@ -212,7 +251,7 @@ public class TestSuiteService {
     }
 
     private TestSuiteView markStopped(TestSuite entity) {
-        if (entity.runStatus != null && entity.runStatus.startsWith("RUNNING")) {
+        if (entity.runStatus != null && (entity.runStatus.startsWith("RUNNING") || "GENERATING_REPORT".equals(entity.runStatus))) {
             entity.runStatus = "STOPPED";
             entity.updatedAt = Instant.now();
             entity = suites.save(entity);
@@ -225,10 +264,11 @@ public class TestSuiteService {
     }
 
     private void executeBrowserLifecycle(
-        UUID owner, UUID suiteId, String targetUrl, String promptScope,
-        int maxCases, boolean enableLoadProbe, String probeLevel,
+        UUID owner, UUID suiteId, UUID projectId, String targetUrl, String promptScope,
+        int maxCases, boolean enableLoadProbe, String probeLevel, boolean isGateRun,
         List<Map<String, Object>> plannedCases, List<AuthRoleInput> authProfiles,
-        Map<String, Object> normalizedSpec, CompletableFuture<Void> cancelled, boolean functional
+        Map<String, Object> normalizedSpec, String environmentType, boolean allowMutations,
+        CompletableFuture<Void> cancelled, boolean functional
     ) {
         List<SuiteUseCaseGroup> currentGroups = new ArrayList<>();
         List<FindingDto> findings = new ArrayList<>();
@@ -245,6 +285,9 @@ public class TestSuiteService {
             agentBody.put("maxCases", maxCases);
             agentBody.put("allowedHosts", allowedHosts);
             agentBody.put("concurrency", 3);
+            agentBody.put("gateRun", isGateRun);
+            agentBody.put("environmentType", (environmentType == null || environmentType.isBlank()) ? "STAGING" : environmentType);
+            agentBody.put("allowMutations", allowMutations);
             if (plannedCases != null && !plannedCases.isEmpty()) {
                 agentBody.put("plannedCases", plannedCases);
             }
@@ -253,6 +296,31 @@ public class TestSuiteService {
             }
             if (!functional && normalizedSpec != null && !normalizedSpec.isEmpty()) {
                 agentBody.put("normalizedSpec", normalizedSpec);
+            }
+            if (projectId != null) {
+                if (cacheRepo != null) {
+                    List<Map<String, Object>> cachedList = cacheRepo.findByProjectId(projectId).stream()
+                        .map(e -> Map.<String, Object>of(
+                            "routeKey", e.routeKey,
+                            "roleName", e.roleName,
+                            "intentHash", e.intentHash,
+                            "intentText", e.intentText == null ? "" : e.intentText,
+                            "descriptor", decodeMapSafe(e.descriptorJson),
+                            "hitCount", e.hitCount,
+                            "missCount", e.missCount
+                        )).toList();
+                    if (!cachedList.isEmpty()) agentBody.put("cachedLocators", cachedList);
+                }
+                if (knowledgeRepo != null) {
+                    List<Map<String, Object>> activeMem = knowledgeRepo.findByProjectIdAndStatusOrderByTrustScoreDesc(projectId, "ACTIVE").stream()
+                        .map(this::knowledgeToAgentMap).toList();
+                    if (!activeMem.isEmpty()) agentBody.put("knowledgeItems", activeMem);
+                }
+                List<TestSuite> prevRuns = suites.findByProjectIdAndUserIdOrderByUpdatedAtDesc(projectId, owner);
+                prevRuns.stream()
+                    .filter(r -> !Objects.equals(r.id, suiteId) && !r.isGateRun && "COMPLETED".equals(r.runStatus))
+                    .findFirst()
+                    .ifPresent(prev -> agentBody.put("previousRunUseCases", decodeGroups(prev.casesJson)));
             }
 
             String streamPath = functional ? "/browser-agent/run-functional-stream" : "/browser-agent/run-stream";
@@ -292,6 +360,18 @@ public class TestSuiteService {
                     case "STEP_EXECUTED" -> {
                         String cid = event.path("caseId").asText("");
                         Map<String, Object> stepMap = json.convertValue(event.path("step"), new TypeReference<>() {});
+                        String rawShot = event.path("screenshot").asText(null);
+                        if (projectId != null && mediaStorage != null && rawShot != null && rawShot.startsWith("data:image/")) {
+                            int sNum = stepMap.get("stepNumber") instanceof Number n ? n.intValue() : 1;
+                            String safeCid = cid.replaceAll("[^A-Za-z0-9_-]", "_");
+                            String mediaUrl = mediaStorage.persistDataUrlIfPresent(
+                                projectId, "runs/" + suiteId + "/" + safeCid + "/step-" + sNum + ".jpg", rawShot
+                            );
+                            if (mediaUrl != null && !mediaUrl.isBlank()) {
+                                rawShot = mediaUrl;
+                                stepMap.put("screenshot", mediaUrl);
+                            }
+                        }
                         Map<String, Object> boxMap = event.hasNonNull("highlightBox")
                             ? json.convertValue(event.path("highlightBox"), new TypeReference<>() {})
                             : null;
@@ -299,7 +379,7 @@ public class TestSuiteService {
                             suiteId, "STEP_EXECUTED", "RUNNING_BROWSER", cid,
                             String.valueOf(stepMap.getOrDefault("action", "")),
                             event.path("currentUrl").asText(null),
-                            event.path("screenshot").asText(null),
+                            rawShot,
                             boxMap, stepMap, null, null, null
                         ));
                     }
@@ -312,7 +392,8 @@ public class TestSuiteService {
                         ));
                     }
                     case "CASE_FINISHED" -> {
-                        SuiteTestCase done = json.convertValue(event.path("testCase"), SuiteTestCase.class);
+                        SuiteTestCase done = persistCaseFrames(projectId, suiteId,
+                            json.convertValue(event.path("testCase"), SuiteTestCase.class));
                         replaceCaseInList(currentGroups, done);
                         TestSuite s = owned(owner, suiteId);
                         s.casesJson = encodeGroups(currentGroups);
@@ -331,6 +412,10 @@ public class TestSuiteService {
                     case "RUN_SUMMARY" -> {
                         List<SuiteUseCaseGroup> finalGroups = json.convertValue(
                             event.path("useCases"), new TypeReference<List<SuiteUseCaseGroup>>() {});
+                        finalGroups = finalGroups.stream()
+                            .map(g -> new SuiteUseCaseGroup(g.useCase(), g.slug(),
+                                g.testCases().stream().map(tc -> persistCaseFrames(projectId, suiteId, tc)).toList()))
+                            .toList();
                         List<FindingDto> finalFindings = json.convertValue(
                             event.path("findings"), new TypeReference<List<FindingDto>>() {});
                         SuiteScopeSummaryDto finalScope = json.convertValue(
@@ -351,12 +436,35 @@ public class TestSuiteService {
                         s.planYaml = toPlanYaml(currentGroups);
                         s.findingsJson = writeJsonSafe(findings);
                         s.scopeSummaryJson = writeJsonSafe(finalScope);
+                        if (event.hasNonNull("telemetry")) {
+                            s.telemetryJson = writeJsonSafe(event.path("telemetry"));
+                        }
+                        if (event.hasNonNull("regressionDiff")) {
+                            s.regressionDiffJson = writeJsonSafe(event.path("regressionDiff"));
+                        }
+                        s.runStatus = "GENERATING_REPORT";
                         recount(s, currentGroups);
                         recountFindings(s, findings);
                         s.lastRunAt = Instant.now();
                         s.updatedAt = s.lastRunAt;
                         suites.save(s);
                         receivedRunSummary.set(true);
+                        if (!isGateRun && projectId != null) {
+                            persistRunArtifacts(projectId, suiteId, event);
+                            if (envRepo != null) {
+                                int blockedCnt = s.blockedCases;
+                                envRepo.findFirstByProjectIdAndIsDefaultTrue(projectId).ifPresent(env -> {
+                                    env.lastBlockedSigninCount = blockedCnt;
+                                    env.updatedAt = Instant.now();
+                                    envRepo.save(env);
+                                });
+                            }
+                        }
+                        publishSuiteEvent(owner, suiteId, new SuiteLiveEventDto(
+                            suiteId, "RUN_SUMMARY", "GENERATING_REPORT", null,
+                            "Trình duyệt đã chạy xong — Đang tổng hợp báo cáo AI...", targetUrl,
+                            null, null, null, null, null, view(s)
+                        ));
                     }
                     case "AI_REPORT_READY" -> {
                         Map<String, Object> aiReport = json.convertValue(
@@ -366,7 +474,7 @@ public class TestSuiteService {
                         s.updatedAt = Instant.now();
                         suites.save(s);
                         publishSuiteEvent(owner, suiteId, new SuiteLiveEventDto(
-                            suiteId, "AI_REPORT_READY", "RUNNING_BROWSER", null,
+                            suiteId, "AI_REPORT_READY", "GENERATING_REPORT", null,
                             "AI đã tổng hợp xong báo cáo nguyên nhân gốc", targetUrl,
                             null, null, null, null, null, view(s)
                         ));
@@ -834,6 +942,195 @@ public class TestSuiteService {
             tc.status(), tc.lastRunAt(), tc.latencyMs(), tc.failureSummary(),
             tc.runLog(), tc.preview(), tc.playwrightCode(), finalDiag,
             tc.visitedPages(), tc.parentPath(), tc.depth(), tc.actionLabel()
+        );
+    }
+
+    /** Điều tra chuyên sâu 1 Test Case (Find the Cause, Find a Fix, Ticket Bug Draft) — KHÔNG tự tạo Bug Ticket. */
+    @Transactional
+    public CaseInvestigationDto investigateCase(UUID owner, UUID suiteId, String caseId, InvestigateCaseRequest input) {
+        TestSuite entity = owned(owner, suiteId);
+        List<SuiteUseCaseGroup> groups = decodeGroups(entity.casesJson);
+        List<FindingDto> suiteFindings = decodeFindings(entity.findingsJson);
+        String mode = (input != null && input.mode() != null && !input.mode().isBlank())
+            ? input.mode().toUpperCase(Locale.ROOT)
+            : "ALL";
+
+        SuiteTestCase target = null;
+        for (SuiteUseCaseGroup g : groups) {
+            for (SuiteTestCase tc : g.testCases()) {
+                if (Objects.equals(tc.id(), caseId)) {
+                    target = tc;
+                    break;
+                }
+            }
+            if (target != null) break;
+        }
+        if (target == null) throw ApiException.missing();
+
+        List<FindingDto> caseFindings = suiteFindings.stream()
+            .filter(f -> Objects.equals(f.caseId(), caseId))
+            .toList();
+
+        SuitePreview p = target.preview();
+        int httpStatus = p != null ? p.httpStatus() : ("PASSED".equals(target.status()) ? 200 : 0);
+        long latencyMs = target.latencyMs() != null ? target.latencyMs() : (p != null ? p.latencyMs() : 0L);
+        String status = target.status() != null ? target.status() : "PLANNED";
+        String failSummary = target.failureSummary() != null ? target.failureSummary() : "";
+        String expectedOutcome = target.description() != null && !target.description().isBlank()
+            ? target.description()
+            : "Hoàn thành các bước kiểm thử và vượt qua toàn bộ assertion.";
+
+        List<String> evidenceFrames = new ArrayList<>();
+        if (target.runLog() != null) {
+            for (SuiteStepLog sl : target.runLog()) {
+                if (sl.screenshot() != null && !sl.screenshot().isBlank() && ("FAILED".equalsIgnoreCase(sl.status()) || "BLOCKED".equalsIgnoreCase(sl.status()))) {
+                    if (!evidenceFrames.contains(sl.screenshot())) evidenceFrames.add(sl.screenshot());
+                }
+            }
+            for (SuiteStepLog sl : target.runLog()) {
+                if (sl.screenshot() != null && !sl.screenshot().isBlank() && !evidenceFrames.contains(sl.screenshot())) {
+                    evidenceFrames.add(sl.screenshot());
+                }
+                if (evidenceFrames.size() >= 6) break;
+            }
+        }
+        if (evidenceFrames.isEmpty() && p != null && p.screenshotDataUrl() != null && !p.screenshotDataUrl().isBlank()) {
+            evidenceFrames.add(p.screenshotDataUrl());
+        }
+
+        List<String> stepsToReproduce = new ArrayList<>();
+        if (target.runLog() != null) {
+            for (SuiteStepLog sl : target.runLog()) {
+                String line = "Bước " + sl.stepNumber() + ": " + sl.action();
+                if ("FAILED".equalsIgnoreCase(sl.status()) || "BLOCKED".equalsIgnoreCase(sl.status())) {
+                    line += " -> [" + sl.status() + "]" + (sl.detail() != null && !sl.detail().isBlank() ? " " + sl.detail() : "");
+                }
+                stepsToReproduce.add(line);
+                if (stepsToReproduce.size() >= 20) break;
+            }
+        }
+        if (stepsToReproduce.isEmpty() && target.steps() != null) {
+            stepsToReproduce.addAll(target.steps());
+        }
+
+        // Deterministic baseline (used when AI Service is unavailable or fails)
+        String causeCategory = "PASSED".equalsIgnoreCase(status) ? "PASSED_HEALTHY"
+            : httpStatus >= 500 ? "HTTP_5XX"
+            : "BLOCKED".equalsIgnoreCase(status) ? "SIGN_IN_BLOCKED"
+            : "APP_BUG";
+        double confidence = "HTTP_5XX".equals(causeCategory) ? 0.92 : "BLOCKED".equalsIgnoreCase(status) ? 0.85 : 0.72;
+        String severity = "HTTP_5XX".equals(causeCategory) ? "CRITICAL"
+            : "BLOCKED".equalsIgnoreCase(status) ? "MEDIUM"
+            : "PASSED".equalsIgnoreCase(status) ? "LOW"
+            : "HIGH";
+        SuiteDiagnosis baseDiag = target.diagnosis() != null
+            ? target.diagnosis()
+            : buildDiagnosis(target, httpStatus, latencyMs, failSummary.isBlank() ? status : failSummary, p, "PASSED".equalsIgnoreCase(status));
+        String rootCause = baseDiag.cause() != null && !baseDiag.cause().isBlank()
+            ? baseDiag.cause()
+            : ("Trạng thái " + status + (failSummary.isBlank() ? "" : ": " + failSummary));
+        String proposedFix = baseDiag.fix() != null && !baseDiag.fix().isBlank()
+            ? baseDiag.fix()
+            : "1) Kiểm tra ảnh frame bước lỗi và log phản hồi.\n2) Tái hiện theo danh sách bước và khắc phục nguyên nhân gốc.\n3) Chạy lại Test Case để xác nhận.";
+        String fixPrompt = baseDiag.fixPrompt() != null && !baseDiag.fixPrompt().isBlank()
+            ? baseDiag.fixPrompt()
+            : ("Điều tra và sửa lỗi cho test case " + target.id() + " (" + target.name() + ") tại " + target.httpMethod() + " " + target.targetUrl() + ". Lỗi ghi nhận: " + failSummary);
+        List<String> evidencePoints = new ArrayList<>();
+        if (!failSummary.isBlank()) evidencePoints.add("Kết quả thực thi (" + status + "): " + failSummary);
+        if (httpStatus > 0) evidencePoints.add("HTTP status: " + httpStatus + " (" + latencyMs + " ms)");
+        for (FindingDto f : caseFindings) {
+            evidencePoints.add("Finding [" + f.severity() + "] " + f.title());
+        }
+        String fingerprint = Integer.toHexString((target.id() + "|" + target.targetUrl() + "|" + causeCategory + "|" + failSummary).hashCode());
+        Map<String, Object> ticketDraft = new LinkedHashMap<>();
+        ticketDraft.put("title", ("[" + target.id() + "] " + ("BLOCKED".equalsIgnoreCase(status) ? "Bị chặn: " : "Lỗi: ") + target.name()).substring(0, Math.min(240, ("[" + target.id() + "] " + ("BLOCKED".equalsIgnoreCase(status) ? "Bị chặn: " : "Lỗi: ") + target.name()).length())));
+        ticketDraft.put("severity", severity);
+        ticketDraft.put("caseId", target.id());
+        ticketDraft.put("caseName", target.name());
+        ticketDraft.put("targetUrl", target.targetUrl());
+        ticketDraft.put("rootCause", rootCause);
+        ticketDraft.put("proposedFix", proposedFix);
+        ticketDraft.put("fixPrompt", fixPrompt);
+        ticketDraft.put("stepsToReproduce", stepsToReproduce);
+        ticketDraft.put("expectedResult", expectedOutcome);
+        ticketDraft.put("actualResult", failSummary.isBlank() ? ("Kết thúc với trạng thái " + status) : failSummary);
+        ticketDraft.put("evidenceFrames", evidenceFrames);
+        ticketDraft.put("fingerprint", fingerprint);
+        boolean aiGenerated = false;
+
+        if (ai.configured()) {
+            try {
+                Map<String, Object> payload = new LinkedHashMap<>();
+                payload.put("caseId", target.id());
+                payload.put("caseName", target.name() != null ? target.name() : "");
+                payload.put("description", target.description() != null ? target.description() : "");
+                payload.put("targetUrl", target.targetUrl() != null ? target.targetUrl() : "");
+                payload.put("httpMethod", target.httpMethod() != null ? target.httpMethod() : "GET");
+                payload.put("status", status);
+                payload.put("httpStatus", httpStatus);
+                payload.put("latencyMs", latencyMs);
+                payload.put("failureSummary", failSummary);
+                payload.put("expectedOutcome", expectedOutcome);
+                payload.put("pageTitle", p != null && p.pageTitle() != null ? p.pageTitle() : "");
+                payload.put("excerpt", p != null && p.excerpt() != null ? p.excerpt() : "");
+                payload.put("visitedPages", target.visitedPages() != null ? target.visitedPages() : List.of());
+                payload.put("findings", caseFindings);
+                payload.put("stepLogs", target.runLog() != null ? target.runLog() : List.of());
+                payload.put("mode", mode);
+
+                JsonNode aiNode = ai.call("/agent/cases/investigate", payload);
+                causeCategory = aiNode.path("causeCategory").asText(causeCategory);
+                confidence = aiNode.path("confidence").asDouble(confidence);
+                rootCause = aiNode.path("rootCause").asText(rootCause);
+                proposedFix = aiNode.path("proposedFix").asText(proposedFix);
+                fixPrompt = aiNode.path("fixPrompt").asText(fixPrompt);
+                aiGenerated = aiNode.path("aiGenerated").asBoolean(false);
+                if (aiNode.path("evidencePoints").isArray()) {
+                    evidencePoints.clear();
+                    for (JsonNode ev : aiNode.path("evidencePoints")) evidencePoints.add(ev.asText());
+                }
+                if (aiNode.path("ticketDraft").isObject()) {
+                    ticketDraft = json.convertValue(aiNode.path("ticketDraft"), new TypeReference<>() {});
+                }
+            } catch (Exception ex) {
+                log.warn("agent/cases/investigate failed for {}, using fallback: {}", caseId, ex.getMessage());
+            }
+        }
+
+        // Persist merged diagnosis onto the SuiteTestCase (never auto-creates a Bug Ticket)
+        String mergedCause = "FIX".equals(mode) && target.diagnosis() != null && target.diagnosis().cause() != null && !target.diagnosis().cause().isBlank()
+            ? target.diagnosis().cause() : rootCause;
+        String mergedFix = "CAUSE".equals(mode) && target.diagnosis() != null && target.diagnosis().fix() != null && !target.diagnosis().fix().isBlank()
+            ? target.diagnosis().fix() : proposedFix;
+        String mergedPrompt = "CAUSE".equals(mode) && target.diagnosis() != null && target.diagnosis().fixPrompt() != null && !target.diagnosis().fixPrompt().isBlank()
+            ? target.diagnosis().fixPrompt() : fixPrompt;
+        SuiteDiagnosis updatedDiag = new SuiteDiagnosis(
+            baseDiag.previewSummary(), baseDiag.error(), mergedCause, mergedFix, mergedPrompt, aiGenerated
+        );
+        List<SuiteUseCaseGroup> updatedGroups = new ArrayList<>();
+        for (SuiteUseCaseGroup g : groups) {
+            List<SuiteTestCase> nextCases = new ArrayList<>();
+            for (SuiteTestCase tc : g.testCases()) {
+                if (Objects.equals(tc.id(), caseId)) {
+                    nextCases.add(new SuiteTestCase(
+                        tc.id(), tc.priority(), tc.name(), tc.description(), tc.targetUrl(), tc.httpMethod(), tc.steps(),
+                        tc.status(), tc.lastRunAt(), tc.latencyMs(), tc.failureSummary(),
+                        tc.runLog(), tc.preview(), tc.playwrightCode(), updatedDiag,
+                        tc.visitedPages(), tc.parentPath(), tc.depth(), tc.actionLabel()
+                    ));
+                } else {
+                    nextCases.add(tc);
+                }
+            }
+            updatedGroups.add(new SuiteUseCaseGroup(g.useCase(), g.slug(), nextCases));
+        }
+        entity.casesJson = encodeGroups(updatedGroups);
+        entity.updatedAt = Instant.now();
+        suites.save(entity);
+
+        return new CaseInvestigationDto(
+            caseId, mode, status, causeCategory, confidence,
+            rootCause, evidencePoints, proposedFix, fixPrompt, ticketDraft, aiGenerated
         );
     }
 
@@ -1571,19 +1868,58 @@ public class TestSuiteService {
     }
 
     private void recount(TestSuite entity, List<SuiteUseCaseGroup> groups) {
-        int total = 0, passed = 0, failed = 0, running = 0;
+        int total = 0, passed = 0, blocked = 0, failed = 0, running = 0;
         for (SuiteUseCaseGroup g : groups) {
             for (SuiteTestCase tc : g.testCases()) {
                 total++;
-                if ("PASSED".equals(tc.status())) passed++;
-                else if ("FAILED".equals(tc.status())) failed++;
-                else if ("RUNNING".equals(tc.status())) running++;
+                if ("PASSED".equalsIgnoreCase(tc.status())) passed++;
+                else if ("BLOCKED".equalsIgnoreCase(tc.status())) blocked++;
+                else if ("FAILED".equalsIgnoreCase(tc.status())) failed++;
+                else if ("RUNNING".equalsIgnoreCase(tc.status())) running++;
             }
         }
         entity.totalCases = total;
         entity.passedCases = passed;
+        entity.blockedCases = blocked;
         entity.failedCases = failed;
         entity.runningCases = running;
+    }
+
+    private SuiteTestCase persistCaseFrames(UUID projectId, UUID suiteId, SuiteTestCase tc) {
+        if (projectId == null || mediaStorage == null || tc == null) return tc;
+        String safeCid = (tc.id() == null ? "case" : tc.id()).replaceAll("[^A-Za-z0-9_-]", "_");
+        List<SuiteStepLog> updatedSteps = tc.runLog();
+        if (tc.runLog() != null && !tc.runLog().isEmpty()) {
+            updatedSteps = new ArrayList<>(tc.runLog().size());
+            for (SuiteStepLog sl : tc.runLog()) {
+                String shot = sl.screenshot();
+                if (shot != null && shot.startsWith("data:image/")) {
+                    shot = mediaStorage.persistDataUrlIfPresent(
+                        projectId, "runs/" + suiteId + "/" + safeCid + "/step-" + sl.stepNumber() + ".jpg", shot
+                    );
+                }
+                updatedSteps.add(new SuiteStepLog(
+                    sl.stepNumber(), sl.action(), sl.status(), sl.durationMs(), sl.detail(),
+                    shot, sl.highlightBox(), sl.currentUrl()
+                ));
+            }
+        }
+        SuitePreview preview = tc.preview();
+        if (preview != null && preview.screenshotDataUrl() != null && preview.screenshotDataUrl().startsWith("data:image/")) {
+            String url = mediaStorage.persistDataUrlIfPresent(
+                projectId, "runs/" + suiteId + "/" + safeCid + "/preview.jpg", preview.screenshotDataUrl()
+            );
+            preview = new SuitePreview(
+                preview.finalUrl(), preview.httpStatus(), preview.latencyMs(), preview.contentType(),
+                preview.contentBytes(), preview.pageTitle(), preview.headings(), preview.excerpt(),
+                preview.htmlSnapshot(), preview.touchedElements(), url
+            );
+        }
+        return new SuiteTestCase(
+            tc.id(), tc.priority(), tc.name(), tc.description(), tc.targetUrl(), tc.httpMethod(), tc.steps(),
+            tc.status(), tc.lastRunAt(), tc.latencyMs(), tc.failureSummary(), updatedSteps, preview,
+            tc.playwrightCode(), tc.diagnosis(), tc.visitedPages(), tc.parentPath(), tc.depth(), tc.actionLabel()
+        );
     }
 
     private TestSuite owned(UUID owner, UUID id) {
@@ -1634,6 +1970,203 @@ public class TestSuiteService {
         }
     }
 
+    public String buildJUnitXml(UUID owner, UUID suiteId) {
+        TestSuite s = owned(owner, suiteId);
+        List<SuiteUseCaseGroup> groups = decodeGroups(s.casesJson);
+        int tests = 0, failures = 0;
+        double totalSeconds = 0.0;
+        StringBuilder casesXml = new StringBuilder();
+        for (SuiteUseCaseGroup g : groups) {
+            for (SuiteTestCase tc : g.testCases()) {
+                tests++;
+                double sec = tc.latencyMs() != null ? (tc.latencyMs() / 1000.0) : 0.0;
+                totalSeconds += sec;
+                String cls = xmlEsc(g.slug() == null ? g.useCase() : g.slug());
+                String name = xmlEsc(tc.id() + ": " + tc.name());
+                casesXml.append(String.format(Locale.ROOT, "    <testcase classname=\"%s\" name=\"%s\" time=\"%.3f\">", cls, name, sec));
+                if ("FAILED".equalsIgnoreCase(tc.status())) {
+                    failures++;
+                    String msg = xmlEsc(tc.failureSummary() == null ? "Test failed" : tc.failureSummary());
+                    String body = xmlEsc(tc.diagnosis() != null && tc.diagnosis().error() != null ? tc.diagnosis().error() : msg);
+                    casesXml.append("<failure message=\"").append(msg).append("\">").append(body).append("</failure>");
+                } else if ("BLOCKED".equalsIgnoreCase(tc.status())) {
+                    String msg = xmlEsc(tc.failureSummary() == null ? "Blocked" : tc.failureSummary());
+                    casesXml.append("<skipped message=\"").append(msg).append("\"/>");
+                }
+                casesXml.append("</testcase>\n");
+            }
+        }
+        return "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+            + String.format(Locale.ROOT, "<testsuites name=\"LoadSense\" tests=\"%d\" failures=\"%d\" time=\"%.3f\">\n", tests, failures, totalSeconds)
+            + String.format(Locale.ROOT, "  <testsuite name=\"%s\" tests=\"%d\" failures=\"%d\" time=\"%.3f\">\n", xmlEsc(s.name), tests, failures, totalSeconds)
+            + casesXml
+            + "  </testsuite>\n</testsuites>\n";
+    }
+
+    public RunDigestDto getRunDigest(UUID owner, UUID suiteId) {
+        TestSuite s = owned(owner, suiteId);
+        List<SuiteUseCaseGroup> groups = decodeGroups(s.casesJson);
+        Map<String, Object> aiRep = decodeMap(s.aiReportJson);
+        Integer qScore = (aiRep != null && aiRep.get("qualityScore") instanceof Number n) ? n.intValue() : null;
+        String readiness = (aiRep != null && aiRep.get("releaseReadiness") != null) ? String.valueOf(aiRep.get("releaseReadiness")) : null;
+        double passRate = s.totalCases > 0 ? Math.round((s.passedCases * 1000.0) / s.totalCases) / 10.0 : 0.0;
+        long pendingHeals = healRepo != null ? healRepo.countBySuiteIdAndStatus(s.id, "PENDING") : 0L;
+        List<Map<String, Object>> failedList = new ArrayList<>();
+        for (SuiteUseCaseGroup g : groups) {
+            for (SuiteTestCase tc : g.testCases()) {
+                if ("FAILED".equalsIgnoreCase(tc.status())) {
+                    Map<String, Object> item = new LinkedHashMap<>();
+                    item.put("id", tc.id());
+                    item.put("name", tc.name());
+                    item.put("targetUrl", tc.targetUrl());
+                    item.put("failureSummary", tc.failureSummary() == null ? "" : tc.failureSummary());
+                    failedList.add(item);
+                }
+            }
+        }
+        List<Map<String, Object>> clusters = List.of();
+        if (aiRep != null && aiRep.get("issueClusters") instanceof List<?> rawList) {
+            clusters = json.convertValue(rawList, new TypeReference<>() {});
+        }
+        return new RunDigestDto(
+            s.id, s.projectId, s.name, s.targetUrl, s.runStatus, s.isGateRun,
+            s.totalCases, s.passedCases, s.failedCases, passRate, qScore, readiness,
+            s.criticalFindings, s.highFindings, pendingHeals,
+            decodeMap(s.regressionDiffJson), decodeMap(s.telemetryJson),
+            failedList, clusters, s.blockedCases
+        );
+    }
+
+    public CaseEvidenceDto getCaseEvidence(UUID owner, UUID suiteId, String caseId) {
+        TestSuite s = owned(owner, suiteId);
+        List<FindingDto> allFindings = decodeFindings(s.findingsJson);
+        for (SuiteUseCaseGroup g : decodeGroups(s.casesJson)) {
+            for (SuiteTestCase tc : g.testCases()) {
+                if (Objects.equals(tc.id(), caseId)) {
+                    List<FindingDto> caseFindings = allFindings.stream()
+                        .filter(f -> Objects.equals(f.caseId(), caseId))
+                        .toList();
+                    return new CaseEvidenceDto(
+                        s.id, tc.id(), tc.name(), tc.status(), tc.targetUrl(),
+                        tc.httpMethod(), tc.latencyMs(), tc.failureSummary(),
+                        tc.runLog() == null ? List.of() : tc.runLog(),
+                        caseFindings, tc.preview(), tc.diagnosis(), tc.playwrightCode()
+                    );
+                }
+            }
+        }
+        throw ApiException.missing();
+    }
+
+    private void persistRunArtifacts(UUID projectId, UUID suiteId, JsonNode event) {
+        try {
+            if (healRepo != null && event.path("healProposals").isArray()) {
+                for (JsonNode hp : event.path("healProposals")) {
+                    HealProposal entity = new HealProposal();
+                    entity.projectId = projectId;
+                    entity.suiteId = suiteId;
+                    entity.caseId = hp.path("caseId").asText("UNKNOWN");
+                    entity.stepNumber = hp.path("stepNumber").asInt(1);
+                    entity.oldStepJson = writeJsonSafe(hp.path("oldStep"));
+                    entity.proposedStepJson = writeJsonSafe(hp.path("proposedStep"));
+                    entity.reason = hp.path("reason").asText("");
+                    entity.confidence = hp.path("confidence").asDouble(0.0);
+                    entity.status = "PENDING";
+                    healRepo.save(entity);
+                }
+            }
+            if (cacheRepo != null && event.path("cacheUpdates").isArray()) {
+                for (JsonNode cu : event.path("cacheUpdates")) {
+                    String routeKey = cu.path("routeKey").asText("");
+                    String roleName = cu.path("roleName").asText("guest");
+                    String intentHash = cu.path("intentHash").asText("");
+                    if (routeKey.isBlank() || intentHash.isBlank()) continue;
+                    ActionLocatorCacheEntry entry = cacheRepo
+                        .findByProjectIdAndRouteKeyAndRoleNameAndIntentHash(projectId, routeKey, roleName, intentHash)
+                        .orElseGet(() -> {
+                            ActionLocatorCacheEntry n = new ActionLocatorCacheEntry();
+                            n.projectId = projectId;
+                            n.routeKey = routeKey;
+                            n.roleName = roleName;
+                            n.intentHash = intentHash;
+                            return n;
+                        });
+                    entry.intentText = cu.path("intentText").asText("");
+                    entry.descriptorJson = writeJsonSafe(cu.path("descriptor"));
+                    entry.hitCount = cu.path("hitCount").asInt(entry.hitCount);
+                    entry.missCount = cu.path("missCount").asInt(entry.missCount);
+                    entry.lastVerifiedAt = Instant.now();
+                    cacheRepo.save(entry);
+                }
+            }
+            if (knowledgeRepo != null && event.path("memoryCurations").isObject()) {
+                JsonNode mc = event.path("memoryCurations");
+                for (JsonNode ni : mc.path("newItems")) {
+                    ProjectKnowledgeItem item = new ProjectKnowledgeItem();
+                    item.projectId = projectId;
+                    item.kind = ni.path("kind").asText("PRODUCT_FACT");
+                    item.scopePath = ni.path("scopePath").asText("/");
+                    item.title = ni.path("title").asText("Fact");
+                    item.contentJson = writeJsonSafe(ni.path("content"));
+                    item.status = ni.path("status").asText("CANDIDATE");
+                    item.trustScore = ni.path("trustScore").asDouble(0.65);
+                    item.verifiedCount = ni.path("verifiedCount").asInt(1);
+                    item.contradictionCount = ni.path("contradictionCount").asInt(0);
+                    item.sourceRunId = suiteId;
+                    item.lastVerifiedAt = Instant.now();
+                    knowledgeRepo.save(item);
+                }
+                for (JsonNode up : mc.path("updates")) {
+                    String rawId = up.path("id").asText("");
+                    if (rawId.isBlank()) continue;
+                    try {
+                        UUID itemId = UUID.fromString(rawId);
+                        knowledgeRepo.findByIdAndProjectId(itemId, projectId).ifPresent(item -> {
+                            item.verifiedCount = up.path("verifiedCount").asInt(item.verifiedCount);
+                            item.contradictionCount = up.path("contradictionCount").asInt(item.contradictionCount);
+                            item.trustScore = up.path("trustScore").asDouble(item.trustScore);
+                            String nextSt = up.path("status").asText(item.status);
+                            if (Set.of("CANDIDATE", "ACTIVE", "STALE", "RETIRED").contains(nextSt)) {
+                                item.status = nextSt;
+                            }
+                            item.sourceRunId = suiteId;
+                            item.lastVerifiedAt = Instant.now();
+                            item.updatedAt = Instant.now();
+                            knowledgeRepo.save(item);
+                        });
+                    } catch (IllegalArgumentException ignored) {}
+                }
+            }
+        } catch (Exception ex) {
+            log.warn("Could not persist run artifacts for suite {}: {}", suiteId, ex.getMessage());
+        }
+    }
+
+    private Map<String, Object> knowledgeToAgentMap(ProjectKnowledgeItem k) {
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("id", k.id.toString());
+        m.put("kind", k.kind);
+        m.put("scopePath", k.scopePath);
+        m.put("title", k.title);
+        m.put("content", decodeMapSafe(k.contentJson));
+        m.put("status", k.status);
+        m.put("trustScore", k.trustScore);
+        m.put("verifiedCount", k.verifiedCount);
+        m.put("contradictionCount", k.contradictionCount);
+        return m;
+    }
+
+    private Map<String, Object> decodeMapSafe(String raw) {
+        Map<String, Object> m = decodeMap(raw);
+        return m == null ? Map.of() : m;
+    }
+
+    private String xmlEsc(String s) {
+        if (s == null) return "";
+        return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+            .replace("\"", "&quot;").replace("'", "&apos;");
+    }
+
     private TestSuiteSummary summary(TestSuite s) {
         List<FindingDto> fList = decodeFindings(s.findingsJson);
         Map<String, Object> aiRep = decodeMap(s.aiReportJson);
@@ -1643,7 +2176,7 @@ public class TestSuiteService {
             s.id, s.name, s.targetUrl, s.totalCases, s.passedCases, s.failedCases, s.runningCases,
             s.lastRunAt, s.updatedAt, s.runStatus, s.loadProbeEnabled, s.loadProbeLevel,
             s.promptScope, s.criticalFindings, s.highFindings, fList.size(),
-            s.projectId, qScore, readiness
+            s.projectId, qScore, readiness, s.isGateRun, s.blockedCases
         );
     }
 
@@ -1653,7 +2186,8 @@ public class TestSuiteService {
             s.totalCases, s.passedCases, s.failedCases, s.runningCases, s.lastRunAt, s.createdAt, s.updatedAt,
             s.promptScope, s.runStatus, s.loadProbeEnabled, s.loadProbeLevel,
             decodeFindings(s.findingsJson), decodeBottleneck(s.bottleneckJson), decodeScopeSummary(s.scopeSummaryJson),
-            s.projectId, decodeMap(s.aiReportJson)
+            s.projectId, decodeMap(s.aiReportJson), s.isGateRun, decodeMap(s.telemetryJson), decodeMap(s.regressionDiffJson),
+            s.blockedCases
         );
     }
 

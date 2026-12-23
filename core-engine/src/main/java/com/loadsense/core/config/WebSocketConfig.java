@@ -24,13 +24,13 @@ public class WebSocketConfig implements WebSocketMessageBrokerConfigurer {
         this.jwt=jwt; this.executions=executions; this.suites=suites; this.origins=origins;
     }
     @Override public void registerStompEndpoints(StompEndpointRegistry registry) {
-        registry.addEndpoint("/ws").setAllowedOrigins(origins);
+        registry.addEndpoint("/ws").setAllowedOriginPatterns(origins);
     }
     @Override public void configureMessageBroker(MessageBrokerRegistry registry) {
         registry.enableSimpleBroker("/queue"); registry.setUserDestinationPrefix("/user");
     }
     @Override public void configureWebSocketTransport(WebSocketTransportRegistration registry) {
-        registry.setMessageSizeLimit(262144).setSendBufferSizeLimit(2097152).setSendTimeLimit(15000);
+        registry.setMessageSizeLimit(1048576).setSendBufferSizeLimit(10 * 1024 * 1024).setSendTimeLimit(30000);
     }
     @Override public void configureClientInboundChannel(ChannelRegistration registration) {
         registration.interceptors(new ChannelInterceptor() {

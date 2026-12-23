@@ -91,7 +91,7 @@ public class TargetPolicy {
         URI uri;
         try { uri=URI.create(candidate); } catch(Exception e) { throw ApiException.invalid("URL không hợp lệ"); }
         if(!Set.of("http","https").contains(uri.getScheme()) || uri.getHost()==null || uri.getUserInfo()!=null
-            || uri.getFragment()!=null || uri.getPort()>65535 || uri.getPort()==0) throw ApiException.invalid("Chỉ chấp nhận URL HTTP/HTTPS không có credentials hoặc fragment");
+            || uri.getPort()>65535 || uri.getPort()==0) throw ApiException.invalid("Chỉ chấp nhận URL HTTP/HTTPS hợp lệ không có credentials");
         String host=uri.getHost().toLowerCase(Locale.ROOT);
         if(!allowedHosts.contains(host)) {
             if(!approved.existsByUserIdAndHost(owner,host)) throw ApiException.invalid("Host chưa được bạn xác nhận quyền kiểm thử");

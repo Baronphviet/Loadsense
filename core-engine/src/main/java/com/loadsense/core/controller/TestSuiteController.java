@@ -5,6 +5,7 @@ import com.loadsense.core.service.RateLimiter;
 import com.loadsense.core.service.TestSuiteService;
 import jakarta.validation.Valid;
 import org.springframework.http.HttpStatus;
+import org.springframework.http.MediaType;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.security.oauth2.jwt.Jwt;
 import org.springframework.web.bind.annotation.*;
@@ -70,6 +71,30 @@ public class TestSuiteController {
                                      @PathVariable String caseId) {
         suiteLimiter.checkOrThrow(jwt.getSubject(), "SUITE_RATE_LIMITED", "Thao tác gọi AI quá nhanh; hãy thử lại sau");
         return suites.explainCase(UUID.fromString(jwt.getSubject()), id, caseId);
+    }
+
+    @PostMapping("/{id}/cases/{caseId}/investigate")
+    public CaseInvestigationDto investigateCase(@AuthenticationPrincipal Jwt jwt, @PathVariable UUID id,
+                                                @PathVariable String caseId,
+                                                @Valid @RequestBody(required = false) InvestigateCaseRequest input) {
+        suiteLimiter.checkOrThrow(jwt.getSubject(), "SUITE_RATE_LIMITED", "Thao tác điều tra case quá nhanh; hãy thử lại sau");
+        return suites.investigateCase(UUID.fromString(jwt.getSubject()), id, caseId, input);
+    }
+
+    @GetMapping(value = "/{id}/junit", produces = MediaType.APPLICATION_XML_VALUE)
+    public String junit(@AuthenticationPrincipal Jwt jwt, @PathVariable UUID id) {
+        return suites.buildJUnitXml(UUID.fromString(jwt.getSubject()), id);
+    }
+
+    @GetMapping("/{id}/digest")
+    public RunDigestDto digest(@AuthenticationPrincipal Jwt jwt, @PathVariable UUID id) {
+        return suites.getRunDigest(UUID.fromString(jwt.getSubject()), id);
+    }
+
+    @GetMapping("/{id}/cases/{caseId}/evidence")
+    public CaseEvidenceDto caseEvidence(@AuthenticationPrincipal Jwt jwt, @PathVariable UUID id,
+                                        @PathVariable String caseId) {
+        return suites.getCaseEvidence(UUID.fromString(jwt.getSubject()), id, caseId);
     }
 
     @DeleteMapping("/{id}")

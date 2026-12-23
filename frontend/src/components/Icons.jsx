@@ -322,3 +322,111 @@ export function PanelLeftIcon({ size = 15 }) {
     </Svg>
   )
 }
+
+export function HomeIcon({ size = 16 }) {
+  return (
+    <Svg size={size}>
+      <path d="M3 10.5L12 3l9 7.5V20a1 1 0 0 1-1 1h-5.5v-6.5h-5V21H4a1 1 0 0 1-1-1v-9.5z" />
+    </Svg>
+  )
+}
+
+export function CompassIcon({ size = 16 }) {
+  return (
+    <Svg size={size}>
+      <circle cx="12" cy="12" r="9" />
+      <polygon points="16.24 7.76 14.12 14.12 7.76 16.24 9.88 9.88 16.24 7.76" />
+    </Svg>
+  )
+}
+
+export function LayersIcon({ size = 16 }) {
+  return (
+    <Svg size={size}>
+      <polygon points="12 2 2 7 12 12 22 7 12 2" />
+      <polyline points="2 12 12 17 22 12" />
+      <polyline points="2 17 12 22 22 17" />
+    </Svg>
+  )
+}
+
+export function MaximizeIcon({ size = 14 }) {
+  return (
+    <Svg size={size}>
+      <polyline points="15 3 21 3 21 9" />
+      <polyline points="9 21 3 21 3 15" />
+      <line x1="21" y1="3" x2="14" y2="10" />
+      <line x1="3" y1="21" x2="10" y2="14" />
+    </Svg>
+  )
+}
+
+export function MinimizeIcon({ size = 14 }) {
+  return (
+    <Svg size={size}>
+      <polyline points="4 14 10 14 10 20" />
+      <polyline points="20 10 14 10 14 4" />
+      <line x1="14" y1="10" x2="21" y2="3" />
+      <line x1="3" y1="21" x2="10" y2="14" />
+    </Svg>
+  )
+}
+
+export function XIcon({ size = 14 }) {
+  return (
+    <Svg size={size}>
+      <line x1="18" y1="6" x2="6" y2="18" />
+      <line x1="6" y1="6" x2="18" y2="18" />
+    </Svg>
+  )
+}
+
+export function ChevronDownIcon({ size = 14 }) {
+  return (
+    <Svg size={size}>
+      <polyline points="6 9 12 15 18 9" />
+    </Svg>
+  )
+}
+
+export function ArrowLeftIcon({ size = 15 }) {
+  return (
+    <Svg size={size}>
+      <line x1="19" y1="12" x2="5" y2="12" />
+      <polyline points="12 19 5 12 12 5" />
+    </Svg>
+  )
+}
+
+export function BugIcon({ size = 15 }) {
+  return (
+    <Svg size={size}>
+      <rect x="8" y="6" width="8" height="14" rx="4" />
+      <path d="m19 7-3 2" />
+      <path d="m5 7 3 2" />
+      <path d="m19 19-3-2" />
+      <path d="m5 19 3-2" />
+      <path d="M20 13h-4" />
+      <path d="M4 13h4" />
+      <path d="m10 4 1 2" />
+      <path d="m14 4-1 2" />
+    </Svg>
+  )
+}
+
+export function ClockIcon({ size = 14 }) {
+  return (
+    <Svg size={size}>
+      <circle cx="12" cy="12" r="10" />
+      <polyline points="12 6 12 12 16 14" />
+    </Svg>
+  )
+}
+
+export function WrenchIcon({ size = 14 }) {
+  return (
+    <Svg size={size}>
+      <path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z" />
+    </Svg>
+  )
+}

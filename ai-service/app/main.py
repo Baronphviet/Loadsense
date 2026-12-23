@@ -2,16 +2,25 @@ import json
 import os
 import secrets
 import re
-from fastapi import FastAPI, HTTPException, Request, Query
+import base64
+from fastapi import FastAPI, HTTPException, Request, Query, UploadFile, File
 from fastapi.responses import JSONResponse, StreamingResponse
 from jsonschema import validators, exceptions as schema_errors
 from pydantic import ValidationError
 from .model import NvidiaModel
+from .agentic_runner import run_agentic_test_case
+from .auth_discovery import attempt_auto_signup_and_login
 from .browser_agent import stream_autonomous_browser_run
 from .functional_browser_agent import stream_functional_browser_run
 from .playwright_bridge import browser_ndjson
+from .case_investigator import investigate_case
+from .context_engine import ContextIndex
 from .doc_chatbot import DocKnowledgeBase
+from .explorer_agent import explore_application
 from .github_context import fetch_github_code_summary
+from .pdf_extractor import MAX_DOC_BYTES, extract_document_text
+from .repo_index import list_repo_tree, load_repo_snapshot, read_repo_file, search_repo_code
+from .product_memory import curate_post_run_memory
 from .project_agent import _crawl_target, handle_project_agent_chat
 from .project_planner import (
     analyze_project_and_ask_questions,
@@ -19,13 +28,17 @@ from .project_planner import (
     refine_test_plan,
 )
 from .report_synthesizer import synthesize_ai_run_report
+from .requirement_analyst import extract_requirements
+from .test_designer import design_istqb_test_plan
 from .schemas import (
     ParsePromptRequest, ParsePromptResponse, GenerateMockDataRequest,
     GenerateMockDataResponse, AnalyzeLogRequest, AnalyzeLogResponse,
     ValidateMockDataRequest, ExplainSuiteCaseRequest, ExplainSuiteCaseResponse,
     BrowserAgentRunRequest, FunctionalBrowserRunRequest, DocChatRequest, ProjectAnalyzeRequest,
     ProjectGeneratePlanRequest, ProjectRefinePlanRequest, ProjectAgentChatRequest,
-    SummarizeRunReportRequest,
+    SummarizeRunReportRequest, CurateMemoryRequest, AutoSignupRequest, InvestigateCaseRequest,
+    ExtractRequirementsRequest, ExploreV2Request, DesignPlanV2Request, RunAgenticCaseRequest,
+    GitHubSyncRequest, GitHubSearchRequest, GitHubReadFileRequest, ExtractDocBase64Request,
 )
 
 app = FastAPI(title="LoadSense Browser Agent & AI Service", version="0.5.0")
@@ -58,6 +71,9 @@ def health():
         "aiEnabled": enabled,
         "modelStatus": "CONFIGURED" if enabled else "NOT_CONFIGURED",
         "modelName": model.model_name() if enabled else None,
+        "provider": model.provider_name() if hasattr(model, "provider_name") else "nvidia",
+        "thinkingEnabled": model.thinking_enabled() if hasattr(model, "thinking_enabled") else False,
+        "modelTiers": model.tier_summary() if enabled else {"planner": None, "fast": None, "vision": None},
         "browserAgentEnabled": True,
         "docsEnabled": True,
     }
@@ -434,6 +450,14 @@ def browser_agent_run_stream(request: BrowserAgentRunRequest, connection: Reques
             normalized_spec=request.normalizedSpec,
             concurrency=request.concurrency,
             cancellation=cancellation,
+            cached_locators=request.cachedLocators or None,
+            gate_run=request.gateRun,
+            knowledge_items=request.knowledgeItems or None,
+            previous_use_cases=request.previousRunUseCases or None,
+            environment_type=request.environmentType,
+            allow_mutations=request.allowMutations,
+            record_traces=request.recordTraces,
+            retry_flaky=request.retryFlaky,
         )
 
     return BrowserStreamingResponse(browser_ndjson(events, connection.is_disconnected), media_type="application/x-ndjson")
@@ -466,6 +490,14 @@ def browser_agent_run(request: BrowserAgentRunRequest):
         auth_profiles=request.authProfiles or None,
         normalized_spec=request.normalizedSpec,
         concurrency=request.concurrency,
+        cached_locators=request.cachedLocators or None,
+        gate_run=request.gateRun,
+        knowledge_items=request.knowledgeItems or None,
+        previous_use_cases=request.previousRunUseCases or None,
+        environment_type=request.environmentType,
+        allow_mutations=request.allowMutations,
+        record_traces=request.recordTraces,
+        retry_flaky=request.retryFlaky,
     ):
         if event.get("type") == "RUN_SUMMARY":
             summary = event
@@ -478,6 +510,65 @@ def browser_agent_run(request: BrowserAgentRunRequest):
     if summary is None:
         raise HTTPException(502, detail={"code": "BROWSER_AGENT_ERROR", "message": "Browser Agent không trả về kết quả tổng hợp"})
     return {"summary": summary, "aiReport": ai_report, "eventCount": len(events)}
+
+
+@app.post("/agent/docs/extract")
+async def agent_docs_extract_multipart(file: UploadFile = File(...)):
+    raw = await file.read(MAX_DOC_BYTES + 1)
+    if len(raw) > MAX_DOC_BYTES:
+        raise HTTPException(413, detail={"code": "FILE_TOO_LARGE", "message": "Tài liệu vượt quá giới hạn tối đa 10 MB."})
+    res = extract_document_text(file.filename or "document", raw, file.content_type or "")
+    if not res.get("ok"):
+        status = 413 if res.get("code") == "FILE_TOO_LARGE" else 400
+        raise HTTPException(status, detail={"code": res.get("code", "DOC_EXTRACT_ERROR"), "message": res.get("error", "Không thể trích xuất tài liệu.")})
+    return res
+
+
+@app.post("/agent/docs/extract-base64")
+def agent_docs_extract_base64(request: ExtractDocBase64Request):
+    try:
+        raw = base64.b64decode(request.contentBase64, validate=False)
+    except Exception:
+        raise HTTPException(400, detail={"code": "INVALID_BASE64", "message": "Dữ liệu file base64 không hợp lệ."}) from None
+    res = extract_document_text(request.filename, raw, request.contentType)
+    if not res.get("ok"):
+        status = 413 if res.get("code") == "FILE_TOO_LARGE" else 400
+        raise HTTPException(status, detail={"code": res.get("code", "DOC_EXTRACT_ERROR"), "message": res.get("error", "Không thể trích xuất tài liệu.")})
+    return res
+
+
+@app.post("/agent/github/sync")
+def agent_github_sync(request: GitHubSyncRequest):
+    return fetch_github_code_summary(
+        request.githubRepoUrl,
+        request.githubBranch,
+        request.githubToken,
+    )
+
+
+@app.post("/agent/github/search")
+def agent_github_search(request: GitHubSearchRequest):
+    snap = load_repo_snapshot(request.repoFullName, request.ref, ignore_ttl=True)
+    if snap is None:
+        return {"ok": False, "status": "INDEX_MISSING", "hits": [], "tree": []}
+    hits = search_repo_code(snap, request.query, path_prefix=request.pathPrefix, limit=request.limit)
+    tree = list_repo_tree(snap, prefix=request.pathPrefix, limit=60)
+    return {
+        "ok": True,
+        "status": "OK",
+        "repoFullName": snap.get("repoFullName"),
+        "commitSha": snap.get("commitSha"),
+        "hits": hits,
+        "tree": tree,
+    }
+
+
+@app.post("/agent/github/read-file")
+def agent_github_read_file(request: GitHubReadFileRequest):
+    snap = load_repo_snapshot(request.repoFullName, request.ref, ignore_ttl=True)
+    if snap is None:
+        return {"ok": False, "status": "INDEX_MISSING", "error": "Chưa có chỉ mục repository. Hãy bấm Đồng bộ lại."}
+    return read_repo_file(snap, request.path, request.startLine, request.endLine)
 
 
 @app.post("/agent/projects/crawl-and-analyze")
@@ -520,8 +611,19 @@ def project_generate_plan(request: ProjectGeneratePlanRequest):
         prompt_scope=request.promptScope,
         model=model,
         previous_groups=request.previousPlan,
+        knowledge_items=request.knowledgeItems or None,
+        case_registry=request.caseRegistry or None,
     )
-    return {"normalizedSpec": spec, "useCases": groups, "diff": diff}
+    return {"normalizedSpec": spec, "useCases": groups, "diff": diff, "gateReport": diff.get("gateReport")}
+
+
+@app.post("/agent/projects/auto-signup")
+def project_auto_signup(request: AutoSignupRequest):
+    return attempt_auto_signup_and_login(
+        target_url=request.targetUrl,
+        allowed_hosts=request.allowedHosts,
+        signup_url=request.signupUrl,
+    )
 
 
 @app.post("/agent/projects/refine-plan")
@@ -535,7 +637,7 @@ def project_refine_plan(request: ProjectRefinePlanRequest):
         auth_roles=request.authRoles,
         model=model,
     )
-    return {"useCases": groups, "diff": diff, "assistantMessage": msg}
+    return {"useCases": groups, "diff": diff, "gateReport": diff.get("gateReport"), "assistantMessage": msg}
 
 
 @app.post("/agent/projects/chat")
@@ -552,6 +654,89 @@ def summarize_run_report(request: SummarizeRunReportRequest):
         bottleneck_report=request.bottleneckReport,
         normalized_spec=request.normalizedSpec,
         model=model,
+        previous_use_cases=request.previousRunUseCases or None,
+        heal_proposals=request.healProposals or None,
+        telemetry=request.telemetry,
+        served_knowledge_ids=request.servedKnowledgeIds or None,
+    )
+
+
+@app.post("/agent/memory/curate")
+def curate_memory(request: CurateMemoryRequest):
+    return curate_post_run_memory(
+        run_summary=request.runSummary,
+        existing_items=request.existingItems,
+        run_id=request.runId,
+    )
+
+
+@app.post("/agent/cases/investigate")
+def agent_investigate_case(request: InvestigateCaseRequest):
+    return investigate_case(request.model_dump(), model=model)
+
+
+@app.post("/agent/v2/requirements/extract")
+def agent_v2_extract_requirements(request: ExtractRequirementsRequest):
+    return extract_requirements(
+        docs_context=request.docsContext,
+        openapi_spec=request.openapiSpec,
+        code_summary=request.codeSummary,
+        state_graph=request.stateGraph,
+        clarification_qa=request.clarificationQa,
+        auth_roles=request.authRoles,
+        model=model,
+    )
+
+
+@app.post("/agent/v2/explore")
+def agent_v2_explore(request: ExploreV2Request):
+    return explore_application(
+        base_url=request.baseUrl,
+        allowed_hosts=request.allowedHosts,
+        auth_profiles=request.authProfiles,
+        model=model,
+        max_steps_per_role=request.maxStepsPerRole,
+        environment_type=request.environmentType,
+        allow_mutations=request.allowMutations,
+    )
+
+
+@app.post("/agent/v2/design-plan")
+def agent_v2_design_plan(request: DesignPlanV2Request):
+    ctx_index = ContextIndex()
+    if request.docsContext:
+        ctx_index.add_markdown(request.docsContext, source_name="PRD")
+    if request.openapiSpec:
+        ctx_index.add_openapi(request.openapiSpec, source_name="OpenAPI")
+    return design_istqb_test_plan(
+        base_url=request.baseUrl,
+        requirements=request.requirements,
+        state_graph=request.stateGraph,
+        context_index=ctx_index,
+        auth_roles=request.authRoles,
+        prompt_scope=request.promptScope,
+        model=model,
+    )
+
+
+@app.post("/agent/v2/run-agentic-case")
+def agent_v2_run_agentic_case(request: RunAgenticCaseRequest):
+    return run_agentic_test_case(
+        base_url=request.baseUrl,
+        allowed_hosts=request.allowedHosts,
+        case_id=request.caseId,
+        requirement_code=request.requirementCode,
+        test_goal=request.testGoal,
+        role=request.role,
+        target_url=request.targetUrl,
+        test_data=request.testData,
+        expected_outcome=request.expectedOutcome,
+        auth_profiles=request.authProfiles,
+        model=model,
+        max_steps=request.maxSteps,
+        environment_type=request.environmentType,
+        allow_mutations=request.allowMutations,
+        record_trace_path=request.recordTracePath,
     )
 
 

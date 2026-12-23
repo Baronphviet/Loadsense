@@ -1,0 +1,176 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "ShopBench E-Commerce API",
+    "version": "2.0.0",
+    "description": "API spec for ShopBench benchmark target app covering auth, catalog, cart, coupons, orders, profile, and admin pricing."
+  },
+  "servers": [{ "url": "http://127.0.0.1:4199" }],
+  "paths": {
+    "/api/auth/login": {
+      "post": {
+        "summary": "Đăng nhập bằng email và mật khẩu",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["email", "password"],
+                "properties": {
+                  "email": { "type": "string", "format": "email" },
+                  "password": { "type": "string" }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": { "description": "Đăng nhập thành công, set cookie sid" },
+          "401": { "description": "Sai thông tin đăng nhập" }
+        }
+      }
+    },
+    "/api/auth/me": {
+      "get": {
+        "summary": "Lấy thông tin tài khoản hiện tại",
+        "responses": {
+          "200": { "description": "Thông tin user" },
+          "401": { "description": "Chưa đăng nhập" }
+        }
+      }
+    },
+    "/api/products": {
+      "get": {
+        "summary": "Danh sách & tìm kiếm sản phẩm (REQ-009)",
+        "parameters": [
+          { "name": "q", "in": "query", "schema": { "type": "string", "maxLength": 100 } }
+        ],
+        "responses": {
+          "200": { "description": "Danh sách sản phẩm" },
+          "400": { "description": "Truy vấn không hợp lệ" }
+        }
+      }
+    },
+    "/api/cart": {
+      "get": {
+        "summary": "Xem giỏ hàng và tính phí vận chuyển (REQ-011)",
+        "responses": { "200": { "description": "Chi tiết giỏ hàng" } }
+      }
+    },
+    "/api/cart/items": {
+      "post": {
+        "summary": "Thêm sản phẩm vào giỏ hàng (REQ-002, REQ-003)",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["productId", "quantity"],
+                "properties": {
+                  "productId": { "type": "string" },
+                  "quantity": { "type": "integer", "minimum": 1 }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": { "description": "Đã thêm vào giỏ" },
+          "400": { "description": "Số lượng không hợp lệ hoặc vượt tồn kho" }
+        }
+      }
+    },
+    "/api/cart/coupon": {
+      "post": {
+        "summary": "Áp dụng mã giảm giá SAVE20 tối đa 1 lần (REQ-005)",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["code"],
+                "properties": { "code": { "type": "string" } }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": { "description": "Áp dụng thành công" },
+          "400": { "description": "Mã không hợp lệ hoặc đã dùng" }
+        }
+      }
+    },
+    "/api/orders": {
+      "get": {
+        "summary": "Danh sách đơn hàng của user (REQ-006)",
+        "responses": {
+          "200": { "description": "Danh sách đơn hàng" },
+          "401": { "description": "Chưa đăng nhập" }
+        }
+      },
+      "post": {
+        "summary": "Đặt hàng idempotent từ giỏ hiện tại (REQ-004, REQ-012)",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": { "note": { "type": "string" } }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": { "description": "Tạo đơn thành công" },
+          "400": { "description": "Giỏ hàng trống hoặc gửi trùng" }
+        }
+      }
+    },
+    "/api/orders/{id}/cancel": {
+      "post": {
+        "summary": "Hủy đơn hàng đang ở trạng thái PENDING (REQ-007)",
+        "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }],
+        "responses": {
+          "200": { "description": "Hủy đơn thành công" },
+          "400": { "description": "Không thể hủy đơn đã giao" }
+        }
+      }
+    },
+    "/api/profile": {
+      "put": {
+        "summary": "Cập nhật hồ sơ cá nhân bền vững (REQ-008)",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "fullName": { "type": "string" },
+                  "phone": { "type": "string" }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": { "description": "Đã lưu xuống server" },
+          "401": { "description": "Chưa đăng nhập" }
+        }
+      }
+    },
+    "/api/admin/products/{id}": {
+      "patch": {
+        "summary": "Cập nhật giá/tồn kho - chỉ ADMIN (REQ-001)",
+        "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }],
+        "responses": {
+          "200": { "description": "Đã cập nhật" },
+          "401": { "description": "Chưa đăng nhập" },
+          "403": { "description": "Không có quyền admin" }
+        }
+      }
+    }
+  }
+}

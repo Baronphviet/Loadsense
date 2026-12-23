@@ -1,9 +1,8 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
-import { api, date, number, statusLabels, suiteRunning } from '../api'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { api, date, statusLabels, suiteRunning } from '../api'
 import useSuiteStream from '../useSuiteStream'
 import AgentActionGraph from './AgentActionGraph'
 import AiRunReportPanel from './AiRunReportPanel'
-import BottleneckPanel from './BottleneckPanel'
 import FindingEvidencePanel from './FindingEvidencePanel'
 import ProjectAgentChat from './ProjectAgentChat'
 import {
@@ -12,7 +11,6 @@ import {
   CopyIcon,
   EditIcon,
   FileTextIcon,
-  GaugeIcon,
   GitBranchIcon,
   GlobeIcon,
   LockIcon,
@@ -34,7 +32,6 @@ const PROMPT_PRESETS = [
 
 export default function TestSuiteView({
   token,
-  theme = 'light',
   selectedSuiteId = null,
   onSuiteIdChange,
   activeProject = null,
@@ -45,8 +42,6 @@ export default function TestSuiteView({
   const [initialSuite, setInitialSuite] = useState(null)
   const [targetUrl, setTargetUrl] = useState(activeProject?.baseUrl || 'http://localhost:8080/demo/echo')
   const [promptScope, setPromptScope] = useState('')
-  const [enableLoadProbe, setEnableLoadProbe] = useState(false)
-  const [loadProbeLevel, setLoadProbeLevel] = useState('STANDARD')
   const [authorized, setAuthorized] = useState(true)
   const [busy, setBusy] = useState(false)
   const [aiExplaining, setAiExplaining] = useState(false)
@@ -59,7 +54,7 @@ export default function TestSuiteView({
   const [statusFilter, setStatusFilter] = useState('ALL')
   const [caseSearch, setCaseSearch] = useState('')
   const [selectedIds, setSelectedIds] = useState([])
-  const [centerTab, setCenterTab] = useState('browser') // 'browser' | 'graph' | 'bottleneck' | 'report'
+  const [centerTab, setCenterTab] = useState('browser') // 'browser' | 'graph' | 'report'
   const [rightTab, setRightTab] = useState('findings') // 'findings' | 'code'
 
   // Plan Editor Modal
@@ -70,6 +65,7 @@ export default function TestSuiteView({
   const stream = useSuiteStream(initialSuite?.id || null, token, initialSuite)
   const activeSuite = stream.suite || initialSuite
   const isRunning = suiteRunning(activeSuite?.runStatus)
+  const refreshedCompletedRunRef = useRef(null)
 
   // Sync Project targetUrl when activeProject changes
   useEffect(() => {
@@ -123,8 +119,6 @@ export default function TestSuiteView({
       setInitialSuite(detail)
       setTargetUrl(detail.targetUrl || activeProject?.baseUrl || '')
       setPromptScope(detail.promptScope || '')
-      setEnableLoadProbe(Boolean(detail.loadProbeEnabled))
-      if (detail.loadProbeLevel) setLoadProbeLevel(detail.loadProbeLevel)
     } catch (e) {
       setError(e.message)
     }
@@ -159,12 +153,19 @@ export default function TestSuiteView({
 
   // Refresh Project messages when a live run reaches a terminal status
   useEffect(() => {
-    if (activeProject?.id && activeSuite?.runStatus === 'COMPLETED' && activeSuite?.aiReport) {
+    if (
+      activeProject?.id
+      && activeSuite?.id
+      && activeSuite?.runStatus === 'COMPLETED'
+      && activeSuite?.aiReport
+      && refreshedCompletedRunRef.current !== activeSuite.id
+    ) {
+      refreshedCompletedRunRef.current = activeSuite.id
       api(`/projects/${activeProject.id}`, { token })
         .then(p => onProjectUpdated?.(p))
         .catch(() => {})
     }
-  }, [activeProject?.id, activeSuite?.runStatus, activeSuite?.aiReport, token, onProjectUpdated])
+  }, [activeProject?.id, activeSuite?.id, activeSuite?.runStatus, activeSuite?.aiReport, token, onProjectUpdated])
 
   useEffect(() => {
     if (notice) {
@@ -192,12 +193,12 @@ export default function TestSuiteView({
   )
 
   useEffect(() => {
-    if (stream.activeCaseId) {
+    if (isRunning && stream.activeCaseId) {
       setSelectedCaseId(stream.activeCaseId)
     } else if (allCases.length && !allCases.some(c => c.id === selectedCaseId)) {
       setSelectedCaseId(allCases.find(c => c.status === 'FAILED')?.id || allCases[0].id)
     }
-  }, [stream.activeCaseId, allCases, selectedCaseId])
+  }, [isRunning, stream.activeCaseId, allCases, selectedCaseId])
 
   const selectedCase = useMemo(
     () => allCases.find(c => c.id === selectedCaseId) || allCases[0] || null,
@@ -246,8 +247,8 @@ export default function TestSuiteView({
           body: {
             promptScope,
             caseIds: null,
-            enableLoadProbe,
-            loadProbeLevel,
+            enableLoadProbe: false,
+            loadProbeLevel: 'STANDARD',
           },
         })
       } else {
@@ -259,8 +260,8 @@ export default function TestSuiteView({
             promptScope,
             authorizedTarget: authorized,
             maxCases: 24,
-            enableLoadProbe,
-            loadProbeLevel,
+            enableLoadProbe: false,
+            loadProbeLevel: 'STANDARD',
           },
         })
       }
@@ -298,7 +299,7 @@ export default function TestSuiteView({
         updated = await api(`/projects/${activeProject.id}/runs`, {
           token,
           method: 'POST',
-          body: { promptScope, caseIds: selectedIds, enableLoadProbe, loadProbeLevel },
+          body: { promptScope, caseIds: selectedIds, enableLoadProbe: false, loadProbeLevel: 'STANDARD' },
         })
       } else if (activeSuite) {
         updated = await api(`/suites/${activeSuite.id}/run`, {
@@ -516,7 +517,7 @@ export default function TestSuiteView({
                   required
                   maxLength={2048}
                   readOnly={Boolean(activeProject?.id)}
-                  placeholder="Dán URL website cần kiểm thử (hoặc cấu hình trong Project)"
+                  placeholder="https://example.com"
                   aria-label="URL website cần kiểm thử"
                 />
               </div>
@@ -540,7 +541,7 @@ export default function TestSuiteView({
                   value={promptScope}
                   onChange={e => setPromptScope(e.target.value)}
                   maxLength={4000}
-                  placeholder="Khoanh vùng Use Case (Prompt tùy chọn): ví dụ 'Chỉ kiểm thử đăng nhập sai định dạng và HTTP 400 trên form'"
+                  placeholder="Phạm vi kiểm thử (tùy chọn)…"
                   aria-label="Phạm vi Use Case theo Prompt"
                 />
                 <div className="preset-row">
@@ -550,38 +551,6 @@ export default function TestSuiteView({
                     </button>
                   ))}
                 </div>
-              </div>
-
-              <div className="probe-switch-card">
-                <div className="switch-row">
-                  <span className="switch-label">
-                    <GaugeIcon size={15} />
-                    Đo thông lượng &amp; Dò điểm nghẽn
-                  </span>
-                  <button
-                    type="button"
-                    role="switch"
-                    aria-checked={enableLoadProbe}
-                    aria-label="Đo thông lượng và Dò điểm nghẽn"
-                    className="switch-btn"
-                    onClick={() => setEnableLoadProbe(prev => !prev)}
-                  >
-                    <span className="switch-thumb" />
-                  </button>
-                </div>
-                {enableLoadProbe ? (
-                  <div className="level-pills" role="group" aria-label="Cường độ đo tải">
-                    {[['QUICK', 'Nhanh'], ['STANDARD', 'Tiêu chuẩn'], ['DEEP', 'Chuyên sâu']].map(([val, lbl]) => (
-                      <button key={val} type="button" className={loadProbeLevel === val ? 'active' : ''} onClick={() => setLoadProbeLevel(val)}>
-                        {lbl}
-                      </button>
-                    ))}
-                  </div>
-                ) : (
-                  <small style={{ fontSize: 11.5, color: 'var(--fg-tertiary)' }}>
-                    Bật để tự động tìm ngưỡng req/s an toàn &amp; endpoint nghẽn nhất.
-                  </small>
-                )}
               </div>
             </div>
 
@@ -617,13 +586,9 @@ export default function TestSuiteView({
                 <small>{criticalOrHighCount} mức Nghiêm trọng / Cao</small>
               </div>
               <div className="kpi-tile">
-                <span>Ngưỡng Thông lượng</span>
-                <strong>
-                  {activeSuite.bottleneckReport
-                    ? `${number(activeSuite.bottleneckReport.safeThroughputRps, 1)} rps`
-                    : enableLoadProbe || activeSuite.loadProbeEnabled ? 'Đang chờ đo' : 'Chưa bật'}
-                </strong>
-                <small>{activeSuite.bottleneckReport ? activeSuite.bottleneckReport.primaryBottleneckEndpoint : 'Tự động định vị điểm gãy'}</small>
+                <span>Bị chặn / Lỗi</span>
+                <strong>{activeSuite.blockedCases || 0} / {activeSuite.failedCases || 0}</strong>
+                <small>{activeSuite.passedCases || 0} đạt</small>
               </div>
             </div>
           )}
@@ -653,7 +618,7 @@ export default function TestSuiteView({
                     type="search"
                     value={caseSearch}
                     onChange={e => setCaseSearch(e.target.value)}
-                    placeholder="Tìm ID, tên case hoặc URL…"
+                    placeholder="Tìm test case…"
                     aria-label="Lọc danh sách test case"
                   />
                   <div className="seg-tabs" style={{ width: '100%' }}>
@@ -732,10 +697,6 @@ export default function TestSuiteView({
                       <GitBranchIcon size={13} />
                       Bản đồ
                     </button>
-                    <button type="button" className={centerTab === 'bottleneck' ? 'active' : ''} onClick={() => setCenterTab('bottleneck')}>
-                      <GaugeIcon size={13} />
-                      Thông lượng
-                    </button>
                     <button type="button" className={centerTab === 'report' ? 'active' : ''} onClick={() => setCenterTab('report')}>
                       <SparklesIcon size={13} />
                       Báo cáo AI
@@ -809,15 +770,6 @@ export default function TestSuiteView({
                       suite={activeSuite || { targetUrl }}
                       filteredGroups={filteredGroups}
                       onSelectCase={cid => setSelectedCaseId(cid)}
-                    />
-                  )}
-
-                  {centerTab === 'bottleneck' && (
-                    <BottleneckPanel
-                      report={activeSuite?.bottleneckReport}
-                      liveSamples={stream.liveBottleneckSamples}
-                      running={activeSuite?.runStatus === 'RUNNING_LOAD_PROBE'}
-                      theme={theme}
                     />
                   )}
 

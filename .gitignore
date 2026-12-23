@@ -37,3 +37,4 @@ docker-compose.override.yml
 
 # Generated browser QA artifacts
 output/screenshots/
+benchmark/results/

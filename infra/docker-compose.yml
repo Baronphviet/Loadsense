@@ -6,7 +6,7 @@ services:
       POSTGRES_PASSWORD: ${DATABASE_PASSWORD:-change-me}
       POSTGRES_DB: ${DATABASE_NAME:-loadsense}
     ports:
-      - "127.0.0.1:5432:5432"
+      - "127.0.0.1:${DATABASE_PORT:-5432}:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
     restart: unless-stopped
@@ -17,19 +17,25 @@ services:
       retries: 10
   core-engine:
     build: ../core-engine
+    network_mode: host
     environment:
-      DATABASE_URL: jdbc:postgresql://postgres:5432/${DATABASE_NAME:-loadsense}
+      DATABASE_URL: jdbc:postgresql://127.0.0.1:${DATABASE_PORT:-5432}/${DATABASE_NAME:-loadsense}
       DATABASE_USERNAME: ${DATABASE_USERNAME:-loadsense}
       DATABASE_PASSWORD: ${DATABASE_PASSWORD:-change-me}
       JWT_SECRET: ${JWT_SECRET:-local-development-secret-key-loadsense-12345}
-      ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-http://localhost:3000,http://localhost:5173}
-      ALLOWED_TARGET_HOSTS: ${ALLOWED_TARGET_HOSTS:-localhost,127.0.0.1,core-engine,frontend}
+      ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-http://localhost:3000,http://localhost:5173,https://loadsense.tail72efea.ts.net}
+      ALLOWED_TARGET_HOSTS: ${ALLOWED_TARGET_HOSTS:-localhost,127.0.0.1,host.docker.internal,core-engine,frontend}
       MAX_ACTIVE_EXECUTIONS: ${MAX_ACTIVE_EXECUTIONS:-2}
       DEMO_ENABLED: ${DEMO_ENABLED:-true}
-      AI_SERVICE_URL: ${AI_SERVICE_URL:-http://ai-service:8000}
+      AI_SERVICE_URL: ${AI_SERVICE_URL:-http://127.0.0.1:18000}
       AI_SERVICE_TOKEN: ${AI_SERVICE_TOKEN:-loadsense-local-dev-token}
-    ports:
-      - "127.0.0.1:8080:8080"
+      MEDIA_STORAGE_DIR: /data/project-media
+      GITHUB_CLIENT_ID: ${GITHUB_CLIENT_ID:-}
+      GITHUB_CLIENT_SECRET: ${GITHUB_CLIENT_SECRET:-}
+      GITHUB_APP_SLUG: ${GITHUB_APP_SLUG:-}
+      GITHUB_OAUTH_REDIRECT_URI: ${GITHUB_OAUTH_REDIRECT_URI:-https://loadsense.tail72efea.ts.net/api/integrations/github/callback}
+    volumes:
+      - project_media_data:/data/project-media
     depends_on:
       postgres:
         condition: service_healthy
@@ -37,26 +43,75 @@ services:
         condition: service_started
     restart: unless-stopped
     healthcheck:
-      test: ["CMD-SHELL", "wget -qO- http://localhost:8080/api/health || exit 1"]
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/api/health || exit 1"]
       interval: 10s
       timeout: 5s
       retries: 15
       start_period: 30s
   frontend:
     build: ../frontend
-    ports:
-      - "127.0.0.1:3000:80"
+    network_mode: host
+    environment:
+      NGINX_PORT: 3000
+      CORE_UPSTREAM: 127.0.0.1:8080
     depends_on:
       core-engine:
         condition: service_healthy
     restart: unless-stopped
   ai-service:
     build: ../ai-service
+    network_mode: host
     environment:
+      AI_SERVICE_HOST: 127.0.0.1
+      AI_SERVICE_PORT: ${AI_SERVICE_PORT:-18000}
       AI_SERVICE_TOKEN: ${AI_SERVICE_TOKEN:-loadsense-local-dev-token}
       NVIDIA_API_KEY: ${NVIDIA_API_KEY:-}
       NVIDIA_MODEL: ${NVIDIA_MODEL:-nvidia/nemotron-3-ultra-550b-a55b}
       NVIDIA_BASE_URL: ${NVIDIA_BASE_URL:-https://integrate.api.nvidia.com/v1}
       NVIDIA_TIMEOUT_SECONDS: ${NVIDIA_TIMEOUT_SECONDS:-90}
+      LLM_PROVIDER: ${LLM_PROVIDER:-}
+      LLM_ENABLE_THINKING: ${LLM_ENABLE_THINKING:-}
+      LLM_THINKING_BUDGET: ${LLM_THINKING_BUDGET:-}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      GEMINI_MODEL: ${GEMINI_MODEL:-}
+      GEMINI_PLANNER_MODEL: ${GEMINI_PLANNER_MODEL:-}
+      GEMINI_BASE_URL: ${GEMINI_BASE_URL:-}
+      LLM_API_KEY: ${LLM_API_KEY:-}
+      LLM_MODEL: ${LLM_MODEL:-}
+      LLM_PLANNER_MODEL: ${LLM_PLANNER_MODEL:-}
+      LLM_FAST_MODEL: ${LLM_FAST_MODEL:-}
+      LLM_VISION_MODEL: ${LLM_VISION_MODEL:-}
+      LLM_BASE_URL: ${LLM_BASE_URL:-}
+      LLM_TIMEOUT_SECONDS: ${LLM_TIMEOUT_SECONDS:-}
+  tailscale:
+    image: tailscale/tailscale:latest
+    hostname: ${TS_HOSTNAME:-loadsense}
+    network_mode: host
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        rm -f /tmp/tailscaled.sock
+        tailscaled --tun=userspace-networking --statedir=/var/lib/tailscale --socket=/tmp/tailscaled.sock &
+        TS_PID=$$!
+        for i in $$(seq 1 30); do [ -S /tmp/tailscaled.sock ] && break; sleep 0.5; done
+        if [ -n "$$TS_AUTHKEY" ]; then
+          tailscale --socket=/tmp/tailscaled.sock up --hostname="$$TS_HOSTNAME" --auth-key="$$TS_AUTHKEY"
+        else
+          tailscale --socket=/tmp/tailscaled.sock up --hostname="$$TS_HOSTNAME"
+        fi
+        tailscale --socket=/tmp/tailscaled.sock funnel --bg http://127.0.0.1:3000
+        wait $$TS_PID
+    environment:
+      TS_HOSTNAME: ${TS_HOSTNAME:-loadsense}
+      TS_AUTHKEY: ${TS_AUTHKEY:-}
+    volumes:
+      - tailscale_state:/var/lib/tailscale
+    depends_on:
+      frontend:
+        condition: service_started
+    restart: unless-stopped
 volumes:
   postgres_data:
+  project_media_data:
+  tailscale_state:
