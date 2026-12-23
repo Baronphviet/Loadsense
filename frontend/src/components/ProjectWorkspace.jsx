@@ -1,17 +1,20 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { api, number, statusLabels, suiteRunning } from '../api'
+import { api, date, number, resolveMediaUrl, statusLabels, suiteRunning } from '../api'
 import useSuiteStream from '../useSuiteStream'
 import AgentActionGraph from './AgentActionGraph'
 import AiRunReportPanel from './AiRunReportPanel'
 import BottleneckPanel from './BottleneckPanel'
 import FindingEvidencePanel from './FindingEvidencePanel'
 import ProjectAgentChat from './ProjectAgentChat'
+import ProjectBugTicketsPanel from './ProjectBugTicketsPanel'
 import ProjectDocsPanel, { resolveDocsStage } from './ProjectDocsPanel'
 import {
   AlertTriangleIcon,
   BookOpenIcon,
+  BugIcon,
   CheckCircleIcon,
   CopyIcon,
+  DownloadIcon,
   EditIcon,
   FileTextIcon,
   GaugeIcon,
@@ -24,11 +27,13 @@ import {
   PlayIcon,
   PlusIcon,
   RefreshIcon,
+  SearchIcon,
   ShieldAlertIcon,
   SlidersIcon,
   SparklesIcon,
   StopIcon,
   TerminalIcon,
+  WrenchIcon,
   XCircleIcon,
   XIcon,
 } from './Icons'
@@ -44,11 +49,14 @@ const RESOURCE_TAB_META = {
   sources: { label: 'Sources', Icon: LayersIcon },
   cases: { label: 'Test Cases', Icon: FileTextIcon },
   runs: { label: 'Test Runs', Icon: PlayIcon },
+  bugs: { label: 'Bug Tickets', Icon: BugIcon },
   insights: { label: 'Insights', Icon: GaugeIcon },
+  knowledge: { label: 'Bộ nhớ AI', Icon: BookOpenIcon },
 }
 
 export default function ProjectWorkspace({
   token,
+  username = '',
   theme = 'light',
   project,
   activeTab = 'docs',
@@ -110,6 +118,18 @@ export default function ProjectWorkspace({
   // Form Modal Editor for either 'plan' or 'cases'
   const [editTarget, setEditTarget] = useState(null) // null | 'plan' | 'cases'
   const [editDraft, setEditDraft] = useState([])
+
+  // Milestone 2: Product Memory (Memidex) & Staging-Gated Heal Proposals
+  const [knowledgeItems, setKnowledgeItems] = useState([])
+  const [healProposals, setHealProposals] = useState([])
+  const [newFact, setNewFact] = useState({ kind: 'PRODUCT_FACT', scopePath: '/', title: '', summary: '' })
+
+  // Thesis Milestone 2: Case Investigation & Manual Bug Tickets
+  const [investigatingMode, setInvestigatingMode] = useState(null) // null | 'CAUSE' | 'FIX' | 'TICKET_DRAFT'
+  const [investigationByCaseId, setInvestigationByCaseId] = useState({})
+  const [bugDraft, setBugDraft] = useState(null)
+  const [savingBug, setSavingBug] = useState(false)
+  const [bugTicketsCount, setBugTicketsCount] = useState(0)
 
   const stream = useSuiteStream(initialSuite?.id || null, token, initialSuite)
   const activeSuite = stream.suite || initialSuite
@@ -218,21 +238,21 @@ export default function ProjectWorkspace({
     activeSuite?.updatedAt,
   ])
 
-  // Refresh parent project when live run reaches terminal state
+  // Refresh parent project when live run reaches terminal state (updates caseStats immediately)
   useEffect(() => {
+    const terminalRun = ['COMPLETED', 'FAILED', 'STOPPED'].includes(activeSuite?.runStatus)
     if (
       project?.id
       && activeSuite?.id
-      && activeSuite?.runStatus === 'COMPLETED'
-      && activeSuite?.aiReport
-      && refreshedCompletedRunRef.current !== activeSuite.id
+      && terminalRun
+      && refreshedCompletedRunRef.current !== `${activeSuite.id}:${activeSuite.runStatus}`
     ) {
-      refreshedCompletedRunRef.current = activeSuite.id
+      refreshedCompletedRunRef.current = `${activeSuite.id}:${activeSuite.runStatus}`
       api(`/projects/${project.id}`, { token })
         .then(updated => onProjectUpdated?.(updated))
         .catch(() => {})
     }
-  }, [project?.id, activeSuite?.id, activeSuite?.runStatus, activeSuite?.aiReport, token, onProjectUpdated])
+  }, [project?.id, activeSuite?.id, activeSuite?.runStatus, token, onProjectUpdated])
 
   useEffect(() => {
     if (activeSuite?.runStatus === 'RUNNING_LOAD_PROBE') {
@@ -436,6 +456,176 @@ export default function ProjectWorkspace({
     }
   }
 
+  const loadKnowledge = useCallback(async () => {
+    if (!project?.id || !token) return
+    try {
+      const list = await api(`/projects/${project.id}/knowledge`, { token })
+      setKnowledgeItems(Array.isArray(list) ? list : [])
+    } catch {
+      setKnowledgeItems([])
+    }
+  }, [project?.id, token])
+
+  const loadHealProposals = useCallback(async () => {
+    if (!project?.id || !token) return
+    try {
+      const list = await api(`/projects/${project.id}/heal-proposals?status=PENDING`, { token })
+      setHealProposals(Array.isArray(list) ? list : [])
+    } catch {
+      setHealProposals([])
+    }
+  }, [project?.id, token])
+
+  const loadBugCount = useCallback(async () => {
+    if (!project?.id || !token) return
+    try {
+      const list = await api(`/projects/${project.id}/bugs`, { token })
+      setBugTicketsCount(Array.isArray(list) ? list.length : 0)
+    } catch {
+      setBugTicketsCount(0)
+    }
+  }, [project?.id, token])
+
+  useEffect(() => {
+    void loadBugCount()
+  }, [loadBugCount])
+
+  useEffect(() => {
+    if (activeTab === 'knowledge') void loadKnowledge()
+    if (activeTab === 'runs') void loadHealProposals()
+  }, [activeTab, loadKnowledge, loadHealProposals, activeSuite?.runStatus])
+
+  async function handleAddKnowledge(e) {
+    e.preventDefault()
+    if (!newFact.title.trim()) return
+    setBusy(true)
+    setError('')
+    try {
+      await api(`/projects/${project.id}/knowledge`, {
+        token,
+        method: 'POST',
+        body: {
+          kind: newFact.kind,
+          scopePath: newFact.scopePath || '/',
+          title: newFact.title.trim(),
+          content: newFact.summary.trim() ? { summary: newFact.summary.trim() } : {},
+          status: 'ACTIVE',
+        },
+      })
+      setNewFact({ kind: 'PRODUCT_FACT', scopePath: '/', title: '', summary: '' })
+      await loadKnowledge()
+      setNotice('Đã lưu tri thức sản phẩm mới vào Bộ nhớ AI.')
+    } catch (err) {
+      setError(err.message)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function handleKnowledgeStatus(itemId, status) {
+    setBusy(true)
+    try {
+      await api(`/projects/${project.id}/knowledge/${itemId}`, {
+        token,
+        method: 'PATCH',
+        body: { status },
+      })
+      await loadKnowledge()
+    } catch (err) {
+      setError(err.message)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function handleDeleteKnowledge(itemId) {
+    setBusy(true)
+    try {
+      await api(`/projects/${project.id}/knowledge/${itemId}`, { token, method: 'DELETE' })
+      await loadKnowledge()
+    } catch (err) {
+      setError(err.message)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function handleResolveHeal(proposalId, decision) {
+    setBusy(true)
+    setError('')
+    try {
+      await api(`/projects/${project.id}/heal-proposals/${proposalId}/${decision}`, {
+        token,
+        method: 'POST',
+      })
+      await loadHealProposals()
+      if (decision === 'approve') {
+        await refreshProject()
+        setNotice('Đã chấp nhận Heal Proposal — cập nhật Test Case và Locator Cache.')
+      } else {
+        setNotice('Đã từ chối Heal Proposal.')
+      }
+    } catch (err) {
+      setError(err.message)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function handleGateRunDraft() {
+    if (isRunning || checkedPlanIds.size === 0) return
+    setBusy(true)
+    setError('')
+    try {
+      const started = await api(`/projects/${project.id}/runs`, {
+        token,
+        method: 'POST',
+        body: {
+          caseIds: Array.from(checkedPlanIds),
+          enableLoadProbe: false,
+          loadProbeLevel: 'STANDARD',
+          gateRun: true,
+        },
+      })
+      setSelectedRunId(started.id)
+      setInitialSuite(started)
+      setRunSubTab('replay')
+      focusRightTab('runs')
+      setNotice('Đang chạy thử nháp (Gate Run) — không tính vào lịch sử pass-rate.')
+    } catch (err) {
+      setError(err.message)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function handleExportJunit() {
+    if (!activeSuite?.id) return
+    try {
+      const xml = await api(`/suites/${activeSuite.id}/junit`, { token, raw: true })
+      const blob = new Blob([xml], { type: 'application/xml;charset=utf-8;' })
+      const url = URL.createObjectURL(blob)
+      const a = document.createElement('a')
+      a.href = url
+      a.download = `loadsense-junit-${activeSuite.id.slice(0, 8)}.xml`
+      a.click()
+      URL.revokeObjectURL(url)
+    } catch (err) {
+      setError(err.message)
+    }
+  }
+
+  const latestGateReport = useMemo(() => {
+    const msgs = project?.messages || []
+    for (let i = msgs.length - 1; i >= 0; i--) {
+      const gr = msgs[i]?.cardPayload?.gateReport || msgs[i]?.cardPayload?.diff?.gateReport
+      if (msgs[i]?.cardType === 'PLAN_DIFF' && gr) {
+        return gr
+      }
+    }
+    return null
+  }, [project?.messages])
+
   async function runCommittedTests(caseIds = null) {
     if (isRunning) return
     setBusy(true)
@@ -493,6 +683,72 @@ export default function ProjectWorkspace({
       setError(err.message)
     } finally {
       setAiExplaining(false)
+    }
+  }
+
+  async function investigateCase(tc, mode) {
+    if (!activeSuite?.id || !tc?.id) return
+    setInvestigatingMode(mode)
+    setError('')
+    try {
+      const res = await api(`/suites/${activeSuite.id}/cases/${tc.id}/investigate`, {
+        token,
+        method: 'POST',
+        body: { mode },
+      })
+      setInvestigationByCaseId(prev => ({
+        ...prev,
+        [tc.id]: { ...(prev[tc.id] || {}), ...res },
+      }))
+      setRightInspectorTab('code')
+      if (mode === 'TICKET_DRAFT') {
+        const d = res.ticketDraft || {}
+        setBugDraft({
+          suiteId: activeSuite.id,
+          caseId: d.caseId || tc.id,
+          caseName: d.caseName || tc.name || '',
+          title: d.title || `[${tc.id}] ${tc.name}`,
+          severity: d.severity || 'HIGH',
+          environmentName: project?.environmentType || 'default',
+          targetUrl: d.targetUrl || tc.targetUrl || project?.baseUrl || '',
+          rootCause: d.rootCause || res.rootCause || '',
+          proposedFix: d.proposedFix || res.proposedFix || '',
+          fixPrompt: d.fixPrompt || res.fixPrompt || '',
+          stepsToReproduce: Array.isArray(d.stepsToReproduce) ? d.stepsToReproduce : [],
+          expectedResult: d.expectedResult || tc.description || '',
+          actualResult: d.actualResult || tc.failureSummary || '',
+          evidenceFrames: Array.isArray(d.evidenceFrames) ? d.evidenceFrames : [],
+          fingerprint: d.fingerprint || '',
+        })
+      } else {
+        setNotice(mode === 'CAUSE' ? `Đã tìm nguyên nhân gốc cho ${tc.id}.` : `Đã đề xuất hướng khắc phục cho ${tc.id}.`)
+        void loadRunDetail(activeSuite.id)
+      }
+    } catch (err) {
+      setError(err.message)
+    } finally {
+      setInvestigatingMode(null)
+    }
+  }
+
+  async function saveBugTicket(e) {
+    e?.preventDefault()
+    if (!bugDraft || !project?.id) return
+    setSavingBug(true)
+    setError('')
+    try {
+      const saved = await api(`/projects/${project.id}/bugs`, {
+        token,
+        method: 'POST',
+        body: bugDraft,
+      })
+      setBugDraft(null)
+      await loadBugCount()
+      setNotice(`Đã lưu ${saved.ticketCode} vào mục Bug Tickets của dự án ${project.name}.`)
+    } catch (err) {
+      setError(err.message)
+    } finally {
+      setSavingBug(false)
     }
   }
 
@@ -625,6 +881,7 @@ export default function ProjectWorkspace({
           <ProjectAgentChat
             project={project}
             token={token}
+            username={username}
             latestRun={activeSuite}
             activeRun={activeSuite}
             isRunning={isRunning}
@@ -1038,6 +1295,14 @@ export default function ProjectWorkspace({
                             </button>
                             <button
                               type="button"
+                              className="btn btn-sm"
+                              disabled={busy || isRunning || checkedPlanIds.size === 0}
+                              onClick={() => void handleGateRunDraft()}
+                            >
+                              Chạy thử nháp (Gate)
+                            </button>
+                            <button
+                              type="button"
                               className="btn btn-primary btn-sm"
                               disabled={busy || checkedPlanIds.size === 0}
                               onClick={() => void handleApplyPlan({ runImmediately: true, enableLoadProbe: planEnableProbe, loadProbeLevel: planProbeLevel })}
@@ -1052,6 +1317,30 @@ export default function ProjectWorkspace({
 
                     {proposedGroups.length > 0 ? (
                       <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+                        {latestGateReport && (
+                          <div className="agent-card" style={{ padding: '10px 14px', display: 'flex', flexDirection: 'column', gap: 6 }}>
+                            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center' }}>
+                              <strong style={{ fontSize: 12.5 }}>Authoring Keep-Gates:</strong>
+                              <span className={`status-pill ${latestGateReport.passed ? 'passed' : 'failed'}`}>
+                                Điểm {latestGateReport.score ?? 0}/100
+                              </span>
+                              <span className="mono-badge">
+                                Stated Values: {latestGateReport.gates?.statedValues?.passed ? 'OK' : 'Thiếu'}
+                              </span>
+                              <span className="mono-badge">
+                                Assertions: {latestGateReport.gates?.assertionStrength?.strongCount || 0} mạnh / {latestGateReport.gates?.assertionStrength?.weakCount || 0} yếu
+                              </span>
+                              {(latestGateReport.dedupRemoved || 0) > 0 && (
+                                <span className="mono-badge subtle">Khử trùng: {latestGateReport.dedupRemoved}</span>
+                              )}
+                            </div>
+                            {latestGateReport.warnings?.length > 0 && (
+                              <ul className="repro-list" style={{ margin: 0, fontSize: 12, color: 'var(--fg-secondary)' }}>
+                                {latestGateReport.warnings.slice(0, 4).map((w, i) => <li key={i}>{w}</li>)}
+                              </ul>
+                            )}
+                          </div>
+                        )}
                         <div className="probe-bar-inline">
                           <label className="check-inline" style={{ fontSize: 12.5 }}>
                             <input type="checkbox" checked={planEnableProbe} onChange={e => setPlanEnableProbe(e.target.checked)} />
@@ -1074,7 +1363,7 @@ export default function ProjectWorkspace({
                           <div key={g.slug} className="agent-card">
                             <div className="agent-card-head">
                               <strong style={{ fontSize: 13.5 }}>{g.useCase}</strong>
-                              <span className="mono-badge">{g.testCases?.length || 0} cases</span>
+                              <span className="mono-badge">{g.testCases?.length || 0} case{(g.testCases?.length || 0) === 1 ? '' : 's'}</span>
                             </div>
                             {(g.testCases || []).map(tc => {
                               const checked = checkedPlanIds.has(tc.id)
@@ -1131,7 +1420,7 @@ export default function ProjectWorkspace({
                           <div key={g.slug} className="agent-card">
                             <div className="agent-card-head">
                               <strong style={{ fontSize: 13.5 }}>{g.useCase}</strong>
-                              <span className="mono-badge">{g.testCases?.length || 0} cases</span>
+                              <span className="mono-badge">{g.testCases?.length || 0} case{(g.testCases?.length || 0) === 1 ? '' : 's'}</span>
                             </div>
                             {(g.testCases || []).map(tc => (
                               <details key={tc.id} className="plan-live-accordion">
@@ -1332,7 +1621,7 @@ export default function ProjectWorkspace({
                             style={{ maxWidth: 320 }}
                           />
                           <div className="seg-tabs">
-                            {[['ALL', 'Tất cả'], ['FAILED', 'Lỗi gần nhất'], ['PASSED', 'Đạt']].map(([k, lbl]) => (
+                            {[['ALL', 'Tất cả'], ['FAILED', 'Lỗi gần nhất'], ['BLOCKED', 'Bị chặn'], ['PASSED', 'Đạt']].map(([k, lbl]) => (
                               <button key={k} type="button" className={caseStatusFilter === k ? 'active' : ''} onClick={() => setCaseStatusFilter(k)}>
                                 {lbl}
                               </button>
@@ -1344,7 +1633,7 @@ export default function ProjectWorkspace({
                           <div key={g.slug} className="agent-card">
                             <div className="agent-card-head">
                               <strong style={{ fontSize: 13.5 }}>{g.useCase}</strong>
-                              <span className="mono-badge">{g.testCases.length} cases</span>
+                              <span className="mono-badge">{g.testCases.length} case{g.testCases.length === 1 ? '' : 's'}</span>
                             </div>
                             {g.testCases.map(tc => {
                               const live = latestCaseStatusById[tc.id]
@@ -1416,7 +1705,7 @@ export default function ProjectWorkspace({
                           >
                             {runs.map(s => (
                               <option key={s.id} value={s.id}>
-                                {s.name} · {s.passedCases}/{s.totalCases} đạt ({statusLabels[s.runStatus] || s.runStatus})
+                                {s.isGateRun ? '[Gate] ' : ''}{s.name} · {s.passedCases}/{s.totalCases} đạt ({statusLabels[s.runStatus] || s.runStatus}) · {date(s.lastRunAt || s.updatedAt)}
                               </option>
                             ))}
                           </select>
@@ -1428,9 +1717,20 @@ export default function ProjectWorkspace({
                             {statusLabels[activeSuite.runStatus] || activeSuite.runStatus}
                           </span>
                         )}
+                        {activeSuite?.isGateRun && (
+                          <span className="mono-badge">Gate Run (Nháp)</span>
+                        )}
+                        {(activeSuite?.blockedCases || 0) > 0 && (
+                          <span className="status-pill blocked">{activeSuite.blockedCases} bị chặn</span>
+                        )}
                       </div>
 
                       <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                        {!isRunning && activeSuite && (
+                          <button type="button" className="btn btn-sm" onClick={() => void handleExportJunit()}>
+                            <DownloadIcon size={13} /> JUnit XML
+                          </button>
+                        )}
                         {isRunning && (
                           <button type="button" className="btn btn-sm btn-danger" disabled={busy} onClick={() => void stopRun()}>
                             <StopIcon size={13} /> Dừng
@@ -1462,6 +1762,34 @@ export default function ProjectWorkspace({
                       </div>
                     </div>
                   </div>
+
+                  {healProposals.length > 0 && (
+                    <section className="surface-card" style={{ padding: '12px 16px', display: 'flex', flexDirection: 'column', gap: 8 }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                        <strong style={{ fontSize: 13 }}>Đề xuất Self-Healing chờ duyệt ({healProposals.length})</strong>
+                        <span className="mono-badge">STAGING-GATED</span>
+                      </div>
+                      {healProposals.map(hp => (
+                        <div key={hp.id} style={{ display: 'flex', justifyContent: 'space-between', gap: 10, alignItems: 'center', flexWrap: 'wrap', border: '1px solid var(--border-hairline)', borderRadius: 6, padding: '8px 10px' }}>
+                          <div style={{ fontSize: 12.5 }}>
+                            <strong>{hp.caseId} · Bước {hp.stepNumber}</strong>{' '}
+                            <span className="mono-badge subtle">{Math.round((hp.confidence || 0) * 100)}%</span>
+                            <div style={{ color: 'var(--fg-secondary)', marginTop: 2 }}>
+                              <code>{hp.oldStep?.selector || '—'}</code> → <code>{hp.proposedStep?.selector || hp.proposedStep?.descriptor?.name || 'ARIA ref'}</code> · {hp.reason}
+                            </div>
+                          </div>
+                          <div style={{ display: 'flex', gap: 6 }}>
+                            <button type="button" className="btn btn-primary btn-sm" disabled={busy} onClick={() => void handleResolveHeal(hp.id, 'approve')}>
+                              Chấp nhận
+                            </button>
+                            <button type="button" className="btn btn-sm" disabled={busy} onClick={() => void handleResolveHeal(hp.id, 'reject')}>
+                              Từ chối
+                            </button>
+                          </div>
+                        </div>
+                      ))}
+                    </section>
+                  )}
 
                   {activeSuite ? (
                     <>
@@ -1519,7 +1847,7 @@ export default function ProjectWorkspace({
                                 </div>
                                 <div className="browser-viewport">
                                   {activeScreenshot ? (
-                                    <img src={activeScreenshot} alt={`Trình duyệt tại ${activeBrowserUrl}`} />
+                                    <img src={resolveMediaUrl(activeScreenshot, token)} alt={`Trình duyệt tại ${activeBrowserUrl}`} />
                                   ) : (
                                     <div className="empty-box" style={{ border: 0 }}>
                                       <GlobeIcon size={24} />
@@ -1548,7 +1876,7 @@ export default function ProjectWorkspace({
                                   <ShieldAlertIcon size={13} /> Bằng chứng ({runFindings.length})
                                 </button>
                                 <button type="button" className={rightInspectorTab === 'code' ? 'active' : ''} onClick={() => setRightInspectorTab('code')}>
-                                  <TerminalIcon size={13} /> Chi tiết &amp; Mã
+                                  <TerminalIcon size={13} /> Điều tra &amp; Mã
                                 </button>
                               </div>
                             </div>
@@ -1566,19 +1894,89 @@ export default function ProjectWorkspace({
                                     </div>
                                     <small style={{ color: 'var(--fg-secondary)' }}>{selectedRunCase.description}</small>
                                     {selectedRunCase.failureSummary && <div className="alert-bar error" style={{ padding: '6px 10px' }}>{selectedRunCase.failureSummary}</div>}
-                                    {(selectedRunCase.status === 'FAILED' || selectedRunCase.failureSummary) && (
-                                      <button type="button" className="btn btn-sm" disabled={aiExplaining} onClick={() => void explainCaseAi(selectedRunCase.id)}>
-                                        <SparklesIcon size={13} />
-                                        {aiExplaining ? 'Đang phân tích…' : 'Giải thích lỗi bằng AI'}
+
+                                    <div className="investigate-toolbar">
+                                      <button
+                                        type="button"
+                                        className="btn btn-sm"
+                                        disabled={Boolean(investigatingMode)}
+                                        onClick={() => void investigateCase(selectedRunCase, 'CAUSE')}
+                                      >
+                                        <SearchIcon size={12} />
+                                        {investigatingMode === 'CAUSE' ? 'Đang tìm…' : 'Find the Cause'}
                                       </button>
-                                    )}
-                                    {selectedRunCase.diagnosis && (
-                                      <div style={{ fontSize: 12.5, borderTop: '1px solid var(--border-hairline)', paddingTop: 6 }}>
-                                        <p><strong>{selectedRunCase.status === 'FAILED' ? 'Nguyên nhân:' : 'Đánh giá:'}</strong> {selectedRunCase.diagnosis.cause}</p>
-                                        {selectedRunCase.diagnosis.fix && (
-                                          <p style={{ marginTop: 4 }}><strong>{selectedRunCase.status === 'FAILED' ? 'Đề xuất sửa:' : 'Ghi chú:'}</strong> {selectedRunCase.diagnosis.fix}</p>
-                                        )}
-                                      </div>
+                                      <button
+                                        type="button"
+                                        className="btn btn-sm"
+                                        disabled={Boolean(investigatingMode)}
+                                        onClick={() => void investigateCase(selectedRunCase, 'FIX')}
+                                      >
+                                        <WrenchIcon size={12} />
+                                        {investigatingMode === 'FIX' ? 'Đang đề xuất…' : 'Find a Fix'}
+                                      </button>
+                                      {(selectedRunCase.status === 'FAILED' || selectedRunCase.status === 'BLOCKED') && (
+                                        <button
+                                          type="button"
+                                          className="btn btn-sm btn-primary"
+                                          disabled={Boolean(investigatingMode)}
+                                          onClick={() => void investigateCase(selectedRunCase, 'TICKET_DRAFT')}
+                                        >
+                                          <BugIcon size={12} />
+                                          {investigatingMode === 'TICKET_DRAFT' ? 'Đang tạo bản nháp…' : 'Ticket Bug'}
+                                        </button>
+                                      )}
+                                      {bugTicketsCount > 0 && (
+                                        <button type="button" className="btn btn-sm" onClick={() => focusRightTab('bugs')}>
+                                          Kho Bug ({bugTicketsCount})
+                                        </button>
+                                      )}
+                                    </div>
+
+                                    {(() => {
+                                      const inv = investigationByCaseId[selectedRunCase.id]
+                                      const causeText = inv?.rootCause || selectedRunCase.diagnosis?.cause
+                                      const fixText = inv?.proposedFix || selectedRunCase.diagnosis?.fix
+                                      const promptText = inv?.fixPrompt || selectedRunCase.diagnosis?.fixPrompt
+                                      if (!inv && !causeText && !fixText) return null
+                                      return (
+                                        <div style={{ display: 'flex', flexDirection: 'column', gap: 8, borderTop: '1px solid var(--border-hairline)', paddingTop: 8 }}>
+                                          {inv?.causeCategory && (
+                                            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+                                              <span className="mono-badge">{inv.causeCategory}</span>
+                                              {inv.confidence != null && <span className="mono-badge subtle">tin cậy {Math.round(inv.confidence * 100)}%</span>}
+                                            </div>
+                                          )}
+                                          {causeText && (
+                                            <div className="investigate-result-box">
+                                              <strong>Nguyên nhân gốc (Find the Cause)</strong>
+                                              <p style={{ whiteSpace: 'pre-wrap' }}>{causeText}</p>
+                                              {inv?.evidencePoints?.length > 0 && (
+                                                <ul style={{ margin: '6px 0 0 16px', fontSize: 11.5, color: 'var(--fg-secondary)' }}>
+                                                  {inv.evidencePoints.map((pt, idx) => <li key={idx}>{pt}</li>)}
+                                                </ul>
+                                              )}
+                                            </div>
+                                          )}
+                                          {fixText && (
+                                            <div className="investigate-result-box">
+                                              <strong>Hướng khắc phục (Find a Fix)</strong>
+                                              <p style={{ whiteSpace: 'pre-wrap' }}>{fixText}</p>
+                                            </div>
+                                          )}
+                                          {promptText && (
+                                            <button type="button" className="btn btn-sm" style={{ alignSelf: 'flex-start' }} onClick={() => copyText(promptText, 'Đã sao chép Fix Prompt')}>
+                                              <CopyIcon size={12} /> Sao chép Fix Prompt
+                                            </button>
+                                          )}
+                                        </div>
+                                      )
+                                    })()}
+
+                                    {(selectedRunCase.status === 'FAILED' || selectedRunCase.failureSummary) && (
+                                      <button type="button" className="btn btn-sm" style={{ alignSelf: 'flex-start' }} disabled={aiExplaining} onClick={() => void explainCaseAi(selectedRunCase.id)}>
+                                        <SparklesIcon size={13} />
+                                        {aiExplaining ? 'Đang phân tích…' : 'Giải thích sâu bằng AI'}
+                                      </button>
                                     )}
                                   </div>
                                   {selectedRunCase.playwrightCode && (
@@ -1614,6 +2012,99 @@ export default function ProjectWorkspace({
                       <p>Áp dụng kế hoạch hoặc bấm <strong>Chạy Suite</strong> từ Test Cases để bắt đầu kiểm thử tự hành.</p>
                     </section>
                   )}
+                </div>
+              )}
+
+              {/* CLOSABLE RESOURCE TAB: PROJECT BUG TICKETS */}
+              {activeTab === 'bugs' && (
+                <ProjectBugTicketsPanel
+                  project={project}
+                  token={token}
+                  onTicketsCountChange={setBugTicketsCount}
+                  onCopyText={copyText}
+                  onOpenRunCase={(suiteId, caseId) => {
+                    setSelectedRunId(suiteId)
+                    setSelectedCaseId(caseId)
+                    setRunSubTab('replay')
+                    setRightInspectorTab('code')
+                    focusRightTab('runs')
+                  }}
+                />
+              )}
+
+              {/* CLOSABLE RESOURCE TAB: PRODUCT MEMORY (LOADSENSE MEMIDEX) */}
+              {activeTab === 'knowledge' && (
+                <div className="tab-panel-stack">
+                  <section className="surface-card" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+                    <div className="card-head" style={{ marginBottom: 0 }}>
+                      <div>
+                        <h3>Bộ nhớ Tri thức Sản phẩm (LoadSense Memidex)</h3>
+                        <p>Lưu giữ Product Facts, Locator đã xác minh và Quy tắc nghiệp vụ giúp AI Agent càng chạy càng chính xác.</p>
+                      </div>
+                      <button type="button" className="btn btn-sm" onClick={() => void loadKnowledge()}>
+                        <RefreshIcon size={13} /> Làm mới
+                      </button>
+                    </div>
+                    <form onSubmit={e => void handleAddKnowledge(e)} style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                      <div style={{ display: 'grid', gridTemplateColumns: '160px 150px 1fr', gap: 8, alignItems: 'center' }}>
+                        <select value={newFact.kind} onChange={e => setNewFact(p => ({ ...p, kind: e.target.value }))}>
+                          <option value="PRODUCT_FACT">PRODUCT_FACT</option>
+                          <option value="PROCEDURE">PROCEDURE</option>
+                          <option value="AUTH_PATTERN">AUTH_PATTERN</option>
+                          <option value="OVERLAY_RULE">OVERLAY_RULE</option>
+                          <option value="BUSINESS_RULE">BUSINESS_RULE</option>
+                        </select>
+                        <input type="text" placeholder="/route" value={newFact.scopePath} onChange={e => setNewFact(p => ({ ...p, scopePath: e.target.value }))} />
+                        <input type="text" placeholder="Tiêu đề tri thức" value={newFact.title} onChange={e => setNewFact(p => ({ ...p, title: e.target.value }))} />
+                      </div>
+                      <div style={{ display: 'grid', gridTemplateColumns: '1fr auto', gap: 8, alignItems: 'center' }}>
+                        <input type="text" placeholder="Mô tả ngắn (tùy chọn)" value={newFact.summary} onChange={e => setNewFact(p => ({ ...p, summary: e.target.value }))} />
+                        <button type="submit" className="btn btn-primary btn-sm" disabled={busy || !newFact.title.trim()}>Thêm</button>
+                      </div>
+                    </form>
+                    {knowledgeItems.length === 0 ? (
+                      <div className="empty-box">
+                        <BookOpenIcon size={20} />
+                        <strong>Chưa có mục tri thức nào</strong>
+                        <p>Sau mỗi phiên chạy không phải Gate Run, AI Agent sẽ tự động trích xuất ứng viên tri thức từ bằng chứng thực tế.</p>
+                      </div>
+                    ) : (
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                        {knowledgeItems.map(item => (
+                          <div key={item.id} style={{ border: '1px solid var(--border-hairline)', borderRadius: 6, padding: '10px 12px', display: 'flex', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap', alignItems: 'center' }}>
+                            <div style={{ fontSize: 12.5 }}>
+                              <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap', marginBottom: 4 }}>
+                                <span className={`status-pill ${item.status === 'ACTIVE' ? 'passed' : 'failed'}`}>{item.status}</span>
+                                <span className="mono-badge">{item.kind}</span>
+                                <code className="mono-badge subtle">{item.scopePath}</code>
+                                <span className="mono-badge subtle">trust {Math.round((item.trustScore || 0) * 100)}%</span>
+                                <span className="mono-badge subtle">xác minh ×{item.verifiedCount || 1}</span>
+                              </div>
+                              <strong>{item.title}</strong>
+                              {item.content?.summary && (
+                                <p style={{ color: 'var(--fg-secondary)', marginTop: 2 }}>{item.content.summary}</p>
+                              )}
+                            </div>
+                            <div style={{ display: 'flex', gap: 6 }}>
+                              {item.status !== 'ACTIVE' && (
+                                <button type="button" className="btn btn-sm" disabled={busy} onClick={() => void handleKnowledgeStatus(item.id, 'ACTIVE')}>
+                                  Kích hoạt
+                                </button>
+                              )}
+                              {item.status !== 'RETIRED' && (
+                                <button type="button" className="btn btn-sm" disabled={busy} onClick={() => void handleKnowledgeStatus(item.id, 'RETIRED')}>
+                                  Loại bỏ
+                                </button>
+                              )}
+                              <button type="button" className="btn btn-sm btn-danger" disabled={busy} onClick={() => void handleDeleteKnowledge(item.id)}>
+                                Xóa
+                              </button>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </section>
                 </div>
               )}
 
@@ -1683,6 +2174,67 @@ export default function ProjectWorkspace({
           </section>
         )}
       </div>
+
+      {/* Manual Ticket Bug Modal */}
+      {bugDraft && (
+        <div className="modal-backdrop" onClick={() => setBugDraft(null)}>
+          <form className="modal-card modal-wide" role="dialog" aria-modal="true" aria-label="Tạo Bug Ticket" onClick={e => e.stopPropagation()} onSubmit={e => void saveBugTicket(e)}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <h2 style={{ fontSize: 17, display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+                <BugIcon size={17} /> Lưu Bug Ticket vào Dự án {project.name}
+              </h2>
+              <button type="button" className="btn btn-sm" onClick={() => setBugDraft(null)}>Đóng</button>
+            </div>
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 160px', gap: 10 }}>
+              <label className="field-label">
+                Tiêu đề Bug Ticket
+                <input required maxLength={240} value={bugDraft.title} onChange={e => setBugDraft(p => ({ ...p, title: e.target.value }))} />
+              </label>
+              <label className="field-label">
+                Mức độ nghiêm trọng
+                <select value={bugDraft.severity} onChange={e => setBugDraft(p => ({ ...p, severity: e.target.value }))}>
+                  <option value="CRITICAL">CRITICAL</option>
+                  <option value="HIGH">HIGH</option>
+                  <option value="MEDIUM">MEDIUM</option>
+                  <option value="LOW">LOW</option>
+                </select>
+              </label>
+            </div>
+            <div className="bug-detail-grid">
+              <label className="field-label">
+                Nguyên nhân gốc (Find the Cause)
+                <textarea rows={4} value={bugDraft.rootCause} onChange={e => setBugDraft(p => ({ ...p, rootCause: e.target.value }))} />
+              </label>
+              <label className="field-label">
+                Hướng khắc phục (Find a Fix)
+                <textarea rows={4} value={bugDraft.proposedFix} onChange={e => setBugDraft(p => ({ ...p, proposedFix: e.target.value }))} />
+              </label>
+            </div>
+            <label className="field-label">
+              Fix Prompt (dành cho Developer / AI Coding Agent)
+              <textarea rows={3} value={bugDraft.fixPrompt} onChange={e => setBugDraft(p => ({ ...p, fixPrompt: e.target.value }))} />
+            </label>
+            {bugDraft.evidenceFrames?.length > 0 && (
+              <div>
+                <span className="block-label" style={{ marginBottom: 6 }}>Ảnh bằng chứng đính kèm ({bugDraft.evidenceFrames.length})</span>
+                <div className="evidence-thumb-strip">
+                  {bugDraft.evidenceFrames.map((src, idx) => (
+                    <div key={idx} className="evidence-thumb-btn" style={{ cursor: 'default' }}>
+                      <img src={resolveMediaUrl(src, token)} alt={`Frame #${idx + 1}`} />
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+              <button type="button" className="btn" onClick={() => setBugDraft(null)}>Hủy</button>
+              <button type="submit" className="btn btn-primary" disabled={savingBug || !bugDraft.title.trim()}>
+                {savingBug ? 'Đang lưu…' : 'Lưu vào Bug Tickets'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
 
       {/* Shared Plan / Cases Modal Form Editor */}
       {editTarget && (

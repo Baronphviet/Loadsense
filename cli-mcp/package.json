@@ -1,0 +1,16 @@
+{
+  "name": "@loadsense/cli",
+  "version": "0.1.0",
+  "description": "Headless CLI and MCP Server for LoadSense AI Agent QA",
+  "type": "module",
+  "bin": {
+    "loadsense": "./src/cli.mjs"
+  },
+  "scripts": {
+    "test": "node --test tests/*.test.mjs",
+    "mcp": "node ./src/cli.mjs mcp"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

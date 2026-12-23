@@ -397,3 +397,36 @@ export function ArrowLeftIcon({ size = 15 }) {
     </Svg>
   )
 }
+
+export function BugIcon({ size = 15 }) {
+  return (
+    <Svg size={size}>
+      <rect x="8" y="6" width="8" height="14" rx="4" />
+      <path d="m19 7-3 2" />
+      <path d="m5 7 3 2" />
+      <path d="m19 19-3-2" />
+      <path d="m5 19 3-2" />
+      <path d="M20 13h-4" />
+      <path d="M4 13h4" />
+      <path d="m10 4 1 2" />
+      <path d="m14 4-1 2" />
+    </Svg>
+  )
+}
+
+export function ClockIcon({ size = 14 }) {
+  return (
+    <Svg size={size}>
+      <circle cx="12" cy="12" r="10" />
+      <polyline points="12 6 12 12 16 14" />
+    </Svg>
+  )
+}
+
+export function WrenchIcon({ size = 14 }) {
+  return (
+    <Svg size={size}>
+      <path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z" />
+    </Svg>
+  )
+}

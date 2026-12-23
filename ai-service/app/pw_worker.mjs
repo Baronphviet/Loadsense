@@ -52,6 +52,404 @@ function withTimeout(promise, ms, fallback = undefined) {
   ])
 }
 
+// Double-rAF + short DOM quiet check (inspired by vostride/agent-qa packages/web/src/page/settle.ts)
+async function settleFrames(page, maxWaitMs = 900) {
+  const bound = Math.max(150, Math.min(2500, Number(maxWaitMs || 900)))
+  await withTimeout(
+    page.evaluate(timeoutMs => new Promise(resolve => {
+      const done = () => resolve('settled')
+      const hardTimer = setTimeout(done, timeoutMs)
+      let quietTimer = null
+      let observer = null
+      const finish = () => {
+        clearTimeout(hardTimer)
+        if (quietTimer) clearTimeout(quietTimer)
+        if (observer) observer.disconnect()
+        requestAnimationFrame(() => requestAnimationFrame(done))
+      }
+      if (typeof MutationObserver === 'function' && document.body) {
+        quietTimer = setTimeout(finish, 120)
+        observer = new MutationObserver(() => {
+          if (quietTimer) clearTimeout(quietTimer)
+          quietTimer = setTimeout(finish, 120)
+        })
+        observer.observe(document.body, { childList: true, subtree: true, attributes: true })
+      } else {
+        requestAnimationFrame(() => requestAnimationFrame(() => {
+          clearTimeout(hardTimer)
+          done()
+        }))
+      }
+    }), bound).catch(() => 'timeout'),
+    bound + 250,
+    'timeout',
+  )
+}
+
+// Fill-verify separator tolerance & verifier (exact port of vostride/agent-qa compound/fill-verify.ts)
+const FILL_SEPARATORS = new Set([' ', '\u00a0', '\u202f', '\u2009', '-', '(', ')', '[', ']', '{', '}', '.', '/'])
+const FILL_SPACES = new Set([' ', '\u00a0', '\u202f', '\u2009'])
+
+function insertedSeparatorsOnly(expected, actual) {
+  const typed = Array.from(String(expected ?? ''))
+  const read = Array.from(String(actual ?? ''))
+  const inserted = new Array(read.length).fill(false)
+  let ti = 0
+  for (let ri = 0; ri < read.length; ri++) {
+    if (ti < typed.length && read[ri] === typed[ti]) {
+      ti++
+    } else if (FILL_SEPARATORS.has(read[ri])) {
+      inserted[ri] = true
+    } else {
+      return false
+    }
+  }
+  if (ti !== typed.length) return false
+  // An inserted space must stand alone (not widen or merge an existing whitespace run)
+  for (let ri = 0; ri < read.length; ri++) {
+    if (!inserted[ri] || !FILL_SPACES.has(read[ri])) continue
+    if (ri > 0 && FILL_SPACES.has(read[ri - 1])) return false
+    if (ri + 1 < read.length && FILL_SPACES.has(read[ri + 1])) return false
+  }
+  return true
+}
+
+function compareFillValues(expected, actual, secure = false) {
+  const exp = String(expected ?? '')
+  if (secure) {
+    if (actual === undefined || actual === null) {
+      return { ok: true, verdict: 'unverified_secure', meta: { expected: `<len:${exp.length}>`, actual: '<unread>' } }
+    }
+    const actStr = String(actual)
+    if (actStr.length > 0 || exp === '') {
+      return { ok: true, verdict: 'unverified_secure', meta: { expected: `<len:${exp.length}>`, actual: `<len:${actStr.length}>` } }
+    }
+    return { ok: false, verdict: 'mismatch', meta: { expected: `<len:${exp.length}>`, actual: '<len:0>' } }
+  }
+  if (actual === undefined || actual === null) {
+    return { ok: true, verdict: 'unverified', meta: { expected: exp, actual: '' } }
+  }
+  const actStr = String(actual)
+  if (actStr === exp) return { ok: true, verdict: 'exact', meta: { expected: exp, actual: actStr } }
+  if (exp !== '' && insertedSeparatorsOnly(exp, actStr)) {
+    return { ok: true, verdict: 'normalized', meta: { expected: exp, actual: actStr } }
+  }
+  return { ok: false, verdict: 'mismatch', meta: { expected: exp, actual: actStr } }
+}
+
+async function readBackFieldValue(loc) {
+  try {
+    return await loc.inputValue({ timeout: 1500 })
+  } catch {
+    try {
+      const ce = await loc.getAttribute('contenteditable', { timeout: 800 }).catch(() => null)
+      if (ce !== null && ce !== 'false') {
+        return await loc.textContent({ timeout: 1500 })
+      }
+    } catch {
+      // ignore
+    }
+    return undefined
+  }
+}
+
+async function verifyFillAndRecover(loc, expected, { secure = false } = {}) {
+  const firstActual = await readBackFieldValue(loc)
+  const firstCheck = compareFillValues(expected, firstActual, secure)
+  if (firstCheck.ok) return { ...firstCheck, recovered: false }
+
+  // Retry once via real keyboard events (fixes React/Vue controlled inputs that swallow raw fill)
+  try {
+    await loc.click({ timeout: 2500 }).catch(() => {})
+    await loc.press('ControlOrMeta+a', { timeout: 1500 }).catch(() => {})
+    await loc.press('Backspace', { timeout: 1500 }).catch(() => {})
+    if (String(expected ?? '').length > 0) {
+      await loc.pressSequentially(String(expected), { delay: 18, timeout: 8000 })
+    }
+    const secondActual = await readBackFieldValue(loc)
+    const secondCheck = compareFillValues(expected, secondActual, secure)
+    return { ...secondCheck, recovered: secondCheck.ok }
+  } catch {
+    return { ...firstCheck, recovered: false }
+  }
+}
+
+async function observeAriaState(page) {
+  let ariaSnapshot = ''
+  try {
+    ariaSnapshot = await page.locator(':root').ariaSnapshot({ timeout: 5000 })
+  } catch (err) {
+    if (err && err.name === 'TimeoutError') {
+      try {
+        ariaSnapshot = await page.locator(':root').ariaSnapshot({ timeout: 12000 })
+      } catch {
+        ariaSnapshot = ''
+      }
+    }
+  }
+  const elements = await withTimeout(
+    page.evaluate(() => {
+      // Clear stale per-observation ref markers
+      for (const old of document.querySelectorAll('[data-ls-ref]')) {
+        old.removeAttribute('data-ls-ref')
+      }
+      const isTrulyVisible = el => {
+        const rect = el.getBoundingClientRect()
+        if (rect.width < 4 || rect.height < 4) return false
+        const st = window.getComputedStyle(el)
+        if (!st || st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity || '1') <= 0.05) return false
+        if (el.hasAttribute('hidden') || el.getAttribute('aria-hidden') === 'true') return false
+        if (String(el.id || '').toLowerCase().includes('hidden-input')) return false
+        if (st.clip === 'rect(0px, 0px, 0px, 0px)' || st.clipPath === 'inset(50%)') return false
+        return true
+      }
+      const inferRole = el => {
+        const explicit = (el.getAttribute('role') || '').trim().toLowerCase()
+        if (explicit) return explicit
+        const tag = el.tagName.toLowerCase()
+        const type = (el.getAttribute('type') || '').trim().toLowerCase()
+        if (tag === 'a' && el.hasAttribute('href')) return 'link'
+        if (tag === 'button') return 'button'
+        if (tag === 'select') return 'combobox'
+        if (tag === 'textarea') return 'textbox'
+        if (tag === 'input') {
+          if (type === 'submit' || type === 'button' || type === 'reset') return 'button'
+          if (type === 'checkbox') return 'checkbox'
+          if (type === 'radio') return 'radio'
+          if (type === 'search') return 'searchbox'
+          return 'textbox'
+        }
+        if (el.isContentEditable) return 'textbox'
+        return tag
+      }
+      const getLabelText = el => {
+        const aria = (el.getAttribute('aria-label') || '').trim()
+        if (aria) return aria
+        const labelledBy = (el.getAttribute('aria-labelledby') || '').trim()
+        if (labelledBy) {
+          const parts = labelledBy.split(/\s+/).map(id => (document.getElementById(id)?.innerText || '').trim()).filter(Boolean)
+          if (parts.length) return parts.join(' ')
+        }
+        if (el.id) {
+          const lbl = document.querySelector(`label[for="${CSS.escape(el.id)}"]`)
+          if (lbl && (lbl.innerText || '').trim()) return lbl.innerText.trim()
+        }
+        const wrapLbl = el.closest('label')
+        if (wrapLbl && (wrapLbl.innerText || '').trim()) return wrapLbl.innerText.trim()
+        return ''
+      }
+      const getAncestorText = el => {
+        const container = el.closest('form, [role="dialog"], [role="row"], tr, li, article, section, header, nav, main, [data-testid]')
+        if (!container || container === document.body) return ''
+        return (container.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 140)
+      }
+      const safeCssHint = el => {
+        const tag = el.tagName.toLowerCase()
+        const testId = el.getAttribute('data-testid')
+        if (testId) return `[data-testid="${testId}"]`
+        const id = el.id || ''
+        if (id && !/^:r|_r_|base-ui-/i.test(id)) return `#${CSS.escape(id)}`
+        const name = el.getAttribute('name') || ''
+        if (name) return `${tag}[name="${name.replace(/"/g, '\\"')}"]`
+        const ph = el.getAttribute('placeholder') || ''
+        if (ph) return `${tag}[placeholder="${ph.replace(/"/g, '\\"')}"]`
+        if (tag === 'a' && el.getAttribute('href')) {
+          return `a[href="${(el.getAttribute('href') || '').replace(/"/g, '\\"')}"]`
+        }
+        return ''
+      }
+
+      const selector = 'a[href], button, [role="button"], input, textarea, select, [contenteditable="true"], [role="textbox"], [role="searchbox"], [role="combobox"], [role="checkbox"], [role="radio"], [role="tab"], [role="menuitem"], [role="link"]'
+      const rawEls = Array.from(document.querySelectorAll(selector))
+      const results = []
+      let refIdx = 0
+      for (const el of rawEls) {
+        if (results.length >= 120) break
+        if (!isTrulyVisible(el)) continue
+        const tag = el.tagName.toLowerCase()
+        const type = (el.getAttribute('type') || '').toLowerCase()
+        if (tag === 'input' && type === 'hidden') continue
+        refIdx += 1
+        const ref = `e${refIdx}`
+        el.setAttribute('data-ls-ref', ref)
+        const label = getLabelText(el).slice(0, 100)
+        const placeholder = (el.getAttribute('placeholder') || '').trim().slice(0, 100)
+        const text = (
+          el.innerText
+          || el.getAttribute('value')
+          || el.getAttribute('title')
+          || ''
+        ).replace(/\s+/g, ' ').trim().slice(0, 100)
+        const name = (label || text || placeholder || '').slice(0, 100)
+        const rect = el.getBoundingClientRect()
+        const isPassword = type === 'password'
+        let value = ''
+        if (tag === 'input' || tag === 'textarea' || tag === 'select') {
+          const rawVal = String(el.value ?? '')
+          value = isPassword ? (rawVal ? `<len:${rawVal.length}>` : '') : rawVal.slice(0, 80)
+        }
+        results.push({
+          ref,
+          tag,
+          role: inferRole(el),
+          name,
+          label,
+          placeholder,
+          type,
+          value,
+          checked: Boolean(el.checked),
+          disabled: Boolean(el.disabled || el.getAttribute('aria-disabled') === 'true'),
+          testId: el.getAttribute('data-testid') || '',
+          ancestorText: getAncestorText(el),
+          cssHint: safeCssHint(el),
+          box: {
+            x: Math.round(rect.x),
+            y: Math.round(rect.y),
+            width: Math.round(rect.width),
+            height: Math.round(rect.height),
+          },
+          visible: true,
+        })
+      }
+      return results
+    }).catch(() => []),
+    4000,
+    [],
+  )
+  return {
+    ariaSnapshot: String(ariaSnapshot || '').slice(0, 12000),
+    elements: Array.isArray(elements) ? elements : [],
+  }
+}
+
+const ROLE_GROUPS = {
+  button: new Set(['button', 'submit', 'menuitem', 'tab']),
+  link: new Set(['link', 'a']),
+  textbox: new Set(['textbox', 'searchbox', 'input', 'textarea', 'combobox']),
+  searchbox: new Set(['searchbox', 'textbox', 'input']),
+  combobox: new Set(['combobox', 'select', 'listbox']),
+  checkbox: new Set(['checkbox', 'switch']),
+  radio: new Set(['radio']),
+}
+
+function normMatchText(s) {
+  return String(s || '').toLowerCase().replace(/\s+/g, ' ').trim()
+}
+
+function roleCompatible(wantRole, gotRole) {
+  const w = normMatchText(wantRole)
+  const g = normMatchText(gotRole)
+  if (!w) return true
+  if (w === g) return true
+  const grp = ROLE_GROUPS[w]
+  return Boolean(grp && grp.has(g))
+}
+
+function strictMatchDescriptor(descriptor, elements) {
+  const list = Array.isArray(elements) ? elements : []
+  const d = descriptor || {}
+  const wantTestId = normMatchText(d.testId)
+  const wantRole = normMatchText(d.role)
+  const wantName = normMatchText(d.name || d.label)
+  const wantPlaceholder = normMatchText(d.placeholder)
+  const wantAncestor = normMatchText(d.ancestorText)
+
+  if (wantTestId) {
+    const byTid = list.filter(el => normMatchText(el.testId) === wantTestId)
+    if (byTid.length === 1) return { kind: 'resolved', element: byTid[0], reason: 'exact-testid' }
+    if (byTid.length > 1) return { kind: 'ambiguous', candidates: byTid.slice(0, 6) }
+  }
+
+  const hasSemanticCriteria = Boolean(wantRole || wantName || wantPlaceholder)
+  if (!hasSemanticCriteria) return { kind: 'no-match', candidates: [] }
+
+  const roleFiltered = wantRole ? list.filter(el => roleCompatible(wantRole, el.role)) : list
+  let matches = []
+
+  if (wantName) {
+    matches = roleFiltered.filter(el =>
+      normMatchText(el.name) === wantName
+      || normMatchText(el.label) === wantName
+      || normMatchText(el.placeholder) === wantName,
+    )
+    if (matches.length === 0) {
+      matches = roleFiltered.filter(el => {
+        const hay = `${normMatchText(el.name)} ${normMatchText(el.label)} ${normMatchText(el.placeholder)}`
+        return hay.includes(wantName)
+      })
+    }
+  } else if (wantPlaceholder) {
+    matches = roleFiltered.filter(el => normMatchText(el.placeholder) === wantPlaceholder)
+    if (matches.length === 0) {
+      matches = roleFiltered.filter(el => normMatchText(el.placeholder).includes(wantPlaceholder))
+    }
+  } else {
+    matches = roleFiltered
+  }
+
+  if (matches.length > 1 && wantAncestor) {
+    const narrowed = matches.filter(el => normMatchText(el.ancestorText).includes(wantAncestor))
+    if (narrowed.length > 0) matches = narrowed
+  }
+
+  if (matches.length === 1) return { kind: 'resolved', element: matches[0], reason: 'semantic-unique' }
+  if (matches.length > 1) return { kind: 'ambiguous', candidates: matches.slice(0, 6) }
+  return { kind: 'no-match', candidates: [] }
+}
+
+async function resolveTargetWithLadder(page, step, elements = null) {
+  // Rung 1: exact per-observation ref (zero ambiguity)
+  if (step.ref) {
+    const refLoc = page.locator(`[data-ls-ref="${String(step.ref).replace(/"/g, '')}"]`)
+    const count = await refLoc.count().catch(() => 0)
+    if (count === 1 && await refLoc.first().isVisible().catch(() => false)) {
+      return { ok: true, rung: 'ref', ref: String(step.ref), locator: refLoc.first(), candidates: [] }
+    }
+  }
+
+  // Rung 2: semantic descriptor strict match (never blindly picks .first() on ambiguity!)
+  if (step.descriptor && typeof step.descriptor === 'object') {
+    const obsElements = Array.isArray(elements) ? elements : (await observeAriaState(page)).elements
+    const match = strictMatchDescriptor(step.descriptor, obsElements)
+    if (match.kind === 'resolved') {
+      const refLoc = page.locator(`[data-ls-ref="${match.element.ref}"]`).first()
+      return { ok: true, rung: 'semantic-descriptor', ref: match.element.ref, locator: refLoc, element: match.element, candidates: [] }
+    }
+    if (match.kind === 'ambiguous') {
+      return { ok: false, kind: 'AMBIGUOUS', rung: 'semantic-descriptor', ref: null, locator: null, candidates: match.candidates }
+    }
+    // Check cssHint only if it matches EXACTLY 1 visible element
+    const cssHint = step.descriptor.cssHint || step.selector
+    if (cssHint) {
+      try {
+        const hintLoc = page.locator(cssHint)
+        const cnt = Math.min(10, await hintLoc.count())
+        const visIndices = []
+        for (let i = 0; i < cnt; i++) {
+          if (await hintLoc.nth(i).isVisible().catch(() => false)) visIndices.push(i)
+        }
+        if (visIndices.length === 1) {
+          return { ok: true, rung: 'descriptor-css-hint', ref: null, locator: hintLoc.nth(visIndices[0]), candidates: [] }
+        }
+        if (visIndices.length > 1) {
+          return { ok: false, kind: 'AMBIGUOUS', rung: 'descriptor-css-hint', ref: null, locator: null, candidates: [] }
+        }
+      } catch {
+        // invalid CSS hint -> NOT_FOUND
+      }
+    }
+    return { ok: false, kind: 'NOT_FOUND', rung: 'semantic-descriptor', ref: null, locator: null, candidates: [] }
+  }
+
+  // Rung 3: legacy CSS/fallbackText compatibility for existing stored test cases
+  const legacyLoc = await resolveLocator(page, step)
+  const legacyCount = await legacyLoc.count().catch(() => 0)
+  if (legacyCount <= 0) {
+    return { ok: false, kind: 'NOT_FOUND', rung: 'legacy-css', ref: null, locator: null, candidates: [] }
+  }
+  return { ok: true, rung: 'legacy-css', ref: null, locator: legacyLoc, candidates: [] }
+}
+
 function isSameSiteUrl(urlA, urlB) {
   try {
     const ha = new URL(urlA).hostname.toLowerCase()
@@ -274,19 +672,36 @@ async function inspectDom(page) {
 
     const forms = Array.from(document.querySelectorAll('form')).map((f, fIdx) => {
       const inputs = Array.from(f.querySelectorAll('input, textarea, select')).map((inp, iIdx) => {
-        const type = (inp.getAttribute('type') || inp.tagName.toLowerCase()).toLowerCase()
+        const tagName = inp.tagName.toLowerCase()
+        const type = (inp.getAttribute('type') || tagName).toLowerCase()
         let selector = ''
         if (inp.getAttribute('data-testid')) selector = `[data-testid="${inp.getAttribute('data-testid')}"]`
         else if (inp.id) selector = `#${CSS.escape(inp.id)}`
         else if (inp.name) selector = `[name="${inp.name}"]`
-        else selector = `form:nth-of-type(${fIdx + 1}) ${inp.tagName.toLowerCase()}:nth-of-type(${iIdx + 1})`
+        else selector = `form:nth-of-type(${fIdx + 1}) ${tagName}:nth-of-type(${iIdx + 1})`
+        let associatedLabel = inp.getAttribute('aria-label') || ''
+        if (!associatedLabel && inp.id) {
+          const lbl = document.querySelector(`label[for="${CSS.escape(inp.id)}"]`)
+          if (lbl) associatedLabel = (lbl.innerText || lbl.textContent || '').trim()
+        }
+        if (!associatedLabel && inp.labels && inp.labels.length > 0) {
+          associatedLabel = (inp.labels[0].innerText || inp.labels[0].textContent || '').trim()
+        }
+        const options = tagName === 'select'
+          ? Array.from(inp.options || []).filter(o => o.value && !o.disabled).slice(0, 8).map(o => ({ value: o.value, text: (o.textContent || '').trim().slice(0, 80) }))
+          : undefined
         return {
           selector,
+          tagName,
           name: inp.getAttribute('name') || '',
           type,
           placeholder: inp.getAttribute('placeholder') || '',
-          label: inp.getAttribute('aria-label') || '',
+          label: associatedLabel.slice(0, 120),
           required: inp.hasAttribute('required'),
+          ...(inp.getAttribute('minlength') ? { minLength: Number(inp.getAttribute('minlength')) } : {}),
+          ...(inp.getAttribute('maxlength') ? { maxLength: Number(inp.getAttribute('maxlength')) } : {}),
+          ...(inp.getAttribute('pattern') ? { pattern: inp.getAttribute('pattern') } : {}),
+          ...(options && options.length ? { options } : {}),
         }
       }).filter(i => !['hidden', 'submit', 'button'].includes(i.type))
       const submitBtn = f.querySelector('button[type="submit"], input[type="submit"], button:not([type])')
@@ -360,6 +775,19 @@ async function inspectDom(page) {
     }).length
 
     const hasPasswordInput = document.querySelectorAll('input[type="password"]').length > 0
+    const bodyTextLow = (document.body?.innerText || '').toLowerCase()
+    const signupLinks = Array.from(document.querySelectorAll('a[href], button, [role="button"]'))
+      .filter(el => isTrulyVisible(el))
+      .map(el => ({
+        text: (el.innerText || el.getAttribute('aria-label') || '').trim().slice(0, 80),
+        href: el.tagName.toLowerCase() === 'a' ? (el.href || el.getAttribute('href') || '') : '',
+      }))
+      .filter(item => /sign\s*up|register|create\s*account|đăng\s*ký|tạo\s*tài\s*khoản/i.test(item.text + ' ' + item.href))
+      .slice(0, 5)
+    const loginWallHint = hasPasswordInput && (
+      /sign\s*in|log\s*in|đăng\s*nhập|mật\s*khẩu|password/i.test(bodyTextLow)
+      || /login|signin|sign-in|auth/i.test(location.pathname)
+    )
     const isHttps = location.protocol === 'https:'
     const mixedContent = isHttps && Array.from(document.querySelectorAll('script[src^="http://"], img[src^="http://"], form[action^="http://"]')).length > 0
 
@@ -375,6 +803,8 @@ async function inspectDom(page) {
       standaloneInputs,
       checkboxes,
       hasPasswordInput,
+      loginWallHint,
+      signupLinks,
       domMetrics: {
         brokenImages,
         horizontalOverflow: document.documentElement.scrollWidth > window.innerWidth + 4,
@@ -736,6 +1166,7 @@ async function executeCaseInBrowser(browser, casePayload, allowedHosts, roleStat
     const dom = await withTimeout(inspectDom(page).catch(() => fallbackDom), 4000, fallbackDom)
     const net = await collector.flush()
 
+    const { ariaSnapshot, elements } = await observeAriaState(page)
     return {
       ok: true,
       status: mainStatus || 200,
@@ -744,7 +1175,7 @@ async function executeCaseInBrowser(browser, casePayload, allowedHosts, roleStat
       screenshot: lastScreenshot,
       stepLogs,
       interactionDefects,
-      dom,
+      dom: { ...dom, ariaSnapshot, elements },
       ...net,
     }
   } finally {
@@ -754,6 +1185,7 @@ async function executeCaseInBrowser(browser, casePayload, allowedHosts, roleStat
 
 async function bootstrapRoleSessions(browser, authProfiles, allowedHosts) {
   const roleStates = {}
+  const failedRoles = []
   for (const profile of authProfiles || []) {
     const roleName = String(profile?.roleName || '').trim().toLowerCase()
     if (!roleName || roleName === 'guest' || !profile.username || !profile.password) continue
@@ -793,14 +1225,19 @@ async function bootstrapRoleSessions(browser, authProfiles, allowedHosts) {
         await page.waitForTimeout(1000)
         await page.waitForLoadState('networkidle', { timeout: 2500 }).catch(() => {})
       }
-      roleStates[roleName] = await ctx.storageState()
+      const stillOnLogin = /login|signin|sign-in|auth/i.test(page.url()) && (await page.locator('input[type="password"]').count()) > 0
+      if (stillOnLogin) {
+        failedRoles.push(roleName)
+      } else {
+        roleStates[roleName] = await ctx.storageState()
+      }
     } catch {
-      // Keep role empty on bootstrap error so RBAC tests report failure truthfully
+      failedRoles.push(roleName)
     } finally {
       await ctx.close().catch(() => {})
     }
   }
-  return roleStates
+  return { roleStates, failedRoles }
 }
 
 async function runSession(cmd) {
@@ -840,6 +1277,268 @@ async function runSession(cmd) {
         dom,
         ...net,
       })
+      return
+    }
+
+    if (cmd.action === 'exploratory_walkthrough') {
+      const maxPages = Math.max(1, Math.min(12, Number(cmd.maxPages || 8)))
+      const context = await browser.newContext({ viewport: { width: 1280, height: 760 }, ignoreHTTPSErrors: true })
+      const page = await context.newPage()
+      const collector = await attachCollectors(page, cmd.allowedHosts || [])
+      const rootOrigin = new URL(cmd.url).origin
+      const walkthroughSteps = []
+      const pages = []
+      let rootScreenshot = ''
+      let rootDom = null
+      let rootStatus = 200
+      let authWall = { detected: false, loginUrl: cmd.url, hasPasswordForm: false, signupCandidates: [] }
+
+      try {
+        let resp
+        try {
+          resp = await page.goto(cmd.url, { waitUntil: 'domcontentloaded', timeout: 15000 })
+          rootStatus = resp ? resp.status() : 0
+          await settleFrames(page, 1000)
+          await page.waitForLoadState('networkidle', { timeout: 1800 }).catch(() => {})
+        } catch (err) {
+          emit({ ok: false, error: String(err?.message || err) })
+          await context.close()
+          return
+        }
+
+        rootDom = await inspectDom(page)
+        const landingUrl = rootDom.url || page.url()
+        const landingPath = (() => { try { return new URL(landingUrl).pathname || '/' } catch { return '/' } })()
+        rootScreenshot = await takeShot(page)
+        walkthroughSteps.push({
+          stepNumber: 1,
+          actionLabel: 'Mở trang đích ban đầu',
+          url: landingUrl,
+          title: rootDom.title || '',
+          status: rootStatus,
+          screenshot: rootScreenshot,
+        })
+
+        const redirectedToLogin = /login|signin|sign-in|auth/i.test(landingPath) && !/login|signin|sign-in|auth/i.test(cmd.url)
+        const nonAuthNavLinks = (rootDom.links || []).filter(l => l.resolvedHref.startsWith(rootOrigin) && !/login|signin|sign-in|register|signup|auth/i.test(l.href || l.text || ''))
+        const wallDetected = rootStatus === 401 || rootStatus === 403 || redirectedToLogin || (rootDom.loginWallHint && nonAuthNavLinks.length <= 4)
+        authWall = {
+          detected: Boolean(wallDetected),
+          loginUrl: landingUrl,
+          hasPasswordForm: Boolean(rootDom.hasPasswordInput),
+          signupCandidates: rootDom.signupLinks || [],
+        }
+
+        const rootNet = await collector.flush()
+        pages.push({
+          url: cmd.url,
+          finalUrl: landingUrl,
+          path: landingPath,
+          depth: 0,
+          status: rootStatus,
+          title: rootDom.title,
+          headings: rootDom.headings,
+          hasPasswordInput: rootDom.hasPasswordInput,
+          authGateDetected: Boolean(wallDetected || rootDom.hasPasswordInput),
+          forms: rootDom.forms,
+          buttons: rootDom.buttons,
+          searchInputs: rootDom.searchInputs,
+          standaloneInputs: rootDom.standaloneInputs || [],
+          checkboxes: rootDom.checkboxes || [],
+          links: (rootDom.links || []).slice(0, 12),
+          linksCount: (rootDom.links || []).length,
+          exchanges: rootNet.exchanges,
+          consoleErrors: rootNet.consoleErrors,
+          pageErrors: rootNet.pageErrors,
+          failedRequests: rootNet.failedRequests,
+        })
+
+        // Safe 1-flow walkthrough + shallow crawl for up to maxPages
+        const visited = new Set([normalizeRouteKey(cmd.url), normalizeRouteKey(landingUrl)])
+        const queue = []
+        for (const lnk of rootDom.links || []) {
+          if (!lnk.resolvedHref.startsWith(rootOrigin)) continue
+          const clean = lnk.resolvedHref.split('#')[0]
+          const key = normalizeRouteKey(clean)
+          if (!visited.has(key) && queue.length < maxPages * 2) {
+            visited.add(key)
+            queue.push({ url: clean, label: lnk.text || clean, depth: 1 })
+          }
+        }
+        while (queue.length > 0 && pages.length < maxPages) {
+          const item = queue.shift()
+          let st = 0
+          try {
+            const r = await page.goto(item.url, { waitUntil: 'domcontentloaded', timeout: 10000 })
+            st = r ? r.status() : 0
+            await settleFrames(page, 600)
+          } catch {
+            continue
+          }
+          const d = await inspectDom(page)
+          const fUrl = d.url || page.url()
+          const fPath = (() => { try { return new URL(fUrl).pathname || '/' } catch { return '/' } })()
+          if (walkthroughSteps.length < 4 && st < 400) {
+            walkthroughSteps.push({
+              stepNumber: walkthroughSteps.length + 1,
+              actionLabel: `Duyệt thử: ${String(item.label || fPath).slice(0, 48)}`,
+              url: fUrl,
+              title: d.title || '',
+              status: st,
+              screenshot: await takeShot(page),
+            })
+          }
+          const net = await collector.flush()
+          pages.push({
+            url: item.url,
+            finalUrl: fUrl,
+            path: fPath,
+            depth: item.depth,
+            status: st,
+            title: d.title,
+            headings: d.headings,
+            hasPasswordInput: d.hasPasswordInput,
+            authGateDetected: st === 401 || st === 403 || d.hasPasswordInput,
+            forms: d.forms,
+            buttons: d.buttons,
+            searchInputs: d.searchInputs,
+            standaloneInputs: d.standaloneInputs || [],
+            checkboxes: d.checkboxes || [],
+            links: (d.links || []).slice(0, 12),
+            linksCount: (d.links || []).length,
+            exchanges: net.exchanges,
+            consoleErrors: net.consoleErrors,
+            pageErrors: net.pageErrors,
+            failedRequests: net.failedRequests,
+          })
+        }
+      } finally {
+        await context.close().catch(() => {})
+      }
+
+      emit({ ok: true, status: rootStatus, rootScreenshot, rootDom, authWall, walkthroughSteps, pages })
+      return
+    }
+
+    if (cmd.action === 'auto_signup') {
+      const account = cmd.candidateAccount || {}
+      const startUrl = cmd.signupUrl || cmd.targetUrl
+      const context = await browser.newContext({ viewport: { width: 1280, height: 760 }, ignoreHTTPSErrors: true })
+      const page = await context.newPage()
+      const collector = await attachCollectors(page, cmd.allowedHosts || [])
+      const hasCaptcha = async () => page.evaluate(() => Boolean(
+        document.querySelector('iframe[src*="recaptcha" i], iframe[src*="turnstile" i], iframe[src*="hcaptcha" i], .g-recaptcha, .cf-turnstile, .h-captcha')
+      )).catch(() => false)
+
+      try {
+        await page.goto(startUrl, { waitUntil: 'domcontentloaded', timeout: 15000 })
+        await settleFrames(page, 800)
+
+        if (await hasCaptcha()) {
+          emit({ ok: false, status: 'BLOCKED_CAPTCHA', reason: 'Trang có CAPTCHA/Anti-bot — dừng tự động theo quy chuẩn an toàn.', screenshot: await takeShot(page) })
+          return
+        }
+
+        // Navigate to signup form if currently on login screen
+        const pwCount0 = await page.locator('input[type="password"]').count()
+        const looksLikeLoginOnly = pwCount0 === 1 && !/đăng ký|sign\s*up|register|create account/i.test(await page.title().catch(() => ''))
+        if (looksLikeLoginOnly || !/register|signup|sign-up/i.test(page.url())) {
+          const signupTrigger = page.locator('a:has-text("Đăng ký"), a:has-text("Sign up"), a:has-text("Register"), a:has-text("Create account"), button:has-text("Đăng ký"), button:has-text("Sign up"), button:has-text("Register")').first()
+          if (await signupTrigger.count() > 0 && await signupTrigger.isVisible().catch(() => false)) {
+            await signupTrigger.click({ timeout: 4000 }).catch(() => {})
+            await settleFrames(page, 900)
+          }
+        }
+
+        if (await hasCaptcha()) {
+          emit({ ok: false, status: 'BLOCKED_CAPTCHA', reason: 'Trang đăng ký có CAPTCHA/Anti-bot — dừng tự động theo quy chuẩn an toàn.', screenshot: await takeShot(page) })
+          return
+        }
+
+        const dom = await inspectDom(page)
+        const regForm = (dom.forms || []).find(f => (f.inputs || []).some(i => i.type === 'password')) || (dom.forms || [])[0]
+        if (!regForm || !(regForm.inputs || []).length) {
+          emit({ ok: false, status: 'NO_SIGNUP_FORM', reason: 'Không tìm thấy biểu mẫu đăng ký phù hợp trên trang.', screenshot: await takeShot(page) })
+          return
+        }
+
+        let pwFilledCount = 0
+        for (const inp of regForm.inputs) {
+          const loc = page.locator(inp.selector).first()
+          if (!(await loc.isVisible().catch(() => false))) continue
+          const hint = `${inp.name} ${inp.label} ${inp.placeholder} ${inp.type}`.toLowerCase()
+          if (inp.type === 'checkbox') {
+            await loc.check({ timeout: 2000 }).catch(() => {})
+            continue
+          }
+          if (inp.type === 'password' || /pass|mat\s*khau|pwd/.test(hint)) {
+            await loc.fill(String(account.password || 'LsQa!Demo99')).catch(() => {})
+            pwFilledCount++
+          } else if (inp.type === 'email' || /email|e-mail/.test(hint)) {
+            await loc.fill(String(account.email || 'ls_qa@example.com')).catch(() => {})
+          } else if (/user|ten\s*dang\s*nhap|login|account/.test(hint)) {
+            await loc.fill(String(account.username || 'ls_qa_user')).catch(() => {})
+          } else if (/name|ho\s*ten|full/.test(hint)) {
+            await loc.fill(String(account.fullName || 'LoadSense QA')).catch(() => {})
+          } else if (inp.type === 'tel' || /phone|sdt|dien\s*thoai/.test(hint)) {
+            await loc.fill('0912345678').catch(() => {})
+          } else {
+            await loc.fill(String(account.username || 'ls_qa_user')).catch(() => {})
+          }
+        }
+        if (pwFilledCount === 0) {
+          emit({ ok: false, status: 'NO_PASSWORD_FIELD', reason: 'Biểu mẫu tìm thấy không có trường mật khẩu để đăng ký.', screenshot: await takeShot(page) })
+          return
+        }
+
+        const submitSel = regForm.submitSelector || 'button[type="submit"], input[type="submit"]'
+        await page.locator(submitSel).first().click({ timeout: 5000 }).catch(() => {})
+        await settleFrames(page, 1400)
+        await page.waitForLoadState('networkidle', { timeout: 2500 }).catch(() => {})
+
+        const net = await collector.flush()
+        const postBody = (await page.evaluate(() => (document.body?.innerText || '').trim()).catch(() => ''))
+        const postUrl = page.url()
+        if (/otp|verification code|verify your email|mã xác thực|mã xác nhận/i.test(postBody)) {
+          emit({ ok: false, status: 'REQUIRES_VERIFICATION', reason: 'Hệ thống yêu cầu xác thực OTP / Email sau khi đăng ký.', screenshot: await takeShot(page) })
+          return
+        }
+
+        const badApi = (net.exchanges || []).find(e => ['xhr', 'fetch'].includes(e.resourceType) && e.status >= 400)
+        const alertText = await page.locator('[role="alert"], .error, .alert-danger, .alert-bar.error').first().innerText().catch(() => '')
+        if (badApi || (alertText && alertText.trim().length > 2 && /register|signup|sign-up/i.test(postUrl))) {
+          emit({
+            ok: false,
+            status: 'SIGNUP_FAILED',
+            reason: (alertText || '').trim() || `API đăng ký trả lỗi HTTP ${badApi?.status || '4xx/5xx'}.`,
+            screenshot: await takeShot(page),
+          })
+          return
+        }
+
+        // If redirected to login screen, try logging in with the newly created account
+        if (/login|signin|sign-in/i.test(postUrl) && (await page.locator('input[type="password"]').count()) > 0) {
+          const uLoc = page.locator('input[type="email"], input[name*="email" i], input[name*="user" i], input[type="text"]').first()
+          const pLoc = page.locator('input[type="password"]').first()
+          await uLoc.fill(String(account.email || account.username)).catch(() => {})
+          await pLoc.fill(String(account.password)).catch(() => {})
+          await page.locator('button[type="submit"], input[type="submit"]').first().click({ timeout: 4000 }).catch(() => {})
+          await settleFrames(page, 1200)
+        }
+
+        const finalUrl = page.url()
+        const stillOnAuthForm = /login|signin|sign-in|register|signup/i.test(finalUrl) && (await page.locator('input[type="password"]').count()) > 0
+        if (stillOnAuthForm) {
+          emit({ ok: false, status: 'SIGNUP_OR_LOGIN_UNCONFIRMED', reason: 'Đã gửi form đăng ký nhưng chưa xác nhận được đăng nhập thành công.', screenshot: await takeShot(page) })
+          return
+        }
+
+        emit({ ok: true, status: 'SUCCESS', loginUrl: startUrl, postLoginUrl: finalUrl, screenshot: await takeShot(page) })
+      } catch (err) {
+        emit({ ok: false, status: 'SIGNUP_ERROR', reason: String(err?.message || err).slice(0, 220), screenshot: await takeShot(page) })
+      } finally {
+        await context.close().catch(() => {})
+      }
       return
     }
 
@@ -956,7 +1655,7 @@ async function runSession(cmd) {
     if (cmd.action === 'run_batch') {
       const cases = cmd.cases || []
       const concurrency = Math.max(1, Math.min(4, Number(cmd.concurrency || 3)))
-      const roleStates = await bootstrapRoleSessions(browser, cmd.authProfiles || [], cmd.allowedHosts || [])
+      const { roleStates } = await bootstrapRoleSessions(browser, cmd.authProfiles || [], cmd.allowedHosts || [])
       let cursor = 0
 
       async function worker() {
@@ -1012,15 +1711,456 @@ async function runSession(cmd) {
   }
 }
 
+async function executeSingleInteractiveStep(ctxEntry, step, stepNum) {
+  const { page, collector, roleKey } = ctxEntry
+  const sStart = Date.now()
+  let stepStatus = 'PASSED'
+  let detail = ''
+  let highlightBox = null
+  let grounding = { ok: true, kind: 'resolved', rung: 'none', ref: null, candidates: [] }
+  let resolvedDescriptor = null
+  const interactionDefects = []
+  let ariaPayload = null
+  const wantsElement = ['fill', 'select', 'press', 'click', 'assert_visible'].includes(step.kind)
+
+  try {
+    if (step.kind === 'goto') {
+      const resp = await page.goto(step.url, { waitUntil: 'domcontentloaded', timeout: 14000 })
+      ctxEntry.mainStatus = resp ? resp.status() : 0
+      await settleFrames(page, 1000)
+      await page.waitForLoadState('networkidle', { timeout: 1800 }).catch(() => {})
+      detail = `HTTP ${ctxEntry.mainStatus || 'N/A'} (${page.url()})`
+      if (!step.allowErrorStatus && ctxEntry.mainStatus >= 400) stepStatus = 'FAILED'
+    } else if (step.kind === 'wait_for') {
+      await settleFrames(page, Math.min(4000, Number(step.timeoutMs || 800)))
+      detail = 'Chờ trạng thái giao diện ổn định (settleFrames)'
+    } else if (wantsElement) {
+      let cachedEls = null
+      if (step.descriptor && typeof step.descriptor === 'object') {
+        ariaPayload = await observeAriaState(page)
+        cachedEls = ariaPayload.elements
+      }
+      grounding = await resolveTargetWithLadder(page, step, cachedEls)
+      if (!grounding.ok) {
+        stepStatus = 'FAILED'
+        detail = grounding.kind === 'AMBIGUOUS'
+          ? `Tìm thấy nhiều phần tử trùng khớp (${grounding.candidates.length}) cho "${step.label || step.descriptor?.name || step.selector}" — từ chối chọn bừa`
+          : `Không tìm thấy phần tử hiển thị: ${step.label || step.descriptor?.name || step.selector || step.fallbackText}`
+        if (!ariaPayload) ariaPayload = await observeAriaState(page)
+      } else {
+        let loc = grounding.locator
+        resolvedDescriptor = await loc.evaluate(el => {
+          const out = {}
+          const tag = (el.tagName || '').toLowerCase()
+          if (tag) out.tag = tag
+          const explicitRole = el.getAttribute('role')
+          const implicitRole = explicitRole || (tag === 'button' ? 'button' : (tag === 'a' && el.hasAttribute('href') ? 'link' : (tag === 'select' ? 'combobox' : (tag === 'textarea' || (tag === 'input' && !['button', 'submit', 'checkbox', 'radio', 'hidden'].includes((el.getAttribute('type') || 'text').toLowerCase())) ? 'textbox' : ((tag === 'input' && el.getAttribute('type') === 'submit') ? 'button' : '')))))
+          if (implicitRole) out.role = implicitRole
+          const ariaLabel = el.getAttribute('aria-label') || ''
+          const id = el.getAttribute('id') || ''
+          let labelText = ''
+          if (id) {
+            const lbl = document.querySelector(`label[for="${CSS.escape(id)}"]`)
+            if (lbl) labelText = (lbl.innerText || lbl.textContent || '').trim()
+          }
+          if (!labelText && el.labels && el.labels.length > 0) {
+            labelText = (el.labels[0].innerText || el.labels[0].textContent || '').trim()
+          }
+          const text = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim()
+          const name = (ariaLabel || labelText || el.getAttribute('title') || (['button', 'link'].includes(implicitRole) ? text : '') || '').slice(0, 120)
+          if (name) out.name = name
+          if (labelText) out.label = labelText.slice(0, 120)
+          const ph = el.getAttribute('placeholder') || ''
+          if (ph) out.placeholder = ph.slice(0, 120)
+          const tid = el.getAttribute('data-testid') || el.getAttribute('data-test') || ''
+          if (tid) out.testId = tid.slice(0, 120)
+          if (id) out.cssHint = `#${CSS.escape(id)}`
+          else if (el.getAttribute('name')) out.cssHint = `${tag}[name="${el.getAttribute('name').replace(/"/g, '\\"')}"]`
+          return Object.keys(out).length ? out : null
+        }).catch(() => null)
+        if (step.kind === 'fill') {
+          await loc.waitFor({ state: 'visible', timeout: 6000 })
+          highlightBox = await getBoundingBox(loc)
+          const masked = /pass|mat khau|token|secret|otp|pin|cvv/i.test(`${step.selector || ''} ${step.label || ''} ${step.descriptor?.name || ''}`)
+          const valStr = String(step.value ?? '')
+          await loc.fill(valStr)
+          const fv = await verifyFillAndRecover(loc, valStr, { secure: masked })
+          if (!fv.ok) {
+            stepStatus = 'FAILED'
+            detail = masked
+              ? `Fill-verify thất bại trên trường bảo mật (${fv.meta?.expected} != ${fv.meta?.actual})`
+              : `Fill-verify thất bại: kỳ vọng "${valStr.slice(0, 40)}", thực tế "${String(fv.meta?.actual || '').slice(0, 40)}"`
+          } else {
+            const suffix = fv.recovered ? ' [phục hồi gõ phím]' : (fv.verdict === 'normalized' ? ' [đã chuẩn hóa dấu phân cách]' : '')
+            detail = masked ? `Đã điền dữ liệu bảo mật [ẨN]${suffix}` : `Đã điền "${valStr.slice(0, 60)}"${suffix}`
+          }
+        } else if (step.kind === 'select') {
+          await loc.waitFor({ state: 'visible', timeout: 6000 })
+          highlightBox = await getBoundingBox(loc)
+          await loc.selectOption(String(step.value ?? ''))
+          detail = `Đã chọn "${String(step.value ?? '')}"`
+        } else if (step.kind === 'press') {
+          highlightBox = await getBoundingBox(loc)
+          await loc.press(step.value || 'Enter')
+          await settleFrames(page, 900)
+          detail = `Nhấn phím ${step.value || 'Enter'}`
+        } else if (step.kind === 'click') {
+          await loc.waitFor({ state: 'visible', timeout: 6000 })
+          highlightBox = await getBoundingBox(loc)
+          const hrefAttr = await loc.getAttribute('href').catch(() => null)
+          const beforeUrl = page.url()
+          const beforeTextLen = await page.evaluate(() => (document.body?.innerText || '').length).catch(() => 0)
+          const beforeDomNodes = await page.evaluate(() => document.querySelectorAll('*').length).catch(() => 0)
+          const beforeExCount = await page.evaluate(() => window.performance?.getEntriesByType?.('resource')?.length || 0).catch(() => 0)
+
+          try {
+            await loc.click({ timeout: 5000 })
+          } catch (clickErr) {
+            const dismissed = await dismissBlockingOverlays(page)
+            let retriedOk = false
+            if (dismissed) {
+              const retryGrounding = await resolveTargetWithLadder(page, step, null)
+              if (retryGrounding.ok) {
+                try {
+                  await retryGrounding.locator.click({ timeout: 4000 })
+                  retriedOk = true
+                  grounding = retryGrounding
+                } catch {
+                  retriedOk = false
+                }
+              }
+            }
+            if (!retriedOk) {
+              stepStatus = 'FAILED'
+              detail = `Không thể bấm phần tử: ${String(clickErr?.message || clickErr).slice(0, 160)}`
+              interactionDefects.push({
+                ruleId: 'UI_ELEMENT_OBSCURED',
+                selector: step.selector || step.descriptor?.name || step.fallbackText || 'button',
+                detail,
+              })
+              if (!ariaPayload) ariaPayload = await observeAriaState(page)
+            }
+          }
+
+          if (stepStatus === 'PASSED') {
+            const expectsNav = Boolean(hrefAttr && !hrefAttr.startsWith('#') && !hrefAttr.startsWith('javascript:'))
+            if (expectsNav) {
+              await page.waitForURL(u => u.toString() !== beforeUrl, { timeout: 4500 }).catch(() => {})
+              if (page.url() === beforeUrl && hrefAttr.startsWith('/')) {
+                await dismissBlockingOverlays(page)
+                const retryNav = await resolveTargetWithLadder(page, step, null)
+                if (retryNav.ok) await retryNav.locator.click({ timeout: 4000 }).catch(() => {})
+                await page.waitForURL(u => u.toString() !== beforeUrl, { timeout: 3500 }).catch(() => {})
+              }
+            }
+            await settleFrames(page, expectsNav ? 700 : 1100)
+            await page.waitForLoadState('networkidle', { timeout: 1500 }).catch(() => {})
+            const afterUrl = page.url()
+            const afterTextLen = await page.evaluate(() => (document.body?.innerText || '').length).catch(() => 0)
+            const afterDomNodes = await page.evaluate(() => document.querySelectorAll('*').length).catch(() => 0)
+            const afterExCount = await page.evaluate(() => window.performance?.getEntriesByType?.('resource')?.length || 0).catch(() => 0)
+            const mutated = (
+              afterUrl !== beforeUrl
+              || Math.abs(afterTextLen - beforeTextLen) > 3
+              || Math.abs(afterDomNodes - beforeDomNodes) > 0
+              || afterExCount > beforeExCount
+            )
+            if (step.checkDeadClick && !mutated) {
+              interactionDefects.push({
+                ruleId: 'UI_DEAD_CLICK',
+                selector: step.selector || step.descriptor?.name || step.fallbackText || 'button',
+                detail: `Đã bấm "${step.label || step.selector}" nhưng sau settle không đổi URL, không gọi API và không thay đổi DOM.`,
+              })
+              detail = 'Dead Click: Bấm không thấy phản hồi'
+            } else {
+              detail = afterUrl !== beforeUrl ? `Điều hướng tới ${afterUrl}` : 'Thao tác phản hồi hợp lệ'
+            }
+          }
+        } else if (step.kind === 'assert_visible') {
+          if (ctxEntry.priorActionFailed) {
+            stepStatus = 'FAILED'
+            detail = 'Không thể xác minh kết quả vì bước thao tác trước đó đã thất bại'
+          } else {
+            const visible = await loc.isVisible().catch(() => false)
+            if (!visible) {
+              stepStatus = 'FAILED'
+              detail = `Phần tử kỳ vọng không hiển thị: ${step.selector || step.descriptor?.name || step.fallbackText}`
+            } else {
+              highlightBox = await getBoundingBox(loc)
+              detail = 'Phần tử hiển thị đúng'
+            }
+          }
+        }
+      }
+    } else if (step.kind === 'assert_url') {
+      const expected = String(step.value || '')
+      if (ctxEntry.priorActionFailed) {
+        stepStatus = 'FAILED'
+        detail = 'Không thể xác minh kết quả vì bước thao tác trước đó đã thất bại'
+      } else {
+        if (expected) {
+          await page.waitForURL(u => u.toString().toLowerCase().includes(expected.toLowerCase()), { timeout: 3500 }).catch(() => {})
+        }
+        const cur = page.url()
+        if (expected && !cur.toLowerCase().includes(expected.toLowerCase())) {
+          stepStatus = 'FAILED'
+          detail = `URL hiện tại (${cur}) không chứa '${expected}'`
+        } else {
+          detail = `URL hợp lệ: ${cur}`
+        }
+      }
+    } else if (step.kind === 'assert_text') {
+      const expected = String(step.value || '')
+      if (ctxEntry.priorActionFailed) {
+        stepStatus = 'FAILED'
+        detail = 'Không thể xác minh kết quả vì bước thao tác trước đó đã thất bại'
+      } else {
+        const bodyText = await page.evaluate(() => document.body?.innerText || '').catch(() => '')
+        if (expected && !bodyText.toLowerCase().includes(expected.toLowerCase())) {
+          stepStatus = 'FAILED'
+          detail = `Không thấy nội dung kỳ vọng: "${expected}"`
+        } else {
+          detail = `Khớp nội dung "${expected}"`
+        }
+      }
+    } else if (step.kind === 'assert_status') {
+      const exp = String(step.value || '<400')
+      const status = ctxEntry.mainStatus || 200
+      const ok = exp === '<400' ? status < 400 : status === Number(exp)
+      if (!ok) {
+        stepStatus = 'FAILED'
+        detail = `Mã HTTP thực tế ${status} không khớp kỳ vọng ${exp}`
+      } else {
+        detail = `HTTP ${status} khớp kỳ vọng ${exp}`
+      }
+    } else if (step.kind === 'assert_no_http_5xx') {
+      const fiveXx = collector.peekExchanges().filter(e => e.status >= 500)
+      if (fiveXx.length > 0) {
+        stepStatus = 'FAILED'
+        detail = `Phát hiện ${fiveXx.length} request lỗi HTTP 5xx (ví dụ ${fiveXx[0].url})`
+      } else {
+        detail = 'Không có request HTTP 5xx'
+      }
+    } else if (step.kind === 'assert_access_denied') {
+      const curUrl = page.url().toLowerCase()
+      const bodyText = await page.evaluate(() => (document.body?.innerText || '').toLowerCase()).catch(() => '')
+      const denied = (
+        ctxEntry.mainStatus === 401 || ctxEntry.mainStatus === 403
+        || curUrl.includes('login') || curUrl.includes('signin') || curUrl.includes('unauthorized') || curUrl.includes('403')
+        || /forbidden|unauthorized|access denied|không có quyền|truy cập bị từ chối/.test(bodyText)
+      )
+      if (!denied) {
+        stepStatus = 'FAILED'
+        detail = `Cảnh báo RBAC: vai trò '${roleKey}' vẫn truy cập được tài nguyên bảo vệ (HTTP ${ctxEntry.mainStatus}, URL ${page.url()})`
+        interactionDefects.push({
+          ruleId: 'SEC_RBAC_BYPASS_SUSPECT',
+          selector: page.url(),
+          detail,
+        })
+      } else {
+        detail = `Phân quyền chặn truy cập trái phép đúng chuẩn (HTTP ${ctxEntry.mainStatus})`
+      }
+    }
+  } catch (err) {
+    stepStatus = 'FAILED'
+    detail = String(err?.message || err).slice(0, 220)
+  }
+
+  const shot = await takeShot(page)
+  if (shot) ctxEntry.lastScreenshot = shot
+  const stepLog = {
+    stepNumber: stepNum,
+    action: step.label || `${step.kind} ${step.selector || step.url || ''}`.trim(),
+    status: stepStatus,
+    durationMs: Date.now() - sStart,
+    detail,
+    screenshot: shot,
+    highlightBox,
+    currentUrl: page.url(),
+  }
+  return {
+    ok: true,
+    stepLog,
+    grounding: {
+      ok: grounding.ok,
+      kind: grounding.ok ? 'resolved' : grounding.kind,
+      rung: grounding.rung,
+      ref: grounding.ref || null,
+      candidates: grounding.candidates || [],
+      ...(resolvedDescriptor ? { resolvedDescriptor } : {}),
+    },
+    interactionDefects,
+    mainStatus: ctxEntry.mainStatus || 200,
+    currentUrl: page.url(),
+    screenshot: shot,
+    ...(ariaPayload ? { ariaSnapshot: ariaPayload.ariaSnapshot, elements: ariaPayload.elements } : {}),
+  }
+}
+
+async function startInteractiveSession(rl) {
+  const { chromium } = await loadPlaywright()
+  const executablePath = findChromeExecutable()
+  const browser = await chromium.launch({
+    headless: true,
+    ...(executablePath ? { executablePath } : {}),
+    args: ['--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage'],
+  })
+  const contexts = new Map()
+  let roleStates = {}
+
+  const handleCommand = async cmd => {
+    const reqId = cmd.reqId
+    const reply = obj => emit({ reqId, ...obj })
+    try {
+      if (cmd.action === 'bootstrap_roles') {
+        const res = await bootstrapRoleSessions(browser, cmd.authProfiles || [], cmd.allowedHosts || [])
+        roleStates = res.roleStates
+        reply({ ok: true, roles: Object.keys(roleStates), failedRoles: res.failedRoles })
+        return
+      }
+      if (cmd.action === 'open_context') {
+        const contextId = String(cmd.contextId || `ctx-${Date.now()}`)
+        const roleKey = String(cmd.role || 'guest').trim().toLowerCase()
+        const storageState = roleStates[roleKey]
+        const context = await browser.newContext({
+          viewport: { width: 1280, height: 760 },
+          ignoreHTTPSErrors: true,
+          ...(storageState ? { storageState } : {}),
+        })
+        const page = await context.newPage()
+        const collector = await attachCollectors(page, cmd.allowedHosts || [])
+        contexts.set(contextId, {
+          context,
+          page,
+          collector,
+          roleKey,
+          mainStatus: 0,
+          priorActionFailed: false,
+          lastScreenshot: '',
+        })
+        reply({ ok: true, contextId })
+        return
+      }
+      if (cmd.action === 'observe_aria') {
+        const ctxEntry = contexts.get(String(cmd.contextId || ''))
+        if (!ctxEntry) {
+          reply({ ok: false, error: `Unknown contextId: ${cmd.contextId}` })
+          return
+        }
+        const obs = await observeAriaState(ctxEntry.page)
+        const title = await ctxEntry.page.title().catch(() => '')
+        const screenshot = cmd.includeScreenshot ? await takeShot(ctxEntry.page) : ''
+        const recentExchanges = ctxEntry.collector.peekExchanges().slice(-12).map(e => ({
+          method: e.method,
+          url: e.url,
+          status: e.status,
+          resourceType: e.resourceType,
+        }))
+        reply({
+          ok: true,
+          url: ctxEntry.page.url(),
+          title,
+          mainStatus: ctxEntry.mainStatus || 200,
+          ariaSnapshot: obs.ariaSnapshot,
+          elements: obs.elements,
+          recentExchanges,
+          screenshot,
+        })
+        return
+      }
+      if (cmd.action === 'execute_step') {
+        const ctxEntry = contexts.get(String(cmd.contextId || ''))
+        if (!ctxEntry) {
+          reply({ ok: false, error: `Unknown contextId: ${cmd.contextId}` })
+          return
+        }
+        if (cmd.markPriorFailed !== undefined) {
+          ctxEntry.priorActionFailed = Boolean(cmd.markPriorFailed)
+        }
+        const res = await executeSingleInteractiveStep(ctxEntry, cmd.step || {}, Number(cmd.stepNumber || 1))
+        reply(res)
+        return
+      }
+      if (cmd.action === 'set_prior_failed') {
+        const ctxEntry = contexts.get(String(cmd.contextId || ''))
+        if (ctxEntry) ctxEntry.priorActionFailed = Boolean(cmd.value)
+        reply({ ok: true })
+        return
+      }
+      if (cmd.action === 'flush_and_close_context') {
+        const cid = String(cmd.contextId || '')
+        const ctxEntry = contexts.get(cid)
+        if (!ctxEntry) {
+          reply({ ok: true, dom: {}, exchanges: [], consoleErrors: [], pageErrors: [], failedRequests: [], requestCounts: {}, finalUrl: '' })
+          return
+        }
+        contexts.delete(cid)
+        const fallbackDom = { url: ctxEntry.page.url(), title: '', headings: [], excerpt: '', domMetrics: {}, rawHtml: '' }
+        const dom = await withTimeout(inspectDom(ctxEntry.page).catch(() => fallbackDom), 4000, fallbackDom)
+        const net = await ctxEntry.collector.flush()
+        const finalUrl = dom.url || ctxEntry.page.url()
+        await withTimeout(ctxEntry.context.close().catch(() => {}), 3000)
+        reply({
+          ok: true,
+          finalUrl,
+          mainStatus: ctxEntry.mainStatus || 200,
+          screenshot: ctxEntry.lastScreenshot,
+          dom,
+          ...net,
+        })
+        return
+      }
+      if (cmd.action === 'shutdown') {
+        for (const [, entry] of contexts) {
+          await withTimeout(entry.context.close().catch(() => {}), 2000)
+        }
+        contexts.clear()
+        await withTimeout(browser.close().catch(() => {}), 3000)
+        reply({ ok: true })
+        process.exit(0)
+        return
+      }
+      reply({ ok: false, error: `Unknown interactive action: ${cmd.action}` })
+    } catch (err) {
+      reply({ ok: false, error: String(err?.message || err) })
+    }
+  }
+
+  rl.on('line', line => {
+    if (!line.trim()) return
+    let cmd
+    try {
+      cmd = JSON.parse(line)
+    } catch {
+      return
+    }
+    // Execute concurrently across independent contexts without blocking stdin loop
+    void handleCommand(cmd)
+  })
+  rl.on('close', async () => {
+    for (const [, entry] of contexts) {
+      await withTimeout(entry.context.close().catch(() => {}), 1500)
+    }
+    await withTimeout(browser.close().catch(() => {}), 2000)
+    process.exit(0)
+  })
+}
+
 const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity })
+let initialized = false
 rl.on('line', async line => {
-  if (!line.trim()) return
+  if (initialized || !line.trim()) return
+  initialized = true
   try {
     const cmd = JSON.parse(line)
+    if (cmd.action === 'interactive_session') {
+      await startInteractiveSession(rl)
+      emit({ reqId: cmd.reqId, ok: true, mode: 'interactive_session' })
+      return
+    }
     await runSession(cmd)
   } catch (err) {
     emit({ ok: false, error: String(err?.message || err) })
-  } finally {
-    process.exit(0)
   }
+  process.exit(0)
 })

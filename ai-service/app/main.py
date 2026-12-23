@@ -7,9 +7,12 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from jsonschema import validators, exceptions as schema_errors
 from pydantic import ValidationError
 from .model import NvidiaModel
+from .auth_discovery import attempt_auto_signup_and_login
 from .browser_agent import stream_autonomous_browser_run
+from .case_investigator import investigate_case
 from .doc_chatbot import DocKnowledgeBase
 from .github_context import fetch_github_code_summary
+from .product_memory import curate_post_run_memory
 from .project_agent import _crawl_target, handle_project_agent_chat
 from .project_planner import (
     analyze_project_and_ask_questions,
@@ -23,7 +26,7 @@ from .schemas import (
     ValidateMockDataRequest, ExplainSuiteCaseRequest, ExplainSuiteCaseResponse,
     BrowserAgentRunRequest, DocChatRequest, ProjectAnalyzeRequest,
     ProjectGeneratePlanRequest, ProjectRefinePlanRequest, ProjectAgentChatRequest,
-    SummarizeRunReportRequest,
+    SummarizeRunReportRequest, CurateMemoryRequest, AutoSignupRequest, InvestigateCaseRequest,
 )
 
 app = FastAPI(title="LoadSense Browser Agent & AI Service", version="0.5.0")
@@ -56,6 +59,7 @@ def health():
         "aiEnabled": enabled,
         "modelStatus": "CONFIGURED" if enabled else "NOT_CONFIGURED",
         "modelName": model.model_name() if enabled else None,
+        "modelTiers": model.tier_summary() if enabled else {"planner": None, "fast": None, "vision": None},
         "browserAgentEnabled": True,
         "docsEnabled": True,
     }
@@ -423,6 +427,10 @@ def browser_agent_run_stream(request: BrowserAgentRunRequest):
             auth_profiles=request.authProfiles or None,
             normalized_spec=request.normalizedSpec,
             concurrency=request.concurrency,
+            cached_locators=request.cachedLocators or None,
+            gate_run=request.gateRun,
+            knowledge_items=request.knowledgeItems or None,
+            previous_use_cases=request.previousRunUseCases or None,
         ):
             yield json.dumps(event, ensure_ascii=False) + "\n"
 
@@ -444,6 +452,10 @@ def browser_agent_run(request: BrowserAgentRunRequest):
         auth_profiles=request.authProfiles or None,
         normalized_spec=request.normalizedSpec,
         concurrency=request.concurrency,
+        cached_locators=request.cachedLocators or None,
+        gate_run=request.gateRun,
+        knowledge_items=request.knowledgeItems or None,
+        previous_use_cases=request.previousRunUseCases or None,
     ):
         if event.get("type") == "RUN_SUMMARY":
             summary = event
@@ -498,8 +510,19 @@ def project_generate_plan(request: ProjectGeneratePlanRequest):
         prompt_scope=request.promptScope,
         model=model,
         previous_groups=request.previousPlan,
+        knowledge_items=request.knowledgeItems or None,
+        case_registry=request.caseRegistry or None,
     )
-    return {"normalizedSpec": spec, "useCases": groups, "diff": diff}
+    return {"normalizedSpec": spec, "useCases": groups, "diff": diff, "gateReport": diff.get("gateReport")}
+
+
+@app.post("/agent/projects/auto-signup")
+def project_auto_signup(request: AutoSignupRequest):
+    return attempt_auto_signup_and_login(
+        target_url=request.targetUrl,
+        allowed_hosts=request.allowedHosts,
+        signup_url=request.signupUrl,
+    )
 
 
 @app.post("/agent/projects/refine-plan")
@@ -513,7 +536,7 @@ def project_refine_plan(request: ProjectRefinePlanRequest):
         auth_roles=request.authRoles,
         model=model,
     )
-    return {"useCases": groups, "diff": diff, "assistantMessage": msg}
+    return {"useCases": groups, "diff": diff, "gateReport": diff.get("gateReport"), "assistantMessage": msg}
 
 
 @app.post("/agent/projects/chat")
@@ -530,7 +553,25 @@ def summarize_run_report(request: SummarizeRunReportRequest):
         bottleneck_report=request.bottleneckReport,
         normalized_spec=request.normalizedSpec,
         model=model,
+        previous_use_cases=request.previousRunUseCases or None,
+        heal_proposals=request.healProposals or None,
+        telemetry=request.telemetry,
+        served_knowledge_ids=request.servedKnowledgeIds or None,
     )
+
+
+@app.post("/agent/memory/curate")
+def curate_memory(request: CurateMemoryRequest):
+    return curate_post_run_memory(
+        run_summary=request.runSummary,
+        existing_items=request.existingItems,
+        run_id=request.runId,
+    )
+
+
+@app.post("/agent/cases/investigate")
+def agent_investigate_case(request: InvestigateCaseRequest):
+    return investigate_case(request.model_dump(), model=model)
 
 
 @app.get("/docs/articles")

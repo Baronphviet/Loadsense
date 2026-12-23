@@ -172,6 +172,39 @@ export default function AiRunReportPanel({ suite, onCopyText }) {
             {report.executiveSummary}
           </p>
 
+          {(suite?.regressionDiff?.hasBaseline || report?.regressionDiff?.hasBaseline) && (() => {
+            const rd = suite?.regressionDiff?.hasBaseline ? suite.regressionDiff : report.regressionDiff
+            return (
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center', borderTop: '1px solid var(--border-hairline)', paddingTop: 8 }}>
+                <span className="block-label" style={{ marginRight: 4 }}>So sánh hồi quy:</span>
+                <span className={`status-pill ${(rd.newFailures?.length || 0) > 0 ? 'failed' : 'passed'}`}>
+                  Mới lỗi: {rd.newFailures?.length || 0}
+                </span>
+                <span className="status-pill passed">Đã khắc phục: {rd.fixedCases?.length || 0}</span>
+                <span className="mono-badge subtle">Lỗi lặp lại: {rd.persistentFailures?.length || 0}</span>
+                {rd.summaryText && <span style={{ fontSize: 12, color: 'var(--fg-secondary)' }}>{rd.summaryText}</span>}
+              </div>
+            )
+          })()}
+
+          {(suite?.telemetry || report?.telemetry) && (() => {
+            const tm = suite?.telemetry || report.telemetry
+            const hitRate = tm?.cache?.hitRate ?? tm?.cacheHitRate ?? 0
+            const healed = tm?.healedSteps ?? 0
+            const tokens = tm?.totalTokens ?? 0
+            const fastCalls = tm?.callsByTier?.fast ?? 0
+            const plannerCalls = tm?.callsByTier?.planner ?? 0
+            return (
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center', borderTop: '1px solid var(--border-hairline)', paddingTop: 8 }}>
+                <span className="block-label">Hiệu quả AI:</span>
+                <span className="mono-badge">Cache Hit: {number(hitRate, 1)}%</span>
+                <span className="mono-badge">Self-Healed: {number(healed)}</span>
+                <span className="mono-badge subtle">Tokens: {number(tokens)}</span>
+                <span className="mono-badge subtle">Calls: fast={fastCalls} · planner={plannerCalls}</span>
+              </div>
+            )
+          })()}
+
           {report.nextRecommendations?.length > 0 && (
             <div style={{ borderTop: '1px solid var(--border-hairline)', paddingTop: 8 }}>
               <span className="block-label">Khuyến nghị hành động</span>

@@ -39,7 +39,18 @@ export const statusLabels = {
   COMPLETED: 'Hoàn thành',
   STOPPED: 'Đã dừng',
   FAILED: 'Thất bại',
+  BLOCKED: 'Bị chặn',
   IDLE: 'Sẵn sàng',
+}
+
+export function resolveMediaUrl(src, token) {
+  if (!src) return ''
+  const s = String(src)
+  if (s.startsWith('/api/') && token && !s.includes('access_token=')) {
+    const sep = s.includes('?') ? '&' : '?'
+    return `${BASE}${s}${sep}access_token=${encodeURIComponent(token)}`
+  }
+  return s
 }
 
 export const number = (value, digits = 0) => new Intl.NumberFormat('vi-VN', { maximumFractionDigits: digits }).format(value || 0)

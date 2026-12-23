@@ -166,21 +166,30 @@ class V3AgentAndChatbotTest(unittest.TestCase):
             self.assertIsNone(rg["cardType"])
         mock_crawl.assert_not_called()
 
-        # CONFIRM_SETUP_AND_EXPLORE runs crawl + explorationNotes + dynamic plan in one pass
+        # CONFIRM_SETUP_AND_EXPLORE defaults to Explore-First (CLARIFICATION before PLAN_DIFF)
         r_conf = handle_project_agent_chat({
             "cardAction": {"type": "CONFIRM_SETUP_AND_EXPLORE"},
             "projectState": {"baseUrl": "http://localhost:3000/", "onboardingStatus": "DRAFT"},
         }, model=NvidiaModel())
-        self.assertEqual(r_conf["actionType"], "CONFIRM_SETUP_AND_EXPLORE")
-        self.assertEqual(r_conf["cardType"], "PLAN_DIFF")
+        self.assertEqual(r_conf["actionType"], "SETUP_AND_RECON")
+        self.assertEqual(r_conf["cardType"], "CLARIFICATION")
         self.assertTrue(r_conf["updatedState"].get("explorationNotes"))
-        self.assertTrue(r_conf["updatedState"].get("proposedPlan"))
+        self.assertTrue(r_conf["updatedState"].get("explorationRecord"))
         mock_crawl.assert_called_once()
+
+        # When user explicitly passes generatePlanNow=True, it generates PLAN_DIFF immediately
+        r_plan = handle_project_agent_chat({
+            "cardAction": {"type": "CONFIRM_SETUP_AND_EXPLORE", "generatePlanNow": True},
+            "projectState": {"baseUrl": "http://localhost:3000/", "onboardingStatus": "DRAFT"},
+        }, model=NvidiaModel())
+        self.assertEqual(r_plan["actionType"], "CONFIRM_SETUP_AND_EXPLORE")
+        self.assertEqual(r_plan["cardType"], "PLAN_DIFF")
+        self.assertTrue(r_plan["updatedState"].get("proposedPlan"))
 
         # Slash commands /setup, /run, /failures
         rs = handle_project_agent_chat({"message": "/setup", "projectState": {"baseUrl": "http://localhost:3000/"}}, model=NvidiaModel())
         self.assertEqual(rs["actionType"], "PROPOSE_SETUP")
-        rr = handle_project_agent_chat({"message": "/run", "projectState": {"baseUrl": "http://localhost:3000/", "committedCases": r_conf["updatedState"]["proposedPlan"]}}, model=NvidiaModel())
+        rr = handle_project_agent_chat({"message": "/run", "projectState": {"baseUrl": "http://localhost:3000/", "committedCases": r_plan["updatedState"]["proposedPlan"]}}, model=NvidiaModel())
         self.assertEqual(rr["actionType"], "EXECUTE_TESTS")
         self.assertIsNotNone(rr["triggerRun"])
         rf = handle_project_agent_chat({"message": "/failures", "projectState": {"baseUrl": "http://localhost:3000/"}}, model=NvidiaModel())

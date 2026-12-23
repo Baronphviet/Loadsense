@@ -6,7 +6,8 @@ COPY src src
 RUN mvn -B package -DskipTests
 FROM eclipse-temurin:17-jre-alpine
 WORKDIR /app
-RUN addgroup -S loadsense && adduser -S loadsense -G loadsense
+RUN addgroup -S loadsense && adduser -S loadsense -G loadsense \
+ && mkdir -p /data/project-media && chown -R loadsense:loadsense /data/project-media
 COPY --from=build /app/target/core-0.0.1-SNAPSHOT.jar app.jar
 USER loadsense
 EXPOSE 8080

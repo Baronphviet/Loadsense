@@ -24,7 +24,7 @@ public class WebSocketConfig implements WebSocketMessageBrokerConfigurer {
         this.jwt=jwt; this.executions=executions; this.suites=suites; this.origins=origins;
     }
     @Override public void registerStompEndpoints(StompEndpointRegistry registry) {
-        registry.addEndpoint("/ws").setAllowedOrigins(origins);
+        registry.addEndpoint("/ws").setAllowedOriginPatterns(origins);
     }
     @Override public void configureMessageBroker(MessageBrokerRegistry registry) {
         registry.enableSimpleBroker("/queue"); registry.setUserDestinationPrefix("/user");

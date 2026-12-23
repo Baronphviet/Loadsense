@@ -3,16 +3,25 @@ from __future__ import annotations
 
 import json
 import os
+import queue
 import re
 import subprocess
 import unicodedata
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
 from urllib.parse import urlparse
 
-from .model import NvidiaModel
-from .report_synthesizer import synthesize_ai_run_report
+from .action_cache import ActionLocatorCache
+from .healing_engine import HealingBudget, can_heal_step, reground_step_with_llm
+from .model import NvidiaModel, TokenTracker
+from .product_memory import curate_post_run_memory, select_relevant_memory
+from .pw_bridge import PlaywrightBridgeError, PlaywrightSessionBridge
+from .report_synthesizer import compute_regression_diff, synthesize_ai_run_report
+from .safety import SecretRedactor
+from .semantic_verifier import verify_semantic_condition
+from .verdict_classifier import classify_case_verdict
 from .vulnerability_auditor import VulnerabilityAndDefectAuditor
 
 PW_WORKER_PATH = Path(__file__).resolve().parent / "pw_worker.mjs"
@@ -516,6 +525,9 @@ def _render_playwright_code(cid: str, tc: dict[str, Any]) -> str:
         elif kind == "assert_visible":
             loc_expr = f"page.locator({json.dumps(sel)})" if sel else f"page.getByText({json.dumps(fb or 'body', ensure_ascii=False)})"
             pw_lines.append(f"  await expect({loc_expr}.first()).toBeVisible();")
+        elif kind == "assert_semantic":
+            cond = str(s.get("value") or s.get("label") or "expected condition")
+            pw_lines.append(f"  // Semantic assertion verified by LoadSense AI Verifier: {cond}")
         elif kind == "assert_status":
             val = str(s.get("value", "<400"))
             if val == "<400":
@@ -526,6 +538,31 @@ def _render_playwright_code(cid: str, tc: dict[str, Any]) -> str:
             pw_lines.append("  // Verified zero HTTP 5xx network responses during execution")
     pw_lines.append("});")
     return "\n".join(pw_lines)
+
+
+def classify_triage_category(
+    case_findings: list[dict[str, Any]],
+    step_events: list[dict[str, Any]],
+    done_payload: dict[str, Any],
+) -> str:
+    """Classify a failed case into the 8 standard triage categories (inspired by agent-qa)."""
+    failed_steps = [s for s in (step_events or []) if s.get("status") == "FAILED"]
+    combined_detail = " ".join(str(s.get("detail") or "") for s in failed_steps).lower()
+    if any(k in combined_detail for k in ("quá thời gian", "timeout", "vượt quá giới hạn")):
+        return "TIMEOUT"
+    if any(k in combined_detail for k in ("browser closed", "target closed", "bridge closed", "disconnected")):
+        return "BROWSER_DISCONNECT"
+    if any(f.get("httpStatus") in (401, 403) or f.get("ruleId") == "SEC_RBAC_BYPASS_SUSPECT" for f in (case_findings or [])):
+        return "AUTH_BLOCKED"
+    if any(k in combined_detail for k in ("không tìm thấy phần tử", "nhiều phần tử trùng khớp", "không thể bấm phần tử")):
+        return "ELEMENT_NOT_FOUND"
+    if any(f.get("domain") in ("HTTP_CONTRACT", "SPA_RUNTIME") and f.get("severity") in ("CRITICAL", "HIGH") for f in (case_findings or [])):
+        return "APP_BUG"
+    if any(k in combined_detail for k in ("không khớp kỳ vọng", "không thấy nội dung", "không chứa", "không hiển thị", "assert_semantic", "fill-verify", "rbac")):
+        return "ASSERTION_FAILURE"
+    if not done_payload.get("ok", True):
+        return "INFRASTRUCTURE"
+    return "UNKNOWN_FAILURE"
 
 
 def _normalize_planned_groups(planned_groups: list[dict[str, Any]], target_url: str, max_cases: int) -> list[dict[str, Any]]:
@@ -580,12 +617,22 @@ def stream_autonomous_browser_run(
     auth_profiles: list[dict[str, Any]] | None = None,
     normalized_spec: dict[str, Any] | None = None,
     concurrency: int = 3,
+    cached_locators: list[dict[str, Any]] | None = None,
+    gate_run: bool = False,
+    knowledge_items: list[dict[str, Any]] | None = None,
+    previous_use_cases: list[dict[str, Any]] | None = None,
 ) -> Iterator[dict[str, Any]]:
-    """Executes real Playwright exploration + pooled parallel execution, yielding NDJSON event dicts."""
+    """Executes real Playwright exploration + hybrid cached/self-healing execution, yielding NDJSON events."""
     model = model or NvidiaModel()
     max_cases = max(1, min(60, int(max_cases or 24)))
     parsed = urlparse(target_url)
     hosts = list(dict.fromkeys([*(allowed_hosts or []), *([parsed.hostname] if parsed.hostname else [])]))
+    redactor = SecretRedactor.from_context(auth_roles=auth_profiles)
+    tracker = TokenTracker(max_calls=max(16, max_cases * 2))
+    locator_cache = ActionLocatorCache(cached_locators)
+    selected_memory = select_relevant_memory(knowledge_items, [target_url], prompt_scope)
+    served_knowledge_ids = selected_memory["servedIds"]
+    heal_proposals: list[dict[str, Any]] = []
 
     auditor = VulnerabilityAndDefectAuditor()
     if planned_cases:
@@ -692,16 +739,271 @@ def stream_autonomous_browser_run(
     steps_by_case: dict[str, list[dict[str, Any]]] = {c["id"]: [] for c in batch_cases}
     completed_by_id: dict[str, dict[str, Any]] = {}
 
-    for evt in _run_pw_command({
-        "action": "run_batch",
-        "cases": batch_cases,
-        "authProfiles": auth_profiles or [],
-        "allowedHosts": hosts,
-        "concurrency": max(1, min(4, int(concurrency or 3))),
-    }):
+    def _run_interactive_batch(event_queue: queue.Queue[dict[str, Any] | None]) -> None:
+        max_workers = max(1, min(4, int(concurrency or 3), max(1, len(batch_cases))))
+        bridge = PlaywrightSessionBridge()
+        failed_roles: set[str] = set()
+        try:
+            bridge.start()
+            if auth_profiles:
+                boot = bridge.call("bootstrap_roles", {"authProfiles": auth_profiles, "allowedHosts": hosts}, timeout_s=60.0)
+                failed_roles = {str(r).lower() for r in (boot.get("failedRoles") or [])}
+
+            def _exec_one_case(bc: dict[str, Any]) -> None:
+                cid = bc["id"]
+                role = bc.get("role", "guest")
+                steps = bc.get("steps") or []
+                ctx_id = f"ctx-{cid}"
+                budget = HealingBudget(max_per_step=2, max_per_case=5)
+                event_queue.put({"event": "case_started", "caseId": cid})
+                step_logs: list[dict[str, Any]] = []
+                interaction_defects: list[dict[str, Any]] = []
+                case_started = datetime.now(timezone.utc)
+                prior_failed = False
+                last_url = bc.get("targetUrl") or target_url
+                main_status = 200
+                last_shot = ""
+                case_ok = True
+                try:
+                    bridge.call("open_context", {"contextId": ctx_id, "role": role, "allowedHosts": hosts}, timeout_s=20.0)
+                    for s_idx, raw_step in enumerate(steps, start=1):
+                        step = dict(raw_step) if isinstance(raw_step, dict) else {"kind": "goto", "url": last_url, "label": str(raw_step)}
+                        elapsed_s = (datetime.now(timezone.utc) - case_started).total_seconds()
+                        if elapsed_s > 60.0:
+                            timeout_log = {
+                                "stepNumber": s_idx,
+                                "action": step.get("label") or f"{step.get('kind')} timeout",
+                                "status": "FAILED",
+                                "durationMs": int(elapsed_s * 1000),
+                                "detail": "Quá thời gian thực thi tối đa cho phép của kịch bản (60s)",
+                                "screenshot": last_shot,
+                                "highlightBox": None,
+                                "currentUrl": last_url,
+                            }
+                            step_logs.append(timeout_log)
+                            event_queue.put({"event": "step", "caseId": cid, "step": timeout_log})
+                            break
+
+                        kind = str(step.get("kind") or "").lower()
+                        if kind == "assert_semantic":
+                            obs = bridge.call("observe_aria", {"contextId": ctx_id, "includeScreenshot": True}, timeout_s=15.0)
+                            ver = verify_semantic_condition(
+                                condition=str(step.get("value") or step.get("label") or ""),
+                                aria_snapshot=str(obs.get("ariaSnapshot") or ""),
+                                page_url=str(obs.get("url") or last_url),
+                                page_title=str(obs.get("title") or ""),
+                                http_status=int(obs.get("mainStatus") or main_status),
+                                console_errors=[],
+                                recent_exchanges=obs.get("recentExchanges") or [],
+                                model=model,
+                                redactor=redactor,
+                                tracker=tracker,
+                            )
+                            shot = obs.get("screenshot") or ""
+                            if shot:
+                                last_shot = shot
+                            cite_note = f" | Bằng chứng: {'; '.join(ver['citedEvidence'][:2])}" if ver["citedEvidence"] else ""
+                            sem_log = {
+                                "stepNumber": s_idx,
+                                "action": step.get("label") or f"assert_semantic: {step.get('value', '')}",
+                                "status": "PASSED" if ver["passed"] else "FAILED",
+                                "durationMs": 0,
+                                "detail": f"[{ver['verdict']}] {ver['reasoning']}{cite_note}".strip()[:300],
+                                "screenshot": shot,
+                                "highlightBox": None,
+                                "currentUrl": str(obs.get("url") or last_url),
+                            }
+                            step_logs.append(sem_log)
+                            event_queue.put({"event": "step", "caseId": cid, "step": sem_log})
+                            continue
+
+                        # Hybrid cache lookup (0-token deterministic replay for cacheable interactive steps)
+                        used_cache = False
+                        cached_desc = locator_cache.lookup(last_url, role, step)
+                        if cached_desc is not None:
+                            step["descriptor"] = cached_desc
+                            used_cache = True
+                            tracker.cache_hits += 1
+                        elif kind in ("click", "fill", "select", "press"):
+                            tracker.cache_misses += 1
+
+                        res = bridge.call(
+                            "execute_step",
+                            {"contextId": ctx_id, "step": step, "stepNumber": s_idx, "markPriorFailed": prior_failed},
+                            timeout_s=30.0,
+                        )
+                        if not res.get("ok"):
+                            case_ok = False
+                            err_log = {
+                                "stepNumber": s_idx,
+                                "action": step.get("label") or kind,
+                                "status": "FAILED",
+                                "durationMs": 0,
+                                "detail": str(res.get("error") or "Lỗi giao tiếp với Playwright worker"),
+                                "screenshot": last_shot,
+                                "highlightBox": None,
+                                "currentUrl": last_url,
+                            }
+                            step_logs.append(err_log)
+                            event_queue.put({"event": "step", "caseId": cid, "step": err_log})
+                            prior_failed = True
+                            continue
+
+                        step_log = res["stepLog"]
+                        grounding = res.get("grounding") or {}
+                        last_url = res.get("currentUrl") or last_url
+                        main_status = int(res.get("mainStatus") or main_status)
+                        if res.get("screenshot"):
+                            last_shot = res["screenshot"]
+
+                        # Bounded Staging-Gated Self-Healing (ONLY for interactive action steps, NEVER assertions!)
+                        healed_info = None
+                        while (
+                            step_log.get("status") == "FAILED"
+                            and grounding.get("kind") in ("NOT_FOUND", "AMBIGUOUS")
+                            and can_heal_step(step)
+                            and budget.can_heal(s_idx)
+                            and model.is_configured()
+                        ):
+                            if used_cache:
+                                locator_cache.record_miss(last_url, role, step)
+                            budget.consume(s_idx)
+                            heal_res = reground_step_with_llm(
+                                case_id=cid,
+                                step_number=s_idx,
+                                step=step,
+                                failure_kind=str(grounding.get("kind") or "NOT_FOUND"),
+                                candidates=grounding.get("candidates") or [],
+                                aria_snapshot=str(res.get("ariaSnapshot") or ""),
+                                elements=res.get("elements") or [],
+                                page_url=last_url,
+                                model=model,
+                                redactor=redactor,
+                                tracker=tracker,
+                            )
+                            if not heal_res:
+                                break
+                            retry_res = bridge.call(
+                                "execute_step",
+                                {"contextId": ctx_id, "step": heal_res["healedStep"], "stepNumber": s_idx, "markPriorFailed": prior_failed},
+                                timeout_s=30.0,
+                            )
+                            if not retry_res.get("ok"):
+                                break
+                            res = retry_res
+                            step_log = retry_res["stepLog"]
+                            grounding = retry_res.get("grounding") or {}
+                            last_url = retry_res.get("currentUrl") or last_url
+                            main_status = int(retry_res.get("mainStatus") or main_status)
+                            if retry_res.get("screenshot"):
+                                last_shot = retry_res["screenshot"]
+                            if step_log.get("status") == "PASSED":
+                                healed_info = heal_res
+                                tracker.healed_steps += 1
+                                step_log["detail"] = f"[Self-Healed · {heal_res['reason']}] {step_log.get('detail', '')}".strip()[:260]
+                                locator_cache.record_verified(last_url, role, step, heal_res["newDescriptor"])
+                                break
+                            step = heal_res["healedStep"]
+
+                        if healed_info is not None:
+                            event_queue.put({
+                                "event": "step_healed",
+                                "caseId": cid,
+                                "stepNumber": s_idx,
+                                "reason": healed_info["reason"],
+                                "confidence": healed_info["confidence"],
+                            })
+                            event_queue.put({"event": "heal_proposed", "proposal": healed_info["proposal"]})
+                        elif step_log.get("status") == "PASSED" and kind in ("click", "fill", "select", "press"):
+                            el_desc = step.get("descriptor") or grounding.get("resolvedDescriptor")
+                            if isinstance(el_desc, dict) and el_desc and not used_cache:
+                                locator_cache.record_verified(last_url, role, step, el_desc)
+
+                        interaction_defects.extend(res.get("interactionDefects") or [])
+                        if step_log.get("status") == "FAILED" and kind in ("goto", "fill", "click", "select", "press"):
+                            prior_failed = True
+                            bridge.call("set_prior_failed", {"contextId": ctx_id, "value": True}, timeout_s=5.0)
+                        step_logs.append(step_log)
+                        event_queue.put({"event": "step", "caseId": cid, "step": step_log})
+                except PlaywrightBridgeError as exc:
+                    case_ok = False
+                    step_logs.append({
+                        "stepNumber": len(step_logs) + 1,
+                        "action": bc.get("targetUrl") or "Browser step",
+                        "status": "FAILED",
+                        "durationMs": 0,
+                        "detail": str(exc)[:220],
+                        "screenshot": last_shot,
+                        "highlightBox": None,
+                        "currentUrl": last_url,
+                    })
+                finally:
+                    flushed = {}
+                    try:
+                        flushed = bridge.call("flush_and_close_context", {"contextId": ctx_id}, timeout_s=15.0)
+                    except Exception:
+                        flushed = {}
+                    elapsed_ms = int((datetime.now(timezone.utc) - case_started).total_seconds() * 1000)
+                    done_result = {
+                        "ok": case_ok and flushed.get("ok", False),
+                        "status": int(flushed.get("mainStatus") or main_status or 200),
+                        "latencyMs": elapsed_ms,
+                        "finalUrl": flushed.get("finalUrl") or last_url,
+                        "screenshot": flushed.get("screenshot") or last_shot,
+                        "stepLogs": step_logs,
+                        "interactionDefects": interaction_defects,
+                        "dom": flushed.get("dom") or {},
+                        "exchanges": flushed.get("exchanges") or [],
+                        "consoleErrors": flushed.get("consoleErrors") or [],
+                        "pageErrors": flushed.get("pageErrors") or [],
+                        "failedRequests": flushed.get("failedRequests") or [],
+                        "requestCounts": flushed.get("requestCounts") or {},
+                        "authBootstrapFailed": str(role or "guest").lower() in failed_roles,
+                    }
+                    event_queue.put({"event": "case_done", "caseId": cid, "result": done_result})
+
+            with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                futures = [pool.submit(_exec_one_case, bc) for bc in batch_cases]
+                for fut in futures:
+                    fut.result()
+        except Exception as exc:
+            event_queue.put({"event": "worker_error", "error": str(exc)})
+        finally:
+            bridge.close()
+            event_queue.put(None)
+
+    def _iter_batch_events() -> Iterator[dict[str, Any]]:
+        ev_q: queue.Queue[dict[str, Any] | None] = queue.Queue()
+        import threading
+        t = threading.Thread(target=_run_interactive_batch, args=(ev_q,), daemon=True)
+        t.start()
+        while True:
+            item = ev_q.get()
+            if item is None:
+                break
+            yield item
+        t.join(timeout=5)
+
+    for evt in _iter_batch_events():
         ev_type = evt.get("event")
         cid = evt.get("caseId")
-        if ev_type == "case_started" and cid in case_lookup:
+        if ev_type == "worker_error":
+            yield {"type": "RUN_ERROR", "error": evt.get("error", "Playwright interactive session error")}
+            return
+        elif ev_type == "step_healed" and cid in case_lookup:
+            yield {
+                "type": "STEP_HEALED",
+                "caseId": cid,
+                "stepNumber": evt.get("stepNumber"),
+                "reason": evt.get("reason"),
+                "confidence": evt.get("confidence"),
+            }
+        elif ev_type == "heal_proposed":
+            prop = evt.get("proposal")
+            if isinstance(prop, dict):
+                heal_proposals.append(prop)
+                yield {"type": "HEAL_PROPOSED", "proposal": prop}
+        elif ev_type == "case_started" and cid in case_lookup:
             uc_title, tc = case_lookup[cid]
             yield {"type": "CASE_STARTED", "caseId": cid, "name": tc["name"], "ucTitle": uc_title}
         elif ev_type == "step" and cid in case_lookup:
@@ -795,9 +1097,29 @@ def stream_autonomous_browser_run(
             main_status = int(done_payload.get("status", 200) or 200)
             latency_ms = int(done_payload.get("latencyMs", 0) or 0)
             final_url = done_payload.get("finalUrl", tc["targetUrl"])
+
+            verdict_info = classify_case_verdict(
+                test_case=tc,
+                case_ok=case_passed,
+                main_status=main_status,
+                final_url=final_url,
+                step_logs=step_events,
+                findings=case_findings,
+                exchanges=done_payload.get("exchanges") or [],
+                console_errors=done_payload.get("consoleErrors") or [],
+                auth_bootstrap_failed=bool(done_payload.get("authBootstrapFailed", False)),
+                model=model,
+                redactor=redactor,
+                tracker=tracker,
+            )
+            final_status = verdict_info["status"]
+            block_reason_type = verdict_info.get("blockReasonType")
+
             failure_summary = None
             if not case_passed:
-                if case_findings:
+                if final_status == "BLOCKED":
+                    failure_summary = verdict_info.get("reason") or "Kịch bản bị chặn bởi điều kiện tiên quyết."
+                elif case_findings:
                     failure_summary = case_findings[0]["title"]
                 else:
                     failed_step = next((s for s in step_events if s["status"] == "FAILED"), None)
@@ -840,6 +1162,7 @@ def stream_autonomous_browser_run(
                 }
 
             visited = _build_visited_pages(target_url, tc["targetUrl"], step_events, final_url)
+            triage_category = None if case_passed else ("AUTH_OR_ENV_BLOCKED" if final_status == "BLOCKED" else classify_triage_category(case_findings, step_events, done_payload))
 
             completed_case = {
                 "id": cid,
@@ -849,7 +1172,9 @@ def stream_autonomous_browser_run(
                 "targetUrl": tc["targetUrl"],
                 "httpMethod": tc["httpMethod"],
                 "steps": [s.get("label", "") for s in tc["steps"]],
-                "status": "PASSED" if case_passed else "FAILED",
+                "status": final_status,
+                "blockReasonType": block_reason_type,
+                "triageCategory": triage_category,
                 "lastRunAt": datetime.now(timezone.utc).isoformat(),
                 "latencyMs": latency_ms,
                 "failureSummary": failure_summary,
@@ -860,6 +1185,9 @@ def stream_autonomous_browser_run(
                         "status": s["status"],
                         "durationMs": s["durationMs"],
                         "detail": s["detail"],
+                        "screenshot": s.get("screenshot", ""),
+                        "highlightBox": s.get("highlightBox"),
+                        "currentUrl": s.get("currentUrl", ""),
                     }
                     for s in step_events
                 ],
@@ -896,13 +1224,36 @@ def stream_autonomous_browser_run(
         })
 
     all_findings = auditor.findings
-    yield {
+    regression_diff = compute_regression_diff(updated_groups, previous_use_cases)
+    telemetry = {
+        **tracker.to_dict(),
+        "cache": locator_cache.stats(),
+        "modelTiers": model.tier_summary() if model.is_configured() else {"planner": None, "fast": None, "vision": None},
+        "gateRun": bool(gate_run),
+        "healProposalsCount": len(heal_proposals),
+        "servedKnowledgeCount": len(served_knowledge_ids),
+    }
+    summary_payload = {
         "type": "RUN_SUMMARY",
         "useCases": updated_groups,
         "findings": all_findings,
         "capturedEndpoints": list(captured_endpoints.values()),
         "scopeSummary": scope_summary,
+        "telemetry": telemetry,
+        "healProposals": heal_proposals,
+        "cacheUpdates": locator_cache.export_updates(),
+        "gateRun": bool(gate_run),
+        "regressionDiff": regression_diff,
+        "servedKnowledgeIds": served_knowledge_ids,
     }
+    memory_curations = (
+        {"newItems": [], "updates": [], "summary": "Gate run (nháp) không cập nhật Bộ nhớ Tri thức."}
+        if gate_run
+        else curate_post_run_memory(run_summary=summary_payload, existing_items=knowledge_items)
+    )
+    summary_payload["memoryCurations"] = memory_curations
+    yield {"type": "RUN_TELEMETRY", "telemetry": telemetry}
+    yield summary_payload
 
     ai_report = synthesize_ai_run_report(
         target_url=target_url,
@@ -911,5 +1262,9 @@ def stream_autonomous_browser_run(
         bottleneck_report=None,
         normalized_spec=normalized_spec,
         model=model,
+        previous_use_cases=previous_use_cases,
+        heal_proposals=heal_proposals,
+        telemetry=telemetry,
+        served_knowledge_ids=served_knowledge_ids,
     )
     yield {"type": "AI_REPORT_READY", "aiReport": ai_report}

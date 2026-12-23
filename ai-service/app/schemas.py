@@ -121,7 +121,7 @@ class ExplainSuiteCaseRequest(Contract):
     excerpt: str = Field(default="", max_length=1200)
     failureSummary: str | None = None
     findings: list[dict[str, Any]] = Field(default_factory=list, max_length=20)
-    stepLogs: list[dict[str, Any]] = Field(default_factory=list, max_length=30)
+    stepLogs: list[dict[str, Any]] = Field(default_factory=list, max_length=40)
 
 
 class ExplainSuiteCaseResponse(Contract):
@@ -142,6 +142,10 @@ class BrowserAgentRunRequest(Contract):
     authProfiles: list[dict[str, Any]] = Field(default_factory=list, max_length=10)
     normalizedSpec: dict[str, Any] | None = None
     concurrency: int = Field(default=3, ge=1, le=4)
+    cachedLocators: list[dict[str, Any]] = Field(default_factory=list, max_length=200)
+    gateRun: bool = False
+    knowledgeItems: list[dict[str, Any]] = Field(default_factory=list, max_length=200)
+    previousRunUseCases: list[dict[str, Any]] = Field(default_factory=list, max_length=50)
 
 
 class DocChatMessage(Contract):
@@ -172,6 +176,14 @@ class ProjectGeneratePlanRequest(Contract):
     authRoles: list[dict[str, Any]] = Field(default_factory=list)
     promptScope: str = Field(default="", max_length=4000)
     previousPlan: list[dict[str, Any]] = Field(default_factory=list)
+    knowledgeItems: list[dict[str, Any]] = Field(default_factory=list, max_length=200)
+    caseRegistry: list[dict[str, Any]] = Field(default_factory=list, max_length=300)
+
+
+class AutoSignupRequest(Contract):
+    targetUrl: str = Field(min_length=1, max_length=2048)
+    signupUrl: str | None = None
+    allowedHosts: list[str] = Field(default_factory=list, max_length=32)
 
 
 class ProjectRefinePlanRequest(Contract):
@@ -199,3 +211,35 @@ class SummarizeRunReportRequest(Contract):
     findings: list[dict[str, Any]] = Field(default_factory=list)
     bottleneckReport: dict[str, Any] | None = None
     normalizedSpec: dict[str, Any] | None = None
+    previousRunUseCases: list[dict[str, Any]] = Field(default_factory=list, max_length=50)
+    healProposals: list[dict[str, Any]] = Field(default_factory=list, max_length=100)
+    telemetry: dict[str, Any] | None = None
+    servedKnowledgeIds: list[str] = Field(default_factory=list, max_length=100)
+
+
+class CurateMemoryRequest(Contract):
+    runSummary: dict[str, Any] = Field(default_factory=dict)
+    existingItems: list[dict[str, Any]] = Field(default_factory=list, max_length=300)
+    runId: str | None = None
+
+
+class InvestigateCaseRequest(Contract):
+    caseId: str = Field(min_length=1, max_length=80)
+    caseName: str = Field(default="", max_length=240)
+    name: str = Field(default="", max_length=240)
+    description: str = Field(default="", max_length=2000)
+    targetUrl: str = Field(default="", max_length=2048)
+    httpMethod: str = Field(default="GET", max_length=16)
+    status: str = Field(default="PLANNED", max_length=24)
+    blockReasonType: str | None = Field(default=None, max_length=64)
+    httpStatus: int = Field(default=0, ge=0, le=599)
+    latencyMs: int = Field(default=0, ge=0)
+    failureSummary: str = Field(default="", max_length=2000)
+    expectedOutcome: str = Field(default="", max_length=1000)
+    pageTitle: str = Field(default="", max_length=300)
+    excerpt: str = Field(default="", max_length=2000)
+    visitedPages: list[str] = Field(default_factory=list, max_length=20)
+    findings: list[dict[str, Any]] = Field(default_factory=list, max_length=30)
+    stepLogs: list[dict[str, Any]] = Field(default_factory=list, max_length=40)
+    codeSummary: dict[str, Any] = Field(default_factory=dict)
+    mode: Literal["CAUSE", "FIX", "TICKET_DRAFT", "ALL"] = "ALL"

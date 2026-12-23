@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from 'react'
-import { api, statusLabels } from '../api'
+import { api, resolveMediaUrl, statusLabels } from '../api'
 import {
   BookOpenIcon,
+  ClockIcon,
   CopyIcon,
   FileTextIcon,
   GaugeIcon,
@@ -13,7 +14,16 @@ import {
   PlusIcon,
   SendIcon,
   SparklesIcon,
+  StopIcon,
+  XIcon,
 } from './Icons'
+
+function formatTimer(totalSec) {
+  const s = Math.max(0, Number(totalSec || 0))
+  const mm = String(Math.floor(s / 60)).padStart(2, '0')
+  const ss = String(s % 60).padStart(2, '0')
+  return `${mm}:${ss}`
+}
 
 const SLASH_COMMANDS = [
   { cmd: '/setup', desc: 'Xem & xác nhận Thiết lập Project', needsUrl: false },
@@ -124,6 +134,7 @@ function renderMessageContent(text) {
 export default function ProjectAgentChat({
   project,
   token,
+  username = '',
   latestRun = null,
   activeRun = null,
   isRunning = false,
@@ -143,7 +154,9 @@ export default function ProjectAgentChat({
   const [busy, setBusy] = useState(false)
   const [busySeconds, setBusySeconds] = useState(0)
   const [pendingUserText, setPendingUserText] = useState('')
+  const [queuedMessages, setQueuedMessages] = useState([])
   const [error, setError] = useState('')
+  const [infoNotice, setInfoNotice] = useState('')
   const [attachOpen, setAttachOpen] = useState(false)
   const [attachMode, setAttachMode] = useState('github') // 'github' | 'docs' | 'rbac' | 'url'
 
@@ -167,6 +180,9 @@ export default function ProjectAgentChat({
   const bottomRef = useRef(null)
   const inputRef = useRef(null)
   const lastExternalTsRef = useRef(null)
+  const abortControllerRef = useRef(null)
+  const cancelledByUserRef = useRef(false)
+  const nextImmediateRef = useRef(null)
 
   const messages = project?.messages || []
   const proposedGroups = project?.proposedPlan || []
@@ -189,23 +205,46 @@ export default function ProjectAgentChat({
 
   async function sendToAgent(
     { message = '', cardAction = null, attachments = null } = {},
-    { switchTabAfter = null } = {},
+    { switchTabAfter = null, enqueueIfBusy = true } = {},
   ) {
-    if (!project?.id || busy) return
+    if (!project?.id) return
     const trimmed = String(message || '').trim()
-    if (trimmed === '/new') {
+    if (trimmed === '/new' && !busy) {
       setInput('')
       await onNewSession?.()
       return
     }
 
+    if (busy) {
+      if (enqueueIfBusy && (trimmed || attachments || cardAction)) {
+        const qItem = {
+          id: `q_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          message: trimmed,
+          cardAction,
+          attachments,
+          switchTabAfter,
+          label: trimmed || (cardAction?.type ? `Thao tác: ${cardAction.type}` : 'Ngữ cảnh đính kèm'),
+        }
+        setQueuedMessages(prev => [...prev, qItem])
+        setInput('')
+        setAttachOpen(false)
+        setInfoNotice('Đã thêm yêu cầu vào hàng đợi. Agent sẽ tự gửi sau lượt hiện tại (hoặc bấm Ngắt & gửi ngay).')
+      }
+      return
+    }
+
+    const controller = new AbortController()
+    abortControllerRef.current = controller
+    cancelledByUserRef.current = false
     setBusy(true)
     setError('')
+    setInfoNotice('')
     setPendingUserText(trimmed || (cardAction?.type ? `Thao tác: ${cardAction.type}` : ''))
     try {
       const res = await api(`/projects/${project.id}/agent/chat`, {
         token,
         method: 'POST',
+        signal: controller.signal,
         body: {
           message: trimmed,
           cardAction,
@@ -232,15 +271,58 @@ export default function ProjectAgentChat({
       setAttGithubPat('')
       setAttRoles([{ roleName: 'admin', loginUrl: project?.baseUrl || '', username: '', password: '' }])
     } catch (e) {
-      setError(e.message)
+      if (cancelledByUserRef.current || e?.name === 'AbortError' || String(e?.message || '').includes('Đã ngắt')) {
+        setInfoNotice('Đã ngắt lượt xử lý hiện tại.')
+      } else {
+        setError(e.message)
+      }
     } finally {
+      abortControllerRef.current = null
+      cancelledByUserRef.current = false
       setPendingUserText('')
       setBusy(false)
     }
   }
 
+  async function interruptCurrentRun(queuedItem = null) {
+    if (!project?.id) return
+    if (queuedItem) {
+      nextImmediateRef.current = queuedItem
+      setQueuedMessages(prev => prev.filter(x => x.id !== queuedItem.id))
+    }
+    cancelledByUserRef.current = true
+    abortControllerRef.current?.abort()
+    try {
+      await api(`/projects/${project.id}/agent/cancel`, { token, method: 'POST' })
+    } catch {
+      // Ignore network/cancel race errors
+    }
+  }
+
   const sendToAgentRef = useRef(sendToAgent)
   sendToAgentRef.current = sendToAgent
+
+  // Auto-drain queued messages (prioritizing any item chosen via "Ngắt & gửi ngay")
+  useEffect(() => {
+    if (busy) return
+    if (nextImmediateRef.current) {
+      const next = nextImmediateRef.current
+      nextImmediateRef.current = null
+      void sendToAgentRef.current(
+        { message: next.message, cardAction: next.cardAction, attachments: next.attachments },
+        { switchTabAfter: next.switchTabAfter, enqueueIfBusy: false },
+      )
+      return
+    }
+    if (queuedMessages.length > 0) {
+      const [first, ...rest] = queuedMessages
+      setQueuedMessages(rest)
+      void sendToAgentRef.current(
+        { message: first.message, cardAction: first.cardAction, attachments: first.attachments },
+        { switchTabAfter: first.switchTabAfter, enqueueIfBusy: false },
+      )
+    }
+  }, [busy, queuedMessages])
 
   // Receive prompts triggered from ProjectDocsPanel ("Hỏi Agent về mục này ->")
   useEffect(() => {
@@ -403,6 +485,118 @@ export default function ProjectAgentChat({
               </div>
             )}
 
+            {m.cardType === 'AUTH_CHOICE' && m.cardPayload && (
+              <div className="agent-card">
+                <div className="agent-card-head">
+                  <strong style={{ fontSize: 12.5 }}>Phát hiện Cổng Đăng nhập (Login Wall)</strong>
+                  <span className="status-pill blocked">Cần xác thực</span>
+                </div>
+                <p style={{ fontSize: 12, color: 'var(--fg-secondary)' }}>
+                  Ứng dụng có màn hình đăng nhập tại <code>{m.cardPayload.loginUrl || project?.baseUrl}</code>.
+                  Bạn muốn cung cấp tài khoản test, để Agent tự đăng ký rồi đăng nhập, hay chỉ kiểm thử phần công khai?
+                </p>
+                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    disabled={busy}
+                    onClick={() => { setAttachMode('rbac'); setAttachOpen(true) }}
+                  >
+                    <LockIcon size={12} /> Nhập tài khoản có sẵn
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    disabled={busy}
+                    onClick={() => void sendToAgent({
+                      message: 'Cho phép Agent tự đăng ký tài khoản test và đăng nhập thử',
+                      cardAction: {
+                        type: 'AUTO_SIGNUP_AND_LOGIN',
+                        signupUrl: m.cardPayload.signupCandidates?.[0]?.href || m.cardPayload.loginUrl || null,
+                      },
+                    })}
+                  >
+                    Tự đăng ký &amp; Đăng nhập
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    disabled={busy}
+                    onClick={() => void sendToAgent({
+                      message: 'Bỏ qua đăng nhập, chỉ kiểm thử các trang công khai',
+                      cardAction: { type: 'CONTINUE_PUBLIC_ONLY' },
+                    })}
+                  >
+                    Chỉ test công khai
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {m.cardType === 'AUTO_SIGNUP_RESULT' && m.cardPayload && (
+              <div className="agent-card">
+                <div className="agent-card-head">
+                  <strong style={{ fontSize: 12.5 }}>Kết quả Tự đăng ký Tài khoản</strong>
+                  <span className={`status-pill ${m.cardPayload.ok ? 'passed' : 'blocked'}`}>
+                    {m.cardPayload.ok ? 'Thành công' : (m.cardPayload.status || 'Thất bại')}
+                  </span>
+                </div>
+                {m.cardPayload.ok && m.cardPayload.account ? (
+                  <div style={{ fontSize: 12, display: 'flex', flexDirection: 'column', gap: 4 }}>
+                    <div><strong>Email / User:</strong> <code>{m.cardPayload.account.email}</code></div>
+                    <div><strong>Password:</strong> <code>{m.cardPayload.account.password}</code></div>
+                    <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 4 }}>
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        onClick={() => onCopyText?.(`${m.cardPayload.account.email}\n${m.cardPayload.account.password}`, 'Đã sao chép tài khoản test')}
+                      >
+                        <CopyIcon size={12} /> Sao chép
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-primary btn-sm"
+                        disabled={busy}
+                        onClick={() => void sendToAgent({
+                          message: 'Lập kế hoạch kiểm thử sau khi đã đăng nhập',
+                          cardAction: { type: 'EXPLORE_AND_GENERATE_PLAN' },
+                        }, { switchTabAfter: 'plan' })}
+                      >
+                        Sinh Kế hoạch Test
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <div style={{ fontSize: 12, color: 'var(--fg-secondary)', display: 'flex', flexDirection: 'column', gap: 6 }}>
+                    <div>{m.cardPayload.reason}</div>
+                    {m.cardPayload.screenshot && (
+                      <img
+                        src={resolveMediaUrl(m.cardPayload.screenshot, token)}
+                        alt="Ảnh màn hình đăng ký lỗi"
+                        style={{ width: '100%', borderRadius: 6, border: '1px solid var(--border-hairline)' }}
+                      />
+                    )}
+                    <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                      <button type="button" className="btn btn-sm" onClick={() => { setAttachMode('rbac'); setAttachOpen(true) }}>
+                        <LockIcon size={12} /> Cung cấp tài khoản có sẵn
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        disabled={busy}
+                        onClick={() => void sendToAgent({
+                          message: 'Chỉ kiểm thử công khai',
+                          cardAction: { type: 'CONTINUE_PUBLIC_ONLY' },
+                        })}
+                      >
+                        Chỉ test công khai
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
             {m.cardType === 'CLARIFICATION' && m.cardPayload && (
               <div className="agent-card">
                 <div className="agent-card-head">
@@ -523,6 +717,11 @@ export default function ProjectAgentChat({
                   <div key={c.clusterId} style={{ fontSize: 11.5, borderTop: '1px solid var(--border-hairline)', paddingTop: 6 }}>
                     <span className="triage-pill">{c.triageLabel}</span>{' '}
                     <strong>{c.title}</strong>
+                    {c.endpoint && (
+                      <div style={{ fontSize: 11, color: 'var(--fg-secondary)', marginTop: 2, fontFamily: 'JetBrains Mono, monospace', wordBreak: 'break-all' }}>
+                        {c.endpoint}
+                      </div>
+                    )}
                   </div>
                 ))}
                 <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
@@ -565,11 +764,21 @@ export default function ProjectAgentChat({
         )}
 
         {busy && (
-          <div className="agent-msg assistant">
+          <div className="agent-msg assistant agent-running-card">
             <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-              <span className="pulse-dot" />
-              <span style={{ flex: 1 }}>{phaseHint}</span>
-              <span className="mono-badge subtle">{busySeconds}s</span>
+              <span className="agent-spinner" aria-hidden="true" />
+              <span style={{ flex: 1, minWidth: 0 }}>{phaseHint}</span>
+              <span className="mono-badge subtle" style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                <ClockIcon size={11} /> {formatTimer(busySeconds)}
+              </span>
+              <button
+                type="button"
+                className="btn btn-sm btn-danger"
+                onClick={() => void interruptCurrentRun(null)}
+                title="Ngắt lượt xử lý hiện tại"
+              >
+                <StopIcon size={11} /> Ngắt
+              </button>
             </div>
           </div>
         )}
@@ -712,6 +921,53 @@ export default function ProjectAgentChat({
             <button type="button" className="btn btn-sm" onClick={() => setError('')}>Đóng</button>
           </div>
         )}
+
+        {infoNotice && (
+          <div className="alert-bar success" style={{ marginBottom: 4, padding: '6px 10px', fontSize: 12 }}>
+            <span>{infoNotice}</span>
+            <button type="button" className="btn btn-sm" onClick={() => setInfoNotice('')}>Đóng</button>
+          </div>
+        )}
+
+        {queuedMessages.length > 0 && (
+          <div className="agent-queue-tray" role="status" aria-label="Hàng đợi yêu cầu">
+            {queuedMessages.map(item => (
+              <div key={item.id} className="agent-queue-item">
+                <span className="mono-badge subtle">Đang chờ</span>
+                <span style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                  {item.label}
+                </span>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => void interruptCurrentRun(item)}
+                  title="Ngắt lượt hiện tại và gửi ngay yêu cầu này"
+                >
+                  Ngắt &amp; gửi ngay
+                </button>
+                <button
+                  type="button"
+                  className="btn-icon"
+                  aria-label="Xóa yêu cầu khỏi hàng đợi"
+                  onClick={() => setQueuedMessages(prev => prev.filter(x => x.id !== item.id))}
+                >
+                  <XIcon size={12} />
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
+
+        <div className="prompt-header-bar">
+          <span className="prompt-greeting">
+            Chào <strong>{username || 'bạn'}</strong>, bạn muốn test gì với <strong>{project?.name || 'dự án này'}</strong>?
+          </span>
+          <div className="prompt-stats-bar" aria-label="Thống kê kết quả kiểm thử dự án">
+            <span className="prompt-stat pass">{project?.caseStats?.passed || 0} pass</span>
+            <span className="prompt-stat block">{project?.caseStats?.blocked || 0} block</span>
+            <span className="prompt-stat fail">{project?.caseStats?.failed || 0} fail</span>
+          </div>
+        </div>
 
         {showSlashMenu && slashMatches.length > 0 && (
           <div className="slash-popover" role="listbox" aria-label="Lệnh nhanh cho Agent">
@@ -865,11 +1121,17 @@ export default function ProjectAgentChat({
             type="text"
             value={input}
             onChange={e => setInput(e.target.value)}
-            placeholder="Nhắn với Agent, hỏi về tài liệu hoặc gõ / để chọn lệnh…"
+            placeholder={busy ? 'Nhập yêu cầu tiếp theo (sẽ xếp hàng chờ lượt)…' : 'Nhắn với Agent, hỏi về tài liệu hoặc gõ / để chọn lệnh…'}
             aria-label="Tin nhắn cho Project Testing Agent"
           />
-          <button type="submit" className="btn btn-primary btn-sm" disabled={busy || !input.trim()} aria-label="Gửi tin nhắn cho Agent">
-            <SendIcon size={14} />
+          <button
+            type="submit"
+            className="btn btn-primary btn-sm"
+            disabled={!input.trim()}
+            title={busy ? 'Xếp hàng chờ gửi sau lượt hiện tại' : 'Gửi tin nhắn cho Agent'}
+            aria-label={busy ? 'Xếp hàng yêu cầu' : 'Gửi tin nhắn cho Agent'}
+          >
+            {busy ? <ClockIcon size={13} /> : <SendIcon size={14} />}
           </button>
         </form>
       </div>

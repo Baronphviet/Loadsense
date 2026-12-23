@@ -128,7 +128,12 @@ public final class ApiDtos {
             this(targetUrl, name, authorizedTarget, 100);
         }
     }
-    public record SuiteStepLog(int stepNumber, String action, String status, long durationMs, String detail) {}
+    public record SuiteStepLog(int stepNumber, String action, String status, long durationMs, String detail,
+        String screenshot, Map<String, Object> highlightBox, String currentUrl) {
+        public SuiteStepLog(int stepNumber, String action, String status, long durationMs, String detail) {
+            this(stepNumber, action, status, durationMs, detail, null, null, null);
+        }
+    }
     public record SuitePreview(
         String finalUrl, int httpStatus, long latencyMs, String contentType,
         int contentBytes, String pageTitle, List<String> headings, String excerpt,
@@ -177,10 +182,18 @@ public final class ApiDtos {
         UUID projectId,
         List<Map<String, Object>> plannedCases,
         List<AuthRoleInput> authProfiles,
-        Map<String, Object> normalizedSpec) {
+        Map<String, Object> normalizedSpec,
+        boolean gateRun) {
         public StartAutonomousSuiteRequest(String targetUrl, String name, String promptScope, boolean authorizedTarget,
             Integer maxCases, boolean enableLoadProbe, String loadProbeLevel) {
-            this(targetUrl, name, promptScope, authorizedTarget, maxCases, enableLoadProbe, loadProbeLevel, null, null, null, null);
+            this(targetUrl, name, promptScope, authorizedTarget, maxCases, enableLoadProbe, loadProbeLevel, null, null, null, null, false);
+        }
+        public StartAutonomousSuiteRequest(String targetUrl, String name, String promptScope, boolean authorizedTarget,
+            Integer maxCases, boolean enableLoadProbe, String loadProbeLevel,
+            UUID projectId, List<Map<String, Object>> plannedCases, List<AuthRoleInput> authProfiles,
+            Map<String, Object> normalizedSpec) {
+            this(targetUrl, name, promptScope, authorizedTarget, maxCases, enableLoadProbe, loadProbeLevel,
+                projectId, plannedCases, authProfiles, normalizedSpec, false);
         }
         public String resolvedLoadProbeLevel() {
             return (loadProbeLevel == null || loadProbeLevel.isBlank()) ? "STANDARD" : loadProbeLevel;
@@ -225,11 +238,21 @@ public final class ApiDtos {
         int failedCases, int runningCases, Instant lastRunAt, Instant updatedAt,
         String runStatus, boolean loadProbeEnabled, String loadProbeLevel,
         String promptScope, int criticalFindings, int highFindings, int totalFindings,
-        UUID projectId, Integer qualityScore, String releaseReadiness) {
+        UUID projectId, Integer qualityScore, String releaseReadiness, boolean isGateRun,
+        int blockedCases) {
+        public TestSuiteSummary(UUID id, String name, String targetUrl, int totalCases, int passedCases,
+            int failedCases, int runningCases, Instant lastRunAt, Instant updatedAt,
+            String runStatus, boolean loadProbeEnabled, String loadProbeLevel,
+            String promptScope, int criticalFindings, int highFindings, int totalFindings,
+            UUID projectId, Integer qualityScore, String releaseReadiness, boolean isGateRun) {
+            this(id, name, targetUrl, totalCases, passedCases, failedCases, runningCases, lastRunAt, updatedAt,
+                runStatus, loadProbeEnabled, loadProbeLevel, promptScope, criticalFindings, highFindings, totalFindings,
+                projectId, qualityScore, releaseReadiness, isGateRun, 0);
+        }
         public TestSuiteSummary(UUID id, String name, String targetUrl, int totalCases, int passedCases,
             int failedCases, int runningCases, Instant lastRunAt, Instant updatedAt) {
             this(id, name, targetUrl, totalCases, passedCases, failedCases, runningCases, lastRunAt, updatedAt,
-                "IDLE", false, "STANDARD", null, 0, 0, 0, null, null, null);
+                "IDLE", false, "STANDARD", null, 0, 0, 0, null, null, null, false, 0);
         }
         public TestSuiteSummary(UUID id, String name, String targetUrl, int totalCases, int passedCases,
             int failedCases, int runningCases, Instant lastRunAt, Instant updatedAt,
@@ -237,7 +260,16 @@ public final class ApiDtos {
             String promptScope, int criticalFindings, int highFindings, int totalFindings) {
             this(id, name, targetUrl, totalCases, passedCases, failedCases, runningCases, lastRunAt, updatedAt,
                 runStatus, loadProbeEnabled, loadProbeLevel, promptScope, criticalFindings, highFindings, totalFindings,
-                null, null, null);
+                null, null, null, false, 0);
+        }
+        public TestSuiteSummary(UUID id, String name, String targetUrl, int totalCases, int passedCases,
+            int failedCases, int runningCases, Instant lastRunAt, Instant updatedAt,
+            String runStatus, boolean loadProbeEnabled, String loadProbeLevel,
+            String promptScope, int criticalFindings, int highFindings, int totalFindings,
+            UUID projectId, Integer qualityScore, String releaseReadiness) {
+            this(id, name, targetUrl, totalCases, passedCases, failedCases, runningCases, lastRunAt, updatedAt,
+                runStatus, loadProbeEnabled, loadProbeLevel, promptScope, criticalFindings, highFindings, totalFindings,
+                projectId, qualityScore, releaseReadiness, false, 0);
         }
     }
     public record TestSuiteView(
@@ -246,12 +278,24 @@ public final class ApiDtos {
         Instant lastRunAt, Instant createdAt, Instant updatedAt,
         String promptScope, String runStatus, boolean loadProbeEnabled, String loadProbeLevel,
         List<FindingDto> findings, BottleneckReportDto bottleneckReport, SuiteScopeSummaryDto scopeSummary,
-        UUID projectId, Map<String, Object> aiReport) {
+        UUID projectId, Map<String, Object> aiReport, boolean isGateRun,
+        Map<String, Object> telemetry, Map<String, Object> regressionDiff, int blockedCases) {
+        public TestSuiteView(UUID id, String name, String targetUrl, String planYaml, List<SuiteUseCaseGroup> useCases,
+            int totalCases, int passedCases, int failedCases, int runningCases,
+            Instant lastRunAt, Instant createdAt, Instant updatedAt,
+            String promptScope, String runStatus, boolean loadProbeEnabled, String loadProbeLevel,
+            List<FindingDto> findings, BottleneckReportDto bottleneckReport, SuiteScopeSummaryDto scopeSummary,
+            UUID projectId, Map<String, Object> aiReport, boolean isGateRun,
+            Map<String, Object> telemetry, Map<String, Object> regressionDiff) {
+            this(id, name, targetUrl, planYaml, useCases, totalCases, passedCases, failedCases, runningCases,
+                lastRunAt, createdAt, updatedAt, promptScope, runStatus, loadProbeEnabled, loadProbeLevel,
+                findings, bottleneckReport, scopeSummary, projectId, aiReport, isGateRun, telemetry, regressionDiff, 0);
+        }
         public TestSuiteView(UUID id, String name, String targetUrl, String planYaml, List<SuiteUseCaseGroup> useCases,
             int totalCases, int passedCases, int failedCases, int runningCases,
             Instant lastRunAt, Instant createdAt, Instant updatedAt) {
             this(id, name, targetUrl, planYaml, useCases, totalCases, passedCases, failedCases, runningCases,
-                lastRunAt, createdAt, updatedAt, null, "IDLE", false, "STANDARD", List.of(), null, null, null, null);
+                lastRunAt, createdAt, updatedAt, null, "IDLE", false, "STANDARD", List.of(), null, null, null, null, false, null, null, 0);
         }
         public TestSuiteView(UUID id, String name, String targetUrl, String planYaml, List<SuiteUseCaseGroup> useCases,
             int totalCases, int passedCases, int failedCases, int runningCases,
@@ -260,7 +304,17 @@ public final class ApiDtos {
             List<FindingDto> findings, BottleneckReportDto bottleneckReport, SuiteScopeSummaryDto scopeSummary) {
             this(id, name, targetUrl, planYaml, useCases, totalCases, passedCases, failedCases, runningCases,
                 lastRunAt, createdAt, updatedAt, promptScope, runStatus, loadProbeEnabled, loadProbeLevel,
-                findings, bottleneckReport, scopeSummary, null, null);
+                findings, bottleneckReport, scopeSummary, null, null, false, null, null, 0);
+        }
+        public TestSuiteView(UUID id, String name, String targetUrl, String planYaml, List<SuiteUseCaseGroup> useCases,
+            int totalCases, int passedCases, int failedCases, int runningCases,
+            Instant lastRunAt, Instant createdAt, Instant updatedAt,
+            String promptScope, String runStatus, boolean loadProbeEnabled, String loadProbeLevel,
+            List<FindingDto> findings, BottleneckReportDto bottleneckReport, SuiteScopeSummaryDto scopeSummary,
+            UUID projectId, Map<String, Object> aiReport) {
+            this(id, name, targetUrl, planYaml, useCases, totalCases, passedCases, failedCases, runningCases,
+                lastRunAt, createdAt, updatedAt, promptScope, runStatus, loadProbeEnabled, loadProbeLevel,
+                findings, bottleneckReport, scopeSummary, projectId, aiReport, false, null, null, 0);
         }
     }
 
@@ -355,7 +409,11 @@ public final class ApiDtos {
         @Size(max=4000) String promptScope,
         List<String> caseIds,
         boolean enableLoadProbe,
-        @Pattern(regexp="QUICK|STANDARD|DEEP") String loadProbeLevel) {
+        @Pattern(regexp="QUICK|STANDARD|DEEP") String loadProbeLevel,
+        boolean gateRun) {
+        public StartProjectRunRequest(String promptScope, List<String> caseIds, boolean enableLoadProbe, String loadProbeLevel) {
+            this(promptScope, caseIds, enableLoadProbe, loadProbeLevel, false);
+        }
         public String resolvedLoadProbeLevel() {
             return (loadProbeLevel == null || loadProbeLevel.isBlank()) ? "STANDARD" : loadProbeLevel;
         }
@@ -384,13 +442,59 @@ public final class ApiDtos {
         }
     }
 
+    public record ProjectCaseStatsDto(int passed, int blocked, int failed, int totalExecuted) {}
+
+    public record ProjectEnvironmentDto(
+        UUID id, UUID projectId, String name, String baseUrl, String environmentType,
+        List<AuthRoleMasked> authAccounts, int lastBlockedSigninCount, boolean isDefault,
+        Instant createdAt, Instant updatedAt) {}
+
+    public record UpsertEnvironmentRequest(
+        @Size(max=80) String name,
+        @Size(max=2048) String baseUrl,
+        @Pattern(regexp="STAGING|PRODUCTION") String environmentType,
+        List<@Valid AuthRoleInput> authAccounts,
+        Boolean isDefault) {}
+
+    public record ContextSourceDto(
+        UUID id, UUID projectId, UUID environmentId, String sourceType, String title,
+        String repoUrl, String repoBranch, boolean hasSecretToken,
+        int contentLength, String contentPreview, Map<String, Object> metadata,
+        Instant createdAt, Instant updatedAt) {}
+
+    public record CreateContextSourceRequest(
+        UUID environmentId,
+        @Pattern(regexp="GITHUB_REPO|PRD_DOC|OPENAPI_SPEC|NOTE") String sourceType,
+        @NotBlank @Size(max=200) String title,
+        @Size(max=1024) String repoUrl,
+        @Size(max=120) String repoBranch,
+        @Size(max=400) String secretToken,
+        @Size(max=50000) String contentText) {}
+
+    public record ProjectExplorationDto(
+        UUID id, UUID projectId, String sessionId, UUID environmentId, String targetUrl,
+        String landingImageUrl, List<Map<String, Object>> walkthroughSteps,
+        String aiDocMarkdown, Map<String, Object> structuredNotes, Instant createdAt) {}
+
     public record TestProjectSummary(
         UUID id, String name, String description, String baseUrl,
         String githubRepoUrl, boolean hasGithubToken, boolean hasDocs,
         int roleCount, String onboardingStatus, int totalRuns,
         Integer latestPassRate, Integer latestQualityScore,
         Instant createdAt, Instant updatedAt,
-        String projectType, String environmentType, int committedCaseCount, int pendingProposalCount) {
+        String projectType, String environmentType, int committedCaseCount, int pendingProposalCount,
+        ProjectCaseStatsDto caseStats) {
+        public TestProjectSummary(UUID id, String name, String description, String baseUrl,
+            String githubRepoUrl, boolean hasGithubToken, boolean hasDocs,
+            int roleCount, String onboardingStatus, int totalRuns,
+            Integer latestPassRate, Integer latestQualityScore,
+            Instant createdAt, Instant updatedAt,
+            String projectType, String environmentType, int committedCaseCount, int pendingProposalCount) {
+            this(id, name, description, baseUrl, githubRepoUrl, hasGithubToken, hasDocs,
+                roleCount, onboardingStatus, totalRuns, latestPassRate, latestQualityScore,
+                createdAt, updatedAt, projectType, environmentType, committedCaseCount, pendingProposalCount,
+                new ProjectCaseStatsDto(0, 0, 0, 0));
+        }
         public TestProjectSummary(UUID id, String name, String description, String baseUrl,
             String githubRepoUrl, boolean hasGithubToken, boolean hasDocs,
             int roleCount, String onboardingStatus, int totalRuns,
@@ -398,7 +502,7 @@ public final class ApiDtos {
             Instant createdAt, Instant updatedAt) {
             this(id, name, description, baseUrl, githubRepoUrl, hasGithubToken, hasDocs,
                 roleCount, onboardingStatus, totalRuns, latestPassRate, latestQualityScore,
-                createdAt, updatedAt, "UI", "STAGING", 0, 0);
+                createdAt, updatedAt, "UI", "STAGING", 0, 0, new ProjectCaseStatsDto(0, 0, 0, 0));
         }
     }
 
@@ -412,7 +516,24 @@ public final class ApiDtos {
         List<TestSuiteSummary> runs, List<ProjectAgentMessageView> messages,
         Instant createdAt, Instant updatedAt,
         String projectType, String environmentType, List<Map<String, Object>> committedCases,
-        String activeSessionId, List<ProjectSessionDto> sessions) {
+        String activeSessionId, List<ProjectSessionDto> sessions,
+        ProjectCaseStatsDto caseStats) {
+        public TestProjectDetail(UUID id, String name, String description, String baseUrl,
+            String githubRepoUrl, String githubBranch, boolean hasGithubToken,
+            String docsContext, List<AuthRoleMasked> authRoles,
+            Map<String, Object> codeSummary, Map<String, Object> explorationNotes,
+            Map<String, Object> normalizedSpec, List<Map<String, Object>> clarificationQa,
+            List<Map<String, Object>> proposedPlan, String onboardingStatus,
+            List<TestSuiteSummary> runs, List<ProjectAgentMessageView> messages,
+            Instant createdAt, Instant updatedAt,
+            String projectType, String environmentType, List<Map<String, Object>> committedCases,
+            String activeSessionId, List<ProjectSessionDto> sessions) {
+            this(id, name, description, baseUrl, githubRepoUrl, githubBranch, hasGithubToken,
+                docsContext, authRoles, codeSummary, explorationNotes, normalizedSpec, clarificationQa,
+                proposedPlan, onboardingStatus, runs, messages, createdAt, updatedAt,
+                projectType, environmentType, committedCases, activeSessionId, sessions,
+                new ProjectCaseStatsDto(0, 0, 0, 0));
+        }
         public TestProjectDetail(UUID id, String name, String description, String baseUrl,
             String githubRepoUrl, String githubBranch, boolean hasGithubToken,
             String docsContext, List<AuthRoleMasked> authRoles,
@@ -424,7 +545,7 @@ public final class ApiDtos {
             this(id, name, description, baseUrl, githubRepoUrl, githubBranch, hasGithubToken,
                 docsContext, authRoles, codeSummary, explorationNotes, normalizedSpec, clarificationQa,
                 proposedPlan, onboardingStatus, runs, messages, createdAt, updatedAt,
-                "UI", "STAGING", List.of(), "session-1", List.of());
+                "UI", "STAGING", List.of(), "session-1", List.of(), new ProjectCaseStatsDto(0, 0, 0, 0));
         }
     }
 
@@ -433,6 +554,113 @@ public final class ApiDtos {
         ProjectAgentMessageView assistantMessage,
         TestProjectDetail project,
         TestSuiteView startedRun) {}
+
+    // ---- Milestone 2: Knowledge Memory, Heal Proposals, API Keys, Digest & Evidence DTOs ----
+    public record KnowledgeItemDto(
+        UUID id, UUID projectId, String kind, String scopePath, String title,
+        Map<String, Object> content, String status, double trustScore,
+        int verifiedCount, int contradictionCount, UUID sourceRunId,
+        Instant lastVerifiedAt, Instant createdAt, Instant updatedAt) {}
+
+    public record CreateKnowledgeItemRequest(
+        @Pattern(regexp="PRODUCT_FACT|PROCEDURE|AUTH_PATTERN|OVERLAY_RULE|BUSINESS_RULE") String kind,
+        @Size(max=512) String scopePath,
+        @NotBlank @Size(max=200) String title,
+        Map<String, Object> content,
+        @Pattern(regexp="CANDIDATE|ACTIVE|STALE|RETIRED") String status) {}
+
+    public record UpdateKnowledgeItemRequest(
+        @Size(max=200) String title,
+        @Size(max=512) String scopePath,
+        Map<String, Object> content,
+        @Pattern(regexp="CANDIDATE|ACTIVE|STALE|RETIRED") String status,
+        Double trustScore) {}
+
+    public record HealProposalDto(
+        UUID id, UUID projectId, UUID suiteId, String caseId, int stepNumber,
+        Map<String, Object> oldStep, Map<String, Object> proposedStep,
+        String reason, double confidence, String status,
+        Instant createdAt, Instant resolvedAt) {}
+
+    public record CreateApiKeyRequest(
+        @NotBlank @Size(max=120) String name,
+        @Size(max=256) String scopes,
+        @Min(1) @Max(365) Integer expiresInDays) {}
+
+    public record ApiKeySummaryDto(
+        UUID id, String name, String keyPrefix, String scopes,
+        boolean revoked, Instant lastUsedAt, Instant expiresAt, Instant createdAt) {}
+
+    public record ApiKeyCreatedDto(
+        UUID id, String name, String keyPrefix, String apiKey,
+        String scopes, Instant expiresAt, Instant createdAt) {}
+
+    public record RunDigestDto(
+        UUID suiteId, UUID projectId, String name, String targetUrl, String runStatus,
+        boolean isGateRun, int totalCases, int passedCases, int failedCases,
+        double passRate, Integer qualityScore, String releaseReadiness,
+        int criticalFindings, int highFindings, long pendingHealProposals,
+        Map<String, Object> regressionDiff, Map<String, Object> telemetry,
+        List<Map<String, Object>> failedCaseSummaries, List<Map<String, Object>> issueClusters,
+        int blockedCases) {
+        public RunDigestDto(
+            UUID suiteId, UUID projectId, String name, String targetUrl, String runStatus,
+            boolean isGateRun, int totalCases, int passedCases, int failedCases,
+            double passRate, Integer qualityScore, String releaseReadiness,
+            int criticalFindings, int highFindings, long pendingHealProposals,
+            Map<String, Object> regressionDiff, Map<String, Object> telemetry,
+            List<Map<String, Object>> failedCaseSummaries, List<Map<String, Object>> issueClusters) {
+            this(suiteId, projectId, name, targetUrl, runStatus, isGateRun, totalCases, passedCases, failedCases,
+                passRate, qualityScore, releaseReadiness, criticalFindings, highFindings, pendingHealProposals,
+                regressionDiff, telemetry, failedCaseSummaries, issueClusters, 0);
+        }
+    }
+
+    public record CaseEvidenceDto(
+        UUID suiteId, String caseId, String name, String status, String targetUrl,
+        String httpMethod, Long latencyMs, String failureSummary,
+        List<SuiteStepLog> runLog, List<FindingDto> findings,
+        SuitePreview preview, SuiteDiagnosis diagnosis, String playwrightCode) {}
+
+    public record InvestigateCaseRequest(
+        @Pattern(regexp="CAUSE|FIX|TICKET_DRAFT|ALL") String mode) {}
+
+    public record CaseInvestigationDto(
+        String caseId, String mode, String status, String causeCategory, double confidence,
+        String rootCause, List<String> evidencePoints, String proposedFix, String fixPrompt,
+        Map<String, Object> ticketDraft, boolean aiGenerated) {}
+
+    public record BugTicketDto(
+        UUID id, UUID projectId, String ticketCode, UUID suiteId, String caseId, String caseName,
+        String title, String severity, String status, String environmentName, String targetUrl,
+        String rootCause, String proposedFix, String fixPrompt, List<String> stepsToReproduce,
+        String expectedResult, String actualResult, List<String> evidenceFrames,
+        String fingerprint, Instant createdAt, Instant updatedAt) {}
+
+    public record CreateBugTicketRequest(
+        UUID suiteId,
+        @NotBlank @Size(max=80) String caseId,
+        @Size(max=200) String caseName,
+        @NotBlank @Size(max=240) String title,
+        @Pattern(regexp="CRITICAL|HIGH|MEDIUM|LOW") String severity,
+        @Size(max=80) String environmentName,
+        @Size(max=2048) String targetUrl,
+        String rootCause,
+        String proposedFix,
+        String fixPrompt,
+        List<String> stepsToReproduce,
+        String expectedResult,
+        String actualResult,
+        List<String> evidenceFrames,
+        @Size(max=64) String fingerprint) {}
+
+    public record UpdateBugTicketRequest(
+        @Pattern(regexp="OPEN|IN_PROGRESS|RESOLVED|IGNORED") String status,
+        @Pattern(regexp="CRITICAL|HIGH|MEDIUM|LOW") String severity,
+        @Size(max=240) String title,
+        String rootCause,
+        String proposedFix,
+        String fixPrompt) {}
 
     public record ErrorResponse(String code, String message, Map<String,String> fields) {}
 }

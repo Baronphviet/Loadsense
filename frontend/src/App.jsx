@@ -15,6 +15,7 @@ import {
   ArrowLeftIcon,
   BookOpenIcon,
   BrandMark,
+  BugIcon,
   CheckCircleIcon,
   ChevronDownIcon,
   ChevronRightIcon,
@@ -49,7 +50,9 @@ const PROJECT_RESOURCE_ITEMS = [
   ['sources', 'Nguồn ngữ cảnh', LayersIcon],
   ['cases', 'Test Cases', FileTextIcon],
   ['runs', 'Test Runs', PlayIcon],
+  ['bugs', 'Bug Tickets', BugIcon],
   ['insights', 'Insights', GaugeIcon],
+  ['knowledge', 'Bộ nhớ AI', BookOpenIcon],
 ]
 
 const TAB_LABELS = {
@@ -60,7 +63,9 @@ const TAB_LABELS = {
   sources: 'Sources',
   cases: 'Test Cases',
   runs: 'Test Runs',
+  bugs: 'Bug Tickets',
   insights: 'Insights',
+  knowledge: 'Bộ nhớ AI',
 }
 
 function readSession() {
@@ -668,6 +673,7 @@ export default function App() {
             <ProjectWorkspace
               key={activeProject.id}
               token={session.token}
+              username={session.username}
               theme={theme}
               project={activeProject}
               activeTab={projectTab}
@@ -887,6 +893,7 @@ export default function App() {
 
       {settingsOpen && (
         <SettingsDialog
+          token={session?.token}
           settings={settings}
           busy={busy}
           onClose={() => setSettingsOpen(false)}
@@ -937,18 +944,83 @@ function ComparePanel({ executions, baseId, currId, onBaseChange, onCurrChange }
   )
 }
 
-function SettingsDialog({ settings, busy, onClose, onSave }) {
+function SettingsDialog({ token, settings, busy, onClose, onSave }) {
   const [autoAiAnalyze, setAutoAiAnalyze] = useState(settings?.autoAiAnalyze ?? true)
   const [earlyAnomalyEnabled, setEarlyAnomalyEnabled] = useState(settings?.earlyAnomalyEnabled ?? true)
   const [anomalyErrorRateThreshold, setAnomalyErrorRateThreshold] = useState(settings?.anomalyErrorRateThreshold ?? 5.0)
   const [anomalyP95ThresholdMs, setAnomalyP95ThresholdMs] = useState(settings?.anomalyP95ThresholdMs ?? 1000)
   const [autoStopOnAnomaly, setAutoStopOnAnomaly] = useState(settings?.autoStopOnAnomaly ?? false)
+  const [apiKeys, setApiKeys] = useState([])
+  const [newKeyName, setNewKeyName] = useState('')
+  const [createdSecret, setCreatedSecret] = useState('')
+  const [keyBusy, setKeyBusy] = useState(false)
+  const [keyErr, setKeyErr] = useState('')
+  const [copiedMsg, setCopiedMsg] = useState('')
+
+  const loadKeys = useCallback(async () => {
+    if (!token) return
+    try {
+      const list = await api('/api-keys', { token })
+      setApiKeys(Array.isArray(list) ? list : [])
+    } catch {
+      setApiKeys([])
+    }
+  }, [token])
+
+  useEffect(() => {
+    void loadKeys()
+  }, [loadKeys])
+
+  async function handleCreateKey() {
+    if (!newKeyName.trim()) return
+    setKeyBusy(true)
+    setKeyErr('')
+    try {
+      const created = await api('/api-keys', {
+        token,
+        method: 'POST',
+        body: { name: newKeyName.trim(), expiresInDays: 90 },
+      })
+      setCreatedSecret(created?.apiKey || '')
+      setNewKeyName('')
+      await loadKeys()
+    } catch (e) {
+      setKeyErr(e.message)
+    } finally {
+      setKeyBusy(false)
+    }
+  }
+
+  async function handleRevokeKey(id) {
+    setKeyBusy(true)
+    try {
+      await api(`/api-keys/${id}`, { token, method: 'DELETE' })
+      await loadKeys()
+    } catch (e) {
+      setKeyErr(e.message)
+    } finally {
+      setKeyBusy(false)
+    }
+  }
+
+  const mcpSnippet = JSON.stringify({
+    mcpServers: {
+      loadsense: {
+        command: 'node',
+        args: ['cli-mcp/src/cli.mjs', 'mcp'],
+        env: {
+          LOADSENSE_URL: window.location.origin,
+          LOADSENSE_API_KEY: createdSecret || 'ls_YOUR_API_KEY',
+        },
+      },
+    },
+  }, null, 2)
 
   return (
     <div className="modal-backdrop" onClick={onClose}>
-      <section className="modal-card" role="dialog" aria-modal="true" aria-label="Cài đặt hệ thống" onClick={e => e.stopPropagation()}>
+      <section className="modal-card" style={{ maxWidth: 640, maxHeight: '88vh', overflowY: 'auto' }} role="dialog" aria-modal="true" aria-label="Cài đặt hệ thống" onClick={e => e.stopPropagation()}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-          <h2 style={{ fontSize: 18 }}>Cài đặt Bảo vệ &amp; Phân tích</h2>
+          <h2 style={{ fontSize: 18 }}>Cài đặt Bảo vệ, Phân tích &amp; API Key</h2>
           <button type="button" className="btn btn-sm" onClick={onClose}>Đóng</button>
         </div>
 
@@ -992,6 +1064,75 @@ function SettingsDialog({ settings, busy, onClose, onSave }) {
             <button type="submit" className="btn btn-primary" disabled={busy}>{busy ? 'Đang lưu…' : 'Lưu cài đặt'}</button>
           </div>
         </form>
+
+        <hr style={{ border: 'none', borderTop: '1px solid var(--border-hairline)', margin: '16px 0' }} />
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+          <div>
+            <h3 style={{ fontSize: 15, marginBottom: 4 }}>API Keys cho CLI &amp; MCP Server</h3>
+            <p style={{ fontSize: 12.5, color: 'var(--fg-secondary)' }}>
+              Dùng <code>X-API-Key</code> để kết nối Cursor, Claude Code, Antigravity hoặc GitHub Actions vào LoadSense.
+            </p>
+          </div>
+          <div style={{ display: 'flex', gap: 8 }}>
+            <input
+              type="text"
+              placeholder="Tên API key (ví dụ: Cursor Local / CI)"
+              value={newKeyName}
+              onChange={e => setNewKeyName(e.target.value)}
+              style={{ flex: 1 }}
+            />
+            <button type="button" className="btn btn-primary btn-sm" disabled={keyBusy || !newKeyName.trim()} onClick={() => void handleCreateKey()}>
+              Tạo Key
+            </button>
+          </div>
+          {keyErr && <p style={{ color: 'var(--status-fail)', fontSize: 12 }}>{keyErr}</p>}
+          {createdSecret && (
+            <div className="agent-card" style={{ padding: 10 }}>
+              <strong style={{ fontSize: 12 }}>API Key mới (chỉ hiển thị 1 lần):</strong>
+              <div style={{ display: 'flex', gap: 8, marginTop: 6, alignItems: 'center' }}>
+                <code style={{ flex: 1, fontSize: 12, wordBreak: 'break-all' }}>{createdSecret}</code>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => { navigator.clipboard?.writeText(createdSecret); setCopiedMsg('Đã sao chép API Key') }}
+                >
+                  Copy
+                </button>
+              </div>
+            </div>
+          )}
+          {apiKeys.length > 0 && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+              {apiKeys.map(k => (
+                <div key={k.id} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 12.5, border: '1px solid var(--border-hairline)', borderRadius: 6, padding: '6px 10px' }}>
+                  <div>
+                    <strong>{k.name}</strong> <code className="mono-badge subtle">{k.keyPrefix}…</code>
+                    {k.revoked && <span className="status-pill failed" style={{ marginLeft: 6 }}>Đã thu hồi</span>}
+                  </div>
+                  {!k.revoked && (
+                    <button type="button" className="btn btn-sm btn-danger" disabled={keyBusy} onClick={() => void handleRevokeKey(k.id)}>
+                      Thu hồi
+                    </button>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+          <div>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
+              <span className="block-label">Cấu hình MCP mẫu</span>
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => { navigator.clipboard?.writeText(mcpSnippet); setCopiedMsg('Đã sao chép cấu hình MCP') }}
+              >
+                Copy JSON
+              </button>
+            </div>
+            <pre className="mono-pre" style={{ fontSize: 11.5 }}>{mcpSnippet}</pre>
+            {copiedMsg && <small style={{ color: 'var(--status-pass)', fontSize: 11.5 }}>{copiedMsg}</small>}
+          </div>
+        </div>
       </section>
     </div>
   )

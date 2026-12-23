@@ -5,12 +5,27 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.loadsense.core.client.AiClient;
 import com.loadsense.core.dto.ApiDtos.*;
+import com.loadsense.core.entity.ActionLocatorCacheEntry;
+import com.loadsense.core.entity.HealProposal;
 import com.loadsense.core.entity.ProjectAgentMessage;
+import com.loadsense.core.entity.ProjectBugTicket;
+import com.loadsense.core.entity.ProjectContextSource;
+import com.loadsense.core.entity.ProjectEnvironment;
+import com.loadsense.core.entity.ProjectExploration;
+import com.loadsense.core.entity.ProjectKnowledgeItem;
 import com.loadsense.core.entity.TestProject;
 import com.loadsense.core.entity.TestSuite;
+import com.loadsense.core.repository.ActionLocatorCacheRepository;
+import com.loadsense.core.repository.HealProposalRepository;
 import com.loadsense.core.repository.ProjectAgentMessageRepository;
+import com.loadsense.core.repository.ProjectBugTicketRepository;
+import com.loadsense.core.repository.ProjectContextSourceRepository;
+import com.loadsense.core.repository.ProjectEnvironmentRepository;
+import com.loadsense.core.repository.ProjectExplorationRepository;
+import com.loadsense.core.repository.ProjectKnowledgeItemRepository;
 import com.loadsense.core.repository.TestProjectRepository;
 import com.loadsense.core.repository.TestSuiteRepository;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -20,6 +35,7 @@ import java.time.Instant;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -35,7 +51,32 @@ public class TestProjectService {
     private final TargetPolicy policy;
     private final AiClient ai;
     private final ObjectMapper json;
+    private final ProjectKnowledgeItemRepository knowledgeRepo;
+    private final HealProposalRepository healRepo;
+    private final ActionLocatorCacheRepository cacheRepo;
     private final ConcurrentHashMap<UUID, ReentrantLock> projectChatLocks = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<UUID, Thread> activeChatThreads = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<UUID, AtomicBoolean> chatCancelledFlags = new ConcurrentHashMap<>();
+    private ProjectEnvironmentRepository envRepo;
+    private ProjectContextSourceRepository sourceRepo;
+    private ProjectExplorationRepository explorationRepo;
+    private ProjectBugTicketRepository bugRepo;
+    private ProjectMediaStorageService mediaStorage;
+
+    @Autowired(required = false)
+    public void setEnvironmentRepository(ProjectEnvironmentRepository envRepo) { this.envRepo = envRepo; }
+
+    @Autowired(required = false)
+    public void setContextSourceRepository(ProjectContextSourceRepository sourceRepo) { this.sourceRepo = sourceRepo; }
+
+    @Autowired(required = false)
+    public void setExplorationRepository(ProjectExplorationRepository explorationRepo) { this.explorationRepo = explorationRepo; }
+
+    @Autowired(required = false)
+    public void setBugTicketRepository(ProjectBugTicketRepository bugRepo) { this.bugRepo = bugRepo; }
+
+    @Autowired(required = false)
+    public void setMediaStorage(ProjectMediaStorageService mediaStorage) { this.mediaStorage = mediaStorage; }
 
     public TestProjectService(
         TestProjectRepository projects,
@@ -47,6 +88,23 @@ public class TestProjectService {
         AiClient ai,
         ObjectMapper json
     ) {
+        this(projects, messages, suites, suiteService, vault, policy, ai, json, null, null, null);
+    }
+
+    @Autowired
+    public TestProjectService(
+        TestProjectRepository projects,
+        ProjectAgentMessageRepository messages,
+        TestSuiteRepository suites,
+        TestSuiteService suiteService,
+        SecretVaultService vault,
+        TargetPolicy policy,
+        AiClient ai,
+        ObjectMapper json,
+        ProjectKnowledgeItemRepository knowledgeRepo,
+        HealProposalRepository healRepo,
+        ActionLocatorCacheRepository cacheRepo
+    ) {
         this.projects = projects;
         this.messages = messages;
         this.suites = suites;
@@ -55,6 +113,9 @@ public class TestProjectService {
         this.policy = policy;
         this.ai = ai;
         this.json = json;
+        this.knowledgeRepo = knowledgeRepo;
+        this.healRepo = healRepo;
+        this.cacheRepo = cacheRepo;
     }
 
     public List<TestProjectSummary> list(UUID owner) {
@@ -100,6 +161,7 @@ public class TestProjectService {
         p.onboardingStatus = "DRAFT";
         p.updatedAt = Instant.now();
         TestProject saved = projects.save(p);
+        syncDefaultEnvironment(saved);
 
         ProjectAgentMessage welcome = new ProjectAgentMessage();
         welcome.projectId = saved.id;
@@ -197,12 +259,18 @@ public class TestProjectService {
             p.authProfilesEnc = vault.encryptAuthRoles(mergeAuthRoles(vault.decryptAuthRoles(p.authProfilesEnc), req.authRoles()));
         }
         p.updatedAt = Instant.now();
-        return detail(projects.save(p), owner);
+        TestProject saved = projects.save(p);
+        syncDefaultEnvironment(saved);
+        return detail(saved, owner);
     }
 
     @Transactional
     public void delete(UUID owner, UUID projectId) {
-        projects.delete(owned(owner, projectId));
+        TestProject proj = owned(owner, projectId);
+        projects.delete(proj);
+        if (mediaStorage != null) {
+            mediaStorage.deleteProjectMedia(projectId);
+        }
     }
 
     @Transactional
@@ -270,6 +338,11 @@ public class TestProjectService {
         body.put("authRoles", decryptedRoles);
         body.put("promptScope", req.promptScope() == null ? "" : req.promptScope());
         body.put("previousPlan", decodeList(p.proposedPlanJson));
+        if (knowledgeRepo != null) {
+            body.put("knowledgeItems", knowledgeRepo.findByProjectIdAndStatusOrderByTrustScoreDesc(p.id, "ACTIVE").stream()
+                .map(this::knowledgeToMap).toList());
+        }
+        body.put("caseRegistry", computeCaseRegistryAndStats(p.id, owner).registry());
 
         JsonNode res = ai.call("/agent/projects/generate-plan", body);
         p.normalizedSpecJson = writeJsonSafe(res.path("normalizedSpec"));
@@ -284,13 +357,18 @@ public class TestProjectService {
         msg.actionType = "EXPLORE_AND_GENERATE_PLAN";
         msg.cardType = "PLAN_DIFF";
         msg.content = "Đã tổng hợp Normalized Spec và đề xuất bộ Test Plan động (" + res.path("diff").path("summaryText").asText("") + "). Bạn có thể tinh chỉnh thêm hoặc bấm Áp dụng & Chạy.";
-        msg.cardPayloadJson = writeJsonSafe(Map.of(
-            "diff", res.path("diff"),
-            "useCases", res.path("useCases"),
-            "normalizedSpec", res.path("normalizedSpec"),
-            "enableLoadProbe", false,
-            "loadProbeLevel", "STANDARD"
-        ));
+        Map<String, Object> clarifyPayload = new LinkedHashMap<>();
+        clarifyPayload.put("diff", res.path("diff"));
+        if (res.hasNonNull("gateReport")) {
+            clarifyPayload.put("gateReport", res.path("gateReport"));
+        } else if (res.path("diff").hasNonNull("gateReport")) {
+            clarifyPayload.put("gateReport", res.path("diff").path("gateReport"));
+        }
+        clarifyPayload.put("useCases", res.path("useCases"));
+        clarifyPayload.put("normalizedSpec", res.path("normalizedSpec"));
+        clarifyPayload.put("enableLoadProbe", false);
+        clarifyPayload.put("loadProbeLevel", "STANDARD");
+        msg.cardPayloadJson = writeJsonSafe(clarifyPayload);
         messages.save(msg);
         return detail(p, owner);
     }
@@ -318,13 +396,18 @@ public class TestProjectService {
         msg.actionType = "MODIFY_PLAN_BY_CHAT";
         msg.cardType = "PLAN_DIFF";
         msg.content = res.path("assistantMessage").asText("Đã cập nhật kế hoạch kiểm thử.");
-        msg.cardPayloadJson = writeJsonSafe(Map.of(
-            "diff", res.path("diff"),
-            "useCases", res.path("useCases"),
-            "normalizedSpec", decodeMap(p.normalizedSpecJson),
-            "enableLoadProbe", false,
-            "loadProbeLevel", "STANDARD"
-        ));
+        Map<String, Object> refinePayload = new LinkedHashMap<>();
+        refinePayload.put("diff", res.path("diff"));
+        if (res.hasNonNull("gateReport")) {
+            refinePayload.put("gateReport", res.path("gateReport"));
+        } else if (res.path("diff").hasNonNull("gateReport")) {
+            refinePayload.put("gateReport", res.path("diff").path("gateReport"));
+        }
+        refinePayload.put("useCases", res.path("useCases"));
+        refinePayload.put("normalizedSpec", decodeMap(p.normalizedSpecJson));
+        refinePayload.put("enableLoadProbe", false);
+        refinePayload.put("loadProbeLevel", "STANDARD");
+        msg.cardPayloadJson = writeJsonSafe(refinePayload);
         messages.save(msg);
         return detail(p, owner);
     }
@@ -445,15 +528,28 @@ public class TestProjectService {
         if (p.baseUrl == null || p.baseUrl.isBlank()) {
             throw ApiException.invalid("Dự án chưa có URL đích. Hãy dán URL vào khung chat hoặc nhập ở tab Thiết lập trước khi chạy kiểm thử.");
         }
-        List<Map<String, Object>> baseCases = decodeList(p.committedCasesJson);
-        if (baseCases.isEmpty()) {
+        List<Map<String, Object>> baseCases;
+        if (req.gateRun()) {
             baseCases = decodeList(p.proposedPlanJson);
-            if (!baseCases.isEmpty()) {
-                p.committedCasesJson = p.proposedPlanJson;
-                p.proposedPlanJson = "[]";
+            if (baseCases.isEmpty()) {
+                baseCases = decodeList(p.committedCasesJson);
+            }
+        } else {
+            baseCases = decodeList(p.committedCasesJson);
+            if (baseCases.isEmpty()) {
+                baseCases = decodeList(p.proposedPlanJson);
+                if (!baseCases.isEmpty()) {
+                    p.committedCasesJson = p.proposedPlanJson;
+                    p.proposedPlanJson = "[]";
+                }
             }
         }
         List<Map<String, Object>> plan = filterPlanByIds(baseCases, req.caseIds());
+        if (req.caseIds() != null && !req.caseIds().isEmpty() && plan.isEmpty()) {
+            throw ApiException.invalid(req.gateRun()
+                ? "Không tìm thấy Test Case đã chọn để chạy thử nháp (Gate Run)."
+                : "Không tìm thấy Test Case đã chọn trong dự án.");
+        }
         List<AuthRoleInput> authProfiles = vault.decryptAuthRoles(p.authProfilesEnc);
         Map<String, Object> normSpec = decodeMap(p.normalizedSpecJson);
 
@@ -468,11 +564,14 @@ public class TestProjectService {
             p.id,
             plan,
             authProfiles,
-            normSpec
+            normSpec,
+            req.gateRun()
         );
-        p.onboardingStatus = "READY";
-        p.updatedAt = Instant.now();
-        projects.save(p);
+        if (!req.gateRun()) {
+            p.onboardingStatus = "READY";
+            p.updatedAt = Instant.now();
+            projects.save(p);
+        }
         return suiteService.startAutonomousSuite(owner, runReq);
     }
 
@@ -480,17 +579,43 @@ public class TestProjectService {
         ReentrantLock lock = projectChatLocks.computeIfAbsent(projectId, k -> new ReentrantLock());
         boolean locked = false;
         try {
-            locked = lock.tryLock(2, TimeUnit.SECONDS);
+            locked = lock.tryLock(4, TimeUnit.SECONDS);
             if (!locked) {
                 throw new ApiException(HttpStatus.CONFLICT, "AGENT_BUSY", "Agent đang xử lý yêu cầu trước đó cho dự án này, vui lòng chờ giây lát.");
             }
+            AtomicBoolean cancelFlag = chatCancelledFlags.computeIfAbsent(projectId, k -> new AtomicBoolean(false));
+            cancelFlag.set(false);
+            activeChatThreads.put(projectId, Thread.currentThread());
             return doAgentChat(owner, projectId, req);
+        } catch (ApiException e) {
+            AtomicBoolean cancelFlag = chatCancelledFlags.get(projectId);
+            if (cancelFlag != null && cancelFlag.get()) {
+                Thread.interrupted(); // clear interrupt status before returning
+                throw new ApiException(HttpStatus.CONFLICT, "AGENT_CANCELLED", "Đã ngắt lượt xử lý hiện tại.");
+            }
+            throw e;
         } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            throw new ApiException(HttpStatus.SERVICE_UNAVAILABLE, "AGENT_INTERRUPTED", "Thao tác với Agent bị gián đoạn");
+            Thread.interrupted();
+            throw new ApiException(HttpStatus.CONFLICT, "AGENT_CANCELLED", "Đã ngắt lượt xử lý hiện tại.");
         } finally {
+            activeChatThreads.remove(projectId, Thread.currentThread());
+            AtomicBoolean cancelFlag = chatCancelledFlags.get(projectId);
+            if (cancelFlag != null) cancelFlag.set(false);
             if (locked) lock.unlock();
         }
+    }
+
+    public Map<String, Object> cancelAgentChat(UUID owner, UUID projectId) {
+        owned(owner, projectId);
+        AtomicBoolean cancelFlag = chatCancelledFlags.computeIfAbsent(projectId, k -> new AtomicBoolean(false));
+        cancelFlag.set(true);
+        Thread active = activeChatThreads.get(projectId);
+        boolean interrupted = false;
+        if (active != null && active.isAlive()) {
+            active.interrupt();
+            interrupted = true;
+        }
+        return Map.of("cancelled", interrupted, "projectId", projectId.toString());
     }
 
     private ProjectAgentChatResponseDto doAgentChat(UUID owner, UUID projectId, ProjectAgentChatRequestDto req) {
@@ -596,6 +721,11 @@ public class TestProjectService {
         projectState.put("proposedPlan", decodeList(p.proposedPlanJson));
         projectState.put("committedCases", decodeList(p.committedCasesJson));
         projectState.put("onboardingStatus", p.onboardingStatus);
+        if (knowledgeRepo != null) {
+            projectState.put("knowledgeItems", knowledgeRepo.findByProjectIdAndStatusOrderByTrustScoreDesc(p.id, "ACTIVE").stream()
+                .map(this::knowledgeToMap).toList());
+        }
+        projectState.put("caseRegistry", computeCaseRegistryAndStats(p.id, owner).registry());
 
         List<TestSuite> projectRuns = suites.findByProjectIdAndUserIdOrderByUpdatedAtDesc(p.id, owner);
         Map<String, Object> latestRunMap = null;
@@ -649,9 +779,16 @@ public class TestProjectService {
             if (upd.hasNonNull("onboardingStatus") && !upd.path("onboardingStatus").asText().isBlank()) {
                 p.onboardingStatus = upd.path("onboardingStatus").asText();
             }
+            if (upd.hasNonNull("explorationRecord") && upd.path("explorationRecord").isObject()) {
+                persistExplorationRecord(p.id, activeSess, upd.path("explorationRecord"), upd.path("explorationNotes"));
+            }
+            if (upd.hasNonNull("autoRegisteredAccount") && upd.path("autoRegisteredAccount").isObject()) {
+                persistAutoRegisteredAccount(p, upd.path("autoRegisteredAccount"));
+            }
         }
         p.updatedAt = Instant.now();
         p = projects.save(p);
+        syncDefaultEnvironment(p);
 
         ProjectAgentMessage assistantMsg = new ProjectAgentMessage();
         assistantMsg.projectId = p.id;
@@ -731,6 +868,235 @@ public class TestProjectService {
         return new ArrayList<>(map.values());
     }
 
+    // ---- Milestone 2: Product Knowledge Memory (Memidex) & Heal Proposal Review ----
+    public List<KnowledgeItemDto> listKnowledge(UUID owner, UUID projectId) {
+        owned(owner, projectId);
+        if (knowledgeRepo == null) return List.of();
+        return knowledgeRepo.findByProjectIdOrderByUpdatedAtDesc(projectId).stream()
+            .map(this::toKnowledgeDto).toList();
+    }
+
+    @Transactional
+    public KnowledgeItemDto createKnowledge(UUID owner, UUID projectId, CreateKnowledgeItemRequest req) {
+        owned(owner, projectId);
+        if (knowledgeRepo == null) throw ApiException.invalid("Knowledge store chưa được cấu hình");
+        ProjectKnowledgeItem item = new ProjectKnowledgeItem();
+        item.projectId = projectId;
+        item.kind = (req.kind() == null || req.kind().isBlank()) ? "PRODUCT_FACT" : req.kind().trim().toUpperCase(Locale.ROOT);
+        item.scopePath = (req.scopePath() == null || req.scopePath().isBlank()) ? "/" : req.scopePath().trim();
+        item.title = req.title().trim();
+        item.contentJson = writeJsonSafe(req.content() == null ? Map.of() : req.content());
+        item.status = (req.status() == null || req.status().isBlank()) ? "ACTIVE" : req.status().trim().toUpperCase(Locale.ROOT);
+        item.trustScore = "ACTIVE".equals(item.status) ? 0.85 : 0.6;
+        item.verifiedCount = 1;
+        item.lastVerifiedAt = Instant.now();
+        item.updatedAt = Instant.now();
+        return toKnowledgeDto(knowledgeRepo.save(item));
+    }
+
+    @Transactional
+    public KnowledgeItemDto updateKnowledge(UUID owner, UUID projectId, UUID itemId, UpdateKnowledgeItemRequest req) {
+        owned(owner, projectId);
+        if (knowledgeRepo == null) throw ApiException.missing();
+        ProjectKnowledgeItem item = knowledgeRepo.findByIdAndProjectId(itemId, projectId).orElseThrow(ApiException::missing);
+        if (req.title() != null && !req.title().isBlank()) item.title = req.title().trim();
+        if (req.scopePath() != null && !req.scopePath().isBlank()) item.scopePath = req.scopePath().trim();
+        if (req.content() != null) item.contentJson = writeJsonSafe(req.content());
+        if (req.status() != null && !req.status().isBlank()) {
+            item.status = req.status().trim().toUpperCase(Locale.ROOT);
+            if ("ACTIVE".equals(item.status) && item.trustScore < 0.7) item.trustScore = 0.8;
+        }
+        if (req.trustScore() != null) {
+            item.trustScore = Math.max(0.0, Math.min(1.0, req.trustScore()));
+        }
+        item.updatedAt = Instant.now();
+        return toKnowledgeDto(knowledgeRepo.save(item));
+    }
+
+    @Transactional
+    public void deleteKnowledge(UUID owner, UUID projectId, UUID itemId) {
+        owned(owner, projectId);
+        if (knowledgeRepo == null) throw ApiException.missing();
+        ProjectKnowledgeItem item = knowledgeRepo.findByIdAndProjectId(itemId, projectId).orElseThrow(ApiException::missing);
+        knowledgeRepo.delete(item);
+    }
+
+    public List<HealProposalDto> listHealProposals(UUID owner, UUID projectId, String status) {
+        owned(owner, projectId);
+        if (healRepo == null) return List.of();
+        List<HealProposal> rows = (status != null && !status.isBlank())
+            ? healRepo.findByProjectIdAndStatusOrderByCreatedAtDesc(projectId, status.trim().toUpperCase(Locale.ROOT))
+            : healRepo.findByProjectIdOrderByCreatedAtDesc(projectId);
+        return rows.stream().map(this::toHealDto).toList();
+    }
+
+    @Transactional
+    public HealProposalDto approveHealProposal(UUID owner, UUID projectId, UUID proposalId) {
+        TestProject p = owned(owner, projectId);
+        if (healRepo == null) throw ApiException.missing();
+        HealProposal hp = healRepo.findByIdAndProjectId(proposalId, projectId).orElseThrow(ApiException::missing);
+        if (!"PENDING".equalsIgnoreCase(hp.status)) {
+            return toHealDto(hp);
+        }
+        Map<String, Object> proposedStep = decodeMap(hp.proposedStepJson);
+
+        // Patch committed_cases_json (and proposed_plan_json if present)
+        List<Map<String, Object>> committed = new ArrayList<>(decodeList(p.committedCasesJson));
+        if (patchStepInGroups(committed, hp.caseId, hp.stepNumber, proposedStep)) {
+            p.committedCasesJson = writeJsonSafe(committed);
+            p.updatedAt = Instant.now();
+            projects.save(p);
+        }
+
+        // Upsert verified descriptor into action_locator_cache
+        if (cacheRepo != null && proposedStep.get("descriptor") instanceof Map<?, ?> descMap && !descMap.isEmpty()) {
+            String targetUrl = resolveCaseTargetUrl(committed, hp.caseId, p.baseUrl);
+            String role = resolveCaseRole(committed, hp.caseId);
+            String routeKey = normalizeRouteKey(targetUrl);
+            String intentText = String.valueOf(proposedStep.getOrDefault("intent", proposedStep.getOrDefault("label", "")));
+            String intentHash = computeIntentHash(proposedStep);
+            ActionLocatorCacheEntry entry = cacheRepo
+                .findByProjectIdAndRouteKeyAndRoleNameAndIntentHash(projectId, routeKey, role, intentHash)
+                .orElseGet(() -> {
+                    ActionLocatorCacheEntry n = new ActionLocatorCacheEntry();
+                    n.projectId = projectId;
+                    n.routeKey = routeKey;
+                    n.roleName = role;
+                    n.intentHash = intentHash;
+                    return n;
+                });
+            entry.intentText = intentText.length() > 200 ? intentText.substring(0, 200) : intentText;
+            entry.descriptorJson = writeJsonSafe(descMap);
+            entry.lastVerifiedAt = Instant.now();
+            cacheRepo.save(entry);
+        }
+
+        hp.status = "APPROVED";
+        hp.resolvedAt = Instant.now();
+        return toHealDto(healRepo.save(hp));
+    }
+
+    @Transactional
+    public HealProposalDto rejectHealProposal(UUID owner, UUID projectId, UUID proposalId) {
+        owned(owner, projectId);
+        if (healRepo == null) throw ApiException.missing();
+        HealProposal hp = healRepo.findByIdAndProjectId(proposalId, projectId).orElseThrow(ApiException::missing);
+        hp.status = "REJECTED";
+        hp.resolvedAt = Instant.now();
+        return toHealDto(healRepo.save(hp));
+    }
+
+    private boolean patchStepInGroups(List<Map<String, Object>> groups, String caseId, int stepNumber, Map<String, Object> proposedStep) {
+        if (stepNumber < 1 || proposedStep == null || proposedStep.isEmpty()) return false;
+        for (Map<String, Object> grp : groups) {
+            Object rawList = grp.get("testCases");
+            if (!(rawList instanceof List<?> list)) continue;
+            for (Object item : list) {
+                if (!(item instanceof Map<?, ?> rawTc)) continue;
+                if (!Objects.equals(String.valueOf(rawTc.get("id")), caseId)) continue;
+                @SuppressWarnings("unchecked")
+                Map<String, Object> tc = (Map<String, Object>) rawTc;
+                Object rawSteps = tc.get("actionSteps");
+                if (rawSteps instanceof List<?> stepsList && stepsList.size() >= stepNumber) {
+                    @SuppressWarnings("unchecked")
+                    List<Object> mutableSteps = new ArrayList<>((List<Object>) stepsList);
+                    mutableSteps.set(stepNumber - 1, new LinkedHashMap<>(proposedStep));
+                    tc.put("actionSteps", mutableSteps);
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private String resolveCaseTargetUrl(List<Map<String, Object>> groups, String caseId, String fallback) {
+        for (Map<String, Object> grp : groups) {
+            if (!(grp.get("testCases") instanceof List<?> list)) continue;
+            for (Object item : list) {
+                if (item instanceof Map<?, ?> tc && Objects.equals(String.valueOf(tc.get("id")), caseId)) {
+                    Object u = tc.get("targetUrl");
+                    if (u != null && !String.valueOf(u).isBlank()) return String.valueOf(u);
+                }
+            }
+        }
+        return fallback == null ? "/" : fallback;
+    }
+
+    private String resolveCaseRole(List<Map<String, Object>> groups, String caseId) {
+        for (Map<String, Object> grp : groups) {
+            if (!(grp.get("testCases") instanceof List<?> list)) continue;
+            for (Object item : list) {
+                if (item instanceof Map<?, ?> tc && Objects.equals(String.valueOf(tc.get("id")), caseId)) {
+                    Object r = tc.get("role");
+                    if (r != null && !String.valueOf(r).isBlank()) return String.valueOf(r).trim().toLowerCase(Locale.ROOT);
+                }
+            }
+        }
+        return "guest";
+    }
+
+    private String normalizeRouteKey(String rawUrl) {
+        try {
+            URI u = URI.create(rawUrl);
+            if (u.getScheme() != null && u.getAuthority() != null) {
+                String path = (u.getPath() == null || u.getPath().isBlank()) ? "/" : u.getPath().replaceAll("/+$", "");
+                if (path.isEmpty()) path = "/";
+                return u.getScheme().toLowerCase(Locale.ROOT) + "://" + u.getAuthority().toLowerCase(Locale.ROOT) + path;
+            }
+        } catch (Exception ignored) {}
+        return rawUrl == null || rawUrl.isBlank() ? "/" : rawUrl;
+    }
+
+    private String computeIntentHash(Map<String, Object> step) {
+        try {
+            @SuppressWarnings("unchecked")
+            Map<String, Object> desc = step.get("descriptor") instanceof Map<?, ?> m ? (Map<String, Object>) m : Map.of();
+            String joined = String.join("|",
+                String.valueOf(step.getOrDefault("kind", "")).toLowerCase(Locale.ROOT).trim(),
+                String.valueOf(step.getOrDefault("intent", step.getOrDefault("label", ""))).toLowerCase(Locale.ROOT).trim(),
+                String.valueOf(desc.getOrDefault("role", "")).toLowerCase(Locale.ROOT).trim(),
+                String.valueOf(desc.getOrDefault("name", desc.getOrDefault("label", ""))).toLowerCase(Locale.ROOT).trim(),
+                String.valueOf(step.getOrDefault("fallbackText", "")).toLowerCase(Locale.ROOT).trim(),
+                String.valueOf(step.getOrDefault("selector", "")).trim()
+            );
+            var md = java.security.MessageDigest.getInstance("SHA-256");
+            byte[] dig = md.digest(joined.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            return java.util.HexFormat.of().formatHex(dig).substring(0, 16);
+        } catch (Exception e) {
+            return UUID.randomUUID().toString().substring(0, 16);
+        }
+    }
+
+    private KnowledgeItemDto toKnowledgeDto(ProjectKnowledgeItem k) {
+        return new KnowledgeItemDto(
+            k.id, k.projectId, k.kind, k.scopePath, k.title, decodeMap(k.contentJson),
+            k.status, k.trustScore, k.verifiedCount, k.contradictionCount,
+            k.sourceRunId, k.lastVerifiedAt, k.createdAt, k.updatedAt
+        );
+    }
+
+    private Map<String, Object> knowledgeToMap(ProjectKnowledgeItem k) {
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("id", k.id.toString());
+        m.put("kind", k.kind);
+        m.put("scopePath", k.scopePath);
+        m.put("title", k.title);
+        m.put("content", decodeMap(k.contentJson));
+        m.put("status", k.status);
+        m.put("trustScore", k.trustScore);
+        m.put("verifiedCount", k.verifiedCount);
+        m.put("contradictionCount", k.contradictionCount);
+        return m;
+    }
+
+    private HealProposalDto toHealDto(HealProposal h) {
+        return new HealProposalDto(
+            h.id, h.projectId, h.suiteId, h.caseId, h.stepNumber,
+            decodeMap(h.oldStepJson), decodeMap(h.proposedStepJson),
+            h.reason, h.confidence, h.status, h.createdAt, h.resolvedAt
+        );
+    }
+
     private TestProject owned(UUID owner, UUID id) {
         return projects.findByIdAndUserId(id, owner).orElseThrow(ApiException::missing);
     }
@@ -738,10 +1104,11 @@ public class TestProjectService {
     private TestProjectSummary summary(TestProject p, UUID owner) {
         List<TestSuiteSummary> runList = suites.findByProjectIdAndUserIdOrderByUpdatedAtDesc(p.id, owner)
             .stream().map(suiteService::toSummary).toList();
+        List<TestSuiteSummary> outcomeRuns = runList.stream().filter(r -> !r.isGateRun()).toList();
         Integer passRate = null;
         Integer qScore = null;
-        if (!runList.isEmpty()) {
-            TestSuiteSummary latest = runList.get(0);
+        if (!outcomeRuns.isEmpty()) {
+            TestSuiteSummary latest = outcomeRuns.get(0);
             if (latest.totalCases() > 0) {
                 passRate = (int) Math.round((latest.passedCases() * 100.0) / latest.totalCases());
             }
@@ -749,17 +1116,19 @@ public class TestProjectService {
         }
         int committedCnt = countCasesInGroups(decodeList(p.committedCasesJson));
         int proposedCnt = countCasesInGroups(decodeList(p.proposedPlanJson));
+        ProjectCaseStatsDto stats = computeCaseRegistryAndStats(p.id, owner).stats();
         return new TestProjectSummary(
             p.id, p.name, p.description, p.baseUrl, p.githubRepoUrl,
             p.githubTokenEnc != null && !p.githubTokenEnc.isBlank(),
             p.docsContext != null && !p.docsContext.isBlank(),
             vault.maskAuthRoles(p.authProfilesEnc).size(),
-            p.onboardingStatus, runList.size(), passRate, qScore,
+            p.onboardingStatus, outcomeRuns.size(), passRate, qScore,
             p.createdAt, p.updatedAt,
             p.projectType == null ? "UI" : p.projectType,
             p.environmentType == null ? "STAGING" : p.environmentType,
             committedCnt,
-            proposedCnt
+            proposedCnt,
+            stats
         );
     }
 
@@ -773,6 +1142,7 @@ public class TestProjectService {
             .map(this::toMessageView)
             .toList();
         List<ProjectSessionDto> sessionList = buildSessions(allMsgs, activeSess);
+        ProjectCaseStatsDto stats = computeCaseRegistryAndStats(p.id, owner).stats();
         return new TestProjectDetail(
             p.id, p.name, p.description, p.baseUrl,
             p.githubRepoUrl, p.githubBranch,
@@ -793,7 +1163,8 @@ public class TestProjectService {
             p.environmentType == null ? "STAGING" : p.environmentType,
             decodeList(p.committedCasesJson),
             activeSess,
-            sessionList
+            sessionList,
+            stats
         );
     }
 
@@ -860,6 +1231,7 @@ public class TestProjectService {
         p.onboardingStatus = "DRAFT";
         p.updatedAt = Instant.now();
         TestProject saved = projects.save(p);
+        syncDefaultEnvironment(saved);
 
         if (!promptText.isBlank()) {
             ProjectAgentMessage userOpening = new ProjectAgentMessage();
@@ -901,6 +1273,408 @@ public class TestProjectService {
         ));
         messages.save(welcome);
         return get(owner, saved.id);
+    }
+
+    // ---- Thesis Milestone 1: Environments, Context Sources, Explorations, Case Registry & Auto Sign-Up ----
+    private record CaseRegistryResult(List<Map<String, Object>> registry, ProjectCaseStatsDto stats) {}
+
+    private CaseRegistryResult computeCaseRegistryAndStats(UUID projectId, UUID owner) {
+        List<TestSuite> runs = suites.findByProjectIdAndUserIdOrderByUpdatedAtDesc(projectId, owner).stream()
+            .filter(r -> !r.isGateRun && "COMPLETED".equalsIgnoreCase(r.runStatus))
+            .collect(java.util.stream.Collectors.toList());
+        Collections.reverse(runs); // oldest -> newest so latest verdict wins
+        Map<String, Map<String, Object>> latestById = new LinkedHashMap<>();
+        for (TestSuite s : runs) {
+            List<Map<String, Object>> groups = decodeList(s.casesJson);
+            for (Map<String, Object> grp : groups) {
+                if (!(grp.get("testCases") instanceof List<?> list)) continue;
+                for (Object raw : list) {
+                    if (!(raw instanceof Map<?, ?> rawMap)) continue;
+                    @SuppressWarnings("unchecked")
+                    Map<String, Object> m = (Map<String, Object>) rawMap;
+                    String cid = String.valueOf(m.getOrDefault("id", "")).trim();
+                    if (cid.isEmpty()) continue;
+                    String st = String.valueOf(m.getOrDefault("status", "")).toUpperCase(Locale.ROOT);
+                    if (!Set.of("PASSED", "BLOCKED", "FAILED").contains(st)) continue;
+                    Map<String, Object> entry = new LinkedHashMap<>();
+                    entry.put("id", cid);
+                    entry.put("name", String.valueOf(m.getOrDefault("name", cid)));
+                    entry.put("targetUrl", String.valueOf(m.getOrDefault("targetUrl", "")));
+                    entry.put("status", st);
+                    entry.put("testCase", m);
+                    latestById.put(cid, entry);
+                }
+            }
+        }
+        int passed = 0, blocked = 0, failed = 0;
+        for (Map<String, Object> e : latestById.values()) {
+            String st = String.valueOf(e.get("status"));
+            if ("PASSED".equals(st)) passed++;
+            else if ("BLOCKED".equals(st)) blocked++;
+            else if ("FAILED".equals(st)) failed++;
+        }
+        return new CaseRegistryResult(
+            new ArrayList<>(latestById.values()),
+            new ProjectCaseStatsDto(passed, blocked, failed, passed + blocked + failed)
+        );
+    }
+
+    private void syncDefaultEnvironment(TestProject p) {
+        if (envRepo == null || p == null) return;
+        ProjectEnvironment env = envRepo.findFirstByProjectIdAndIsDefaultTrue(p.id).orElseGet(() -> {
+            ProjectEnvironment n = new ProjectEnvironment();
+            n.projectId = p.id;
+            n.name = "default";
+            n.isDefault = true;
+            return n;
+        });
+        env.baseUrl = p.baseUrl == null ? "" : p.baseUrl;
+        env.environmentType = p.environmentType == null ? "STAGING" : p.environmentType;
+        if (p.authProfilesEnc != null && !p.authProfilesEnc.isBlank()) {
+            env.authAccountsEnc = p.authProfilesEnc;
+        }
+        env.updatedAt = Instant.now();
+        envRepo.save(env);
+    }
+
+    private void persistExplorationRecord(UUID projectId, String sessionId, JsonNode rec, JsonNode notes) {
+        if (explorationRepo == null || rec == null) return;
+        try {
+            ProjectExploration exp = new ProjectExploration();
+            exp.projectId = projectId;
+            exp.sessionId = (sessionId == null || sessionId.isBlank()) ? "session-1" : sessionId;
+            exp.targetUrl = rec.path("targetUrl").asText("");
+            String rootShot = rec.path("rootScreenshot").asText("");
+            if (mediaStorage != null && !rootShot.isBlank()) {
+                exp.landingImagePath = mediaStorage.persistDataUrlIfPresent(
+                    projectId, "explorations/" + exp.id + "-landing.jpg", rootShot
+                );
+            }
+            List<Map<String, Object>> walkOut = new ArrayList<>();
+            if (rec.path("walkthroughSteps").isArray()) {
+                int i = 1;
+                for (JsonNode st : rec.path("walkthroughSteps")) {
+                    Map<String, Object> m = json.convertValue(st, new TypeReference<>() {});
+                    Object rawS = m.get("screenshot");
+                    if (mediaStorage != null && rawS instanceof String ss && ss.startsWith("data:image/")) {
+                        String u = mediaStorage.persistDataUrlIfPresent(
+                            projectId, "explorations/" + exp.id + "-walk-" + i + ".jpg", ss
+                        );
+                        m.put("screenshot", u);
+                    }
+                    walkOut.add(m);
+                    i++;
+                }
+            }
+            exp.walkthroughStepsJson = writeJsonSafe(walkOut);
+            exp.aiDocMarkdown = rec.path("aiDocMarkdown").asText("");
+            exp.structuredNotesJson = notes != null && notes.isObject() ? writeJsonSafe(notes) : "{}";
+            explorationRepo.save(exp);
+        } catch (Exception ignored) {}
+    }
+
+    private void persistAutoRegisteredAccount(TestProject p, JsonNode acct) {
+        if (acct == null || !acct.isObject()) return;
+        String user = acct.path("email").asText(acct.path("username").asText(""));
+        String pass = acct.path("password").asText("");
+        if (user.isBlank() || pass.isBlank()) return;
+        String loginUrl = acct.path("loginUrl").asText(p.baseUrl);
+        String role = acct.path("roleName").asText("user");
+        AuthRoleInput added = new AuthRoleInput(role, loginUrl, user, pass, null, null, null);
+        List<AuthRoleInput> merged = mergeAuthRoles(vault.decryptAuthRoles(p.authProfilesEnc), List.of(added));
+        p.authProfilesEnc = vault.encryptAuthRoles(merged);
+    }
+
+    public List<ProjectEnvironmentDto> listEnvironments(UUID owner, UUID projectId) {
+        TestProject p = owned(owner, projectId);
+        if (envRepo == null) return List.of();
+        List<ProjectEnvironment> list = envRepo.findByProjectIdOrderByIsDefaultDescCreatedAtAsc(projectId);
+        if (list.isEmpty()) {
+            syncDefaultEnvironment(p);
+            list = envRepo.findByProjectIdOrderByIsDefaultDescCreatedAtAsc(projectId);
+        }
+        return list.stream().map(this::toEnvDto).toList();
+    }
+
+    @Transactional
+    public ProjectEnvironmentDto createEnvironment(UUID owner, UUID projectId, UpsertEnvironmentRequest req) {
+        TestProject p = owned(owner, projectId);
+        if (envRepo == null) throw ApiException.invalid("Environment store chưa sẵn sàng");
+        ProjectEnvironment env = new ProjectEnvironment();
+        env.projectId = projectId;
+        env.name = (req.name() == null || req.name().isBlank()) ? "staging" : req.name().trim();
+        String urlVal = (req.baseUrl() == null || req.baseUrl().isBlank()) ? p.baseUrl : req.baseUrl().trim();
+        if (urlVal != null && !urlVal.isBlank()) {
+            env.baseUrl = policy.validateEndpointForProbe(urlVal, "GET", Map.of(), null, owner, true).toString();
+        }
+        env.environmentType = (req.environmentType() == null || req.environmentType().isBlank()) ? "STAGING" : req.environmentType().trim().toUpperCase(Locale.ROOT);
+        env.isDefault = Boolean.TRUE.equals(req.isDefault());
+        if (req.authAccounts() != null && !req.authAccounts().isEmpty()) {
+            env.authAccountsEnc = vault.encryptAuthRoles(req.authAccounts());
+        }
+        env.updatedAt = Instant.now();
+        return toEnvDto(envRepo.save(env));
+    }
+
+    @Transactional
+    public ProjectEnvironmentDto updateEnvironment(UUID owner, UUID projectId, UUID envId, UpsertEnvironmentRequest req) {
+        TestProject p = owned(owner, projectId);
+        if (envRepo == null) throw ApiException.missing();
+        ProjectEnvironment env = envRepo.findByIdAndProjectId(envId, projectId).orElseThrow(ApiException::missing);
+        if (req.name() != null && !req.name().isBlank()) env.name = req.name().trim();
+        if (req.baseUrl() != null && !req.baseUrl().isBlank()) {
+            env.baseUrl = policy.validateEndpointForProbe(req.baseUrl(), "GET", Map.of(), null, owner, true).toString();
+            if (env.isDefault) p.baseUrl = env.baseUrl;
+        }
+        if (req.environmentType() != null && !req.environmentType().isBlank()) {
+            env.environmentType = req.environmentType().trim().toUpperCase(Locale.ROOT);
+        }
+        if (req.authAccounts() != null) {
+            List<AuthRoleInput> merged = mergeAuthRoles(vault.decryptAuthRoles(env.authAccountsEnc), req.authAccounts());
+            env.authAccountsEnc = vault.encryptAuthRoles(merged);
+            if (env.isDefault) p.authProfilesEnc = env.authAccountsEnc;
+        }
+        env.updatedAt = Instant.now();
+        if (env.isDefault) {
+            p.updatedAt = Instant.now();
+            projects.save(p);
+        }
+        return toEnvDto(envRepo.save(env));
+    }
+
+    @Transactional
+    public Map<String, Object> autoSignupForEnvironment(UUID owner, UUID projectId, UUID envId) {
+        TestProject p = owned(owner, projectId);
+        if (envRepo == null) throw ApiException.missing();
+        ProjectEnvironment env = envRepo.findByIdAndProjectId(envId, projectId).orElseThrow(ApiException::missing);
+        String target = (env.baseUrl == null || env.baseUrl.isBlank()) ? p.baseUrl : env.baseUrl;
+        if (target == null || target.isBlank()) {
+            throw ApiException.invalid("Môi trường chưa có URL đích để đăng ký tài khoản.");
+        }
+        JsonNode res = ai.call("/agent/projects/auto-signup", Map.of(
+            "targetUrl", target,
+            "allowedHosts", new ArrayList<>(policy.allowedHosts(owner))
+        ));
+        if (res.path("ok").asBoolean(false) && res.path("account").isObject()) {
+            JsonNode acct = res.path("account");
+            AuthRoleInput added = new AuthRoleInput(
+                acct.path("roleName").asText("user"),
+                acct.path("loginUrl").asText(target),
+                acct.path("email").asText(acct.path("username").asText("")),
+                acct.path("password").asText(""),
+                null, null, null
+            );
+            List<AuthRoleInput> merged = mergeAuthRoles(vault.decryptAuthRoles(env.authAccountsEnc), List.of(added));
+            env.authAccountsEnc = vault.encryptAuthRoles(merged);
+            env.updatedAt = Instant.now();
+            envRepo.save(env);
+            if (env.isDefault) {
+                p.authProfilesEnc = env.authAccountsEnc;
+                p.updatedAt = Instant.now();
+                projects.save(p);
+            }
+        }
+        return json.convertValue(res, new TypeReference<>() {});
+    }
+
+    public TestSuiteView rerunBlockedForEnvironment(UUID owner, UUID projectId, UUID envId) {
+        owned(owner, projectId);
+        CaseRegistryResult reg = computeCaseRegistryAndStats(projectId, owner);
+        List<String> blockedIds = reg.registry().stream()
+            .filter(e -> "BLOCKED".equals(e.get("status")))
+            .map(e -> String.valueOf(e.get("id")))
+            .toList();
+        if (blockedIds.isEmpty()) {
+            throw ApiException.invalid("Hiện không có Test Case nào ở trạng thái Bị chặn (BLOCKED) để chạy lại.");
+        }
+        return startProjectRun(owner, projectId, new StartProjectRunRequest(null, blockedIds, false, "STANDARD", false));
+    }
+
+    public List<ContextSourceDto> listSources(UUID owner, UUID projectId) {
+        owned(owner, projectId);
+        if (sourceRepo == null) return List.of();
+        return sourceRepo.findByProjectIdOrderByCreatedAtDesc(projectId).stream().map(this::toSourceDto).toList();
+    }
+
+    @Transactional
+    public ContextSourceDto createSource(UUID owner, UUID projectId, CreateContextSourceRequest req) {
+        TestProject p = owned(owner, projectId);
+        if (sourceRepo == null) throw ApiException.invalid("Context source store chưa sẵn sàng");
+        ProjectContextSource s = new ProjectContextSource();
+        s.projectId = projectId;
+        s.environmentId = req.environmentId();
+        s.sourceType = (req.sourceType() == null || req.sourceType().isBlank()) ? "PRD_DOC" : req.sourceType().trim().toUpperCase(Locale.ROOT);
+        s.title = req.title().trim();
+        s.repoUrl = trimOrNull(req.repoUrl());
+        s.repoBranch = trimOrNull(req.repoBranch());
+        if (req.secretToken() != null && !req.secretToken().isBlank()) {
+            s.secretTokenEnc = vault.encryptString(req.secretToken().trim());
+        }
+        s.contentText = trimOrNull(req.contentText());
+        s.updatedAt = Instant.now();
+        ProjectContextSource saved = sourceRepo.save(s);
+        if ("GITHUB_REPO".equals(saved.sourceType) && saved.repoUrl != null) {
+            p.githubRepoUrl = saved.repoUrl;
+            p.githubBranch = saved.repoBranch;
+            if (saved.secretTokenEnc != null) p.githubTokenEnc = saved.secretTokenEnc;
+            projects.save(p);
+        } else if (("PRD_DOC".equals(saved.sourceType) || "OPENAPI_SPEC".equals(saved.sourceType)) && saved.contentText != null) {
+            p.docsContext = (p.docsContext == null || p.docsContext.isBlank())
+                ? saved.contentText
+                : (p.docsContext + "\n\n---\n# " + saved.title + "\n" + saved.contentText);
+            projects.save(p);
+        }
+        return toSourceDto(saved);
+    }
+
+    @Transactional
+    public void deleteSource(UUID owner, UUID projectId, UUID sourceId) {
+        owned(owner, projectId);
+        if (sourceRepo == null) throw ApiException.missing();
+        ProjectContextSource s = sourceRepo.findByIdAndProjectId(sourceId, projectId).orElseThrow(ApiException::missing);
+        sourceRepo.delete(s);
+    }
+
+    public List<ProjectExplorationDto> listExplorations(UUID owner, UUID projectId) {
+        owned(owner, projectId);
+        if (explorationRepo == null) return List.of();
+        return explorationRepo.findByProjectIdOrderByCreatedAtDesc(projectId).stream().map(this::toExplorationDto).toList();
+    }
+
+    // ---- Manual Bug Tickets CRUD (scoped per Project; NEVER auto-created on runs) ----
+    public List<BugTicketDto> listBugTickets(UUID owner, UUID projectId, String statusFilter, String severityFilter) {
+        owned(owner, projectId);
+        if (bugRepo == null) return List.of();
+        String sf = statusFilter == null ? "" : statusFilter.trim().toUpperCase(Locale.ROOT);
+        String sv = severityFilter == null ? "" : severityFilter.trim().toUpperCase(Locale.ROOT);
+        return bugRepo.findByProjectIdOrderByCreatedAtDesc(projectId).stream()
+            .filter(b -> sf.isBlank() || "ALL".equals(sf) || sf.equalsIgnoreCase(b.status))
+            .filter(b -> sv.isBlank() || "ALL".equals(sv) || sv.equalsIgnoreCase(b.severity))
+            .map(this::toBugDto)
+            .toList();
+    }
+
+    @Transactional
+    public BugTicketDto createBugTicket(UUID owner, UUID projectId, CreateBugTicketRequest req) {
+        TestProject p = owned(owner, projectId);
+        if (bugRepo == null) throw new ApiException(HttpStatus.SERVICE_UNAVAILABLE, "BUG_STORE_UNAVAILABLE", "Chưa sẵn sàng kho Bug Tickets");
+        String fp = trimOrNull(req.fingerprint());
+        if (fp != null) {
+            Optional<ProjectBugTicket> existing = bugRepo.findFirstByProjectIdAndFingerprint(projectId, fp);
+            if (existing.isPresent() && ("OPEN".equalsIgnoreCase(existing.get().status) || "IN_PROGRESS".equalsIgnoreCase(existing.get().status))) {
+                ProjectBugTicket b = existing.get();
+                if (req.suiteId() != null) b.suiteId = req.suiteId();
+                if (req.title() != null && !req.title().isBlank()) b.title = req.title().trim();
+                if (req.severity() != null && !req.severity().isBlank()) b.severity = req.severity().trim().toUpperCase(Locale.ROOT);
+                if (req.rootCause() != null && !req.rootCause().isBlank()) b.rootCause = req.rootCause();
+                if (req.proposedFix() != null && !req.proposedFix().isBlank()) b.proposedFix = req.proposedFix();
+                if (req.fixPrompt() != null && !req.fixPrompt().isBlank()) b.fixPrompt = req.fixPrompt();
+                if (req.actualResult() != null && !req.actualResult().isBlank()) b.actualResult = req.actualResult();
+                if (req.stepsToReproduce() != null && !req.stepsToReproduce().isEmpty()) b.stepsToReproduceJson = writeJsonSafe(req.stepsToReproduce());
+                if (req.evidenceFrames() != null && !req.evidenceFrames().isEmpty()) b.evidenceFramesJson = writeJsonSafe(req.evidenceFrames());
+                b.updatedAt = Instant.now();
+                return toBugDto(bugRepo.save(b));
+            }
+        }
+        int nextSeq = (int) bugRepo.countByProjectId(projectId) + 1;
+        String code = String.format("BUG-%03d", nextSeq);
+        List<ProjectBugTicket> current = bugRepo.findByProjectIdOrderByCreatedAtDesc(projectId);
+        Set<String> usedCodes = new HashSet<>();
+        for (ProjectBugTicket t : current) usedCodes.add(t.ticketCode);
+        while (usedCodes.contains(code)) {
+            nextSeq++;
+            code = String.format("BUG-%03d", nextSeq);
+        }
+
+        ProjectBugTicket b = new ProjectBugTicket();
+        b.projectId = projectId;
+        b.ticketCode = code;
+        b.suiteId = req.suiteId();
+        b.caseId = req.caseId().trim();
+        b.caseName = trimOrNull(req.caseName());
+        b.title = req.title().trim();
+        b.severity = (req.severity() == null || req.severity().isBlank()) ? "HIGH" : req.severity().trim().toUpperCase(Locale.ROOT);
+        b.status = "OPEN";
+        b.environmentName = trimOrNull(req.environmentName()) != null ? req.environmentName().trim() : (p.environmentType != null ? p.environmentType : "default");
+        b.targetUrl = trimOrNull(req.targetUrl()) != null ? req.targetUrl().trim() : p.baseUrl;
+        b.rootCause = req.rootCause();
+        b.proposedFix = req.proposedFix();
+        b.fixPrompt = req.fixPrompt();
+        b.stepsToReproduceJson = writeJsonSafe(req.stepsToReproduce() == null ? List.of() : req.stepsToReproduce());
+        b.expectedResult = req.expectedResult();
+        b.actualResult = req.actualResult();
+        b.evidenceFramesJson = writeJsonSafe(req.evidenceFrames() == null ? List.of() : req.evidenceFrames());
+        b.fingerprint = fp;
+        b.createdAt = Instant.now();
+        b.updatedAt = Instant.now();
+        return toBugDto(bugRepo.save(b));
+    }
+
+    @Transactional
+    public BugTicketDto updateBugTicket(UUID owner, UUID projectId, UUID bugId, UpdateBugTicketRequest req) {
+        owned(owner, projectId);
+        if (bugRepo == null) throw ApiException.missing();
+        ProjectBugTicket b = bugRepo.findByIdAndProjectId(bugId, projectId).orElseThrow(ApiException::missing);
+        if (req.status() != null && !req.status().isBlank()) b.status = req.status().trim().toUpperCase(Locale.ROOT);
+        if (req.severity() != null && !req.severity().isBlank()) b.severity = req.severity().trim().toUpperCase(Locale.ROOT);
+        if (req.title() != null && !req.title().isBlank()) b.title = req.title().trim();
+        if (req.rootCause() != null) b.rootCause = req.rootCause();
+        if (req.proposedFix() != null) b.proposedFix = req.proposedFix();
+        if (req.fixPrompt() != null) b.fixPrompt = req.fixPrompt();
+        b.updatedAt = Instant.now();
+        return toBugDto(bugRepo.save(b));
+    }
+
+    @Transactional
+    public void deleteBugTicket(UUID owner, UUID projectId, UUID bugId) {
+        owned(owner, projectId);
+        if (bugRepo == null) throw ApiException.missing();
+        ProjectBugTicket b = bugRepo.findByIdAndProjectId(bugId, projectId).orElseThrow(ApiException::missing);
+        bugRepo.delete(b);
+    }
+
+    private BugTicketDto toBugDto(ProjectBugTicket b) {
+        return new BugTicketDto(
+            b.id, b.projectId, b.ticketCode, b.suiteId, b.caseId, b.caseName,
+            b.title, b.severity, b.status, b.environmentName, b.targetUrl,
+            b.rootCause, b.proposedFix, b.fixPrompt,
+            decodeStringList(b.stepsToReproduceJson),
+            b.expectedResult, b.actualResult,
+            decodeStringList(b.evidenceFramesJson),
+            b.fingerprint, b.createdAt, b.updatedAt
+        );
+    }
+
+    private List<String> decodeStringList(String raw) {
+        if (raw == null || raw.isBlank()) return List.of();
+        try { return json.readValue(raw, new TypeReference<List<String>>() {}); }
+        catch (Exception e) { return List.of(); }
+    }
+
+    private ProjectEnvironmentDto toEnvDto(ProjectEnvironment e) {
+        return new ProjectEnvironmentDto(
+            e.id, e.projectId, e.name, e.baseUrl, e.environmentType,
+            vault.maskAuthRoles(e.authAccountsEnc), e.lastBlockedSigninCount, e.isDefault,
+            e.createdAt, e.updatedAt
+        );
+    }
+
+    private ContextSourceDto toSourceDto(ProjectContextSource s) {
+        String preview = s.contentText == null ? "" : (s.contentText.length() > 160 ? s.contentText.substring(0, 160) + "…" : s.contentText);
+        return new ContextSourceDto(
+            s.id, s.projectId, s.environmentId, s.sourceType, s.title, s.repoUrl, s.repoBranch,
+            s.secretTokenEnc != null && !s.secretTokenEnc.isBlank(),
+            s.contentText == null ? 0 : s.contentText.length(),
+            preview, decodeMap(s.metadataJson), s.createdAt, s.updatedAt
+        );
+    }
+
+    private ProjectExplorationDto toExplorationDto(ProjectExploration e) {
+        return new ProjectExplorationDto(
+            e.id, e.projectId, e.sessionId, e.environmentId, e.targetUrl,
+            e.landingImagePath, decodeList(e.walkthroughStepsJson), e.aiDocMarkdown,
+            decodeMap(e.structuredNotesJson), e.createdAt
+        );
     }
 
     private String trimOrNull(String val) {

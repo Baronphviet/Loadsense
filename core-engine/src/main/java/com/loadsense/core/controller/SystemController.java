@@ -27,7 +27,14 @@ public class SystemController {
         this.aiLimiter=new RateLimiter(aiRateLimitPerMinute,60);
         this.probeLimiter=new RateLimiter(20,60);
     }
-    @GetMapping("/api/health") Map<String,Object> health() { return Map.of("status","UP","aiStatus",ai.configured()?"CONFIGURED":"NOT_CONFIGURED"); }
+    @GetMapping("/api/health") Map<String,Object> health() {
+        return Map.of(
+            "status","UP",
+            "aiStatus",ai.configured()?"CONFIGURED":"NOT_CONFIGURED",
+            "aiEnabled",ai.available(),
+            "browserAgentEnabled",ai.serviceReachable()
+        );
+    }
     @GetMapping("/api/capabilities") Map<String,Object> capabilities(@AuthenticationPrincipal Jwt jwt) {
         return Map.of("aiEnabled",ai.available(),"browserAgentEnabled",ai.serviceReachable(),
             "allowedTargetHosts",policy.allowedHosts(UUID.fromString(jwt.getSubject())),"maxVirtualUsers",300,

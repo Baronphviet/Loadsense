@@ -13,3 +13,4 @@ loadsense:
   max-active-executions: 2
   ai-service-url: ""
   ai-service-token: ""
+  media-storage-dir: /tmp/loadsense-test-media

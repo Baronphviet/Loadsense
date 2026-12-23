@@ -13,6 +13,11 @@ spring:
     enabled: true
 server:
   port: ${PORT:8080}
+  forward-headers-strategy: native
+  compression:
+    enabled: true
+    min-response-size: 1024
+    mime-types: application/json,text/plain,text/css,application/javascript
   error:
     include-message: never
 loadsense:
@@ -25,3 +30,4 @@ loadsense:
   ai-service-url: ${AI_SERVICE_URL:http://localhost:8000}
   ai-service-token: ${AI_SERVICE_TOKEN:loadsense-local-dev-token}
   ai-rate-limit-per-minute: ${AI_RATE_LIMIT_PER_MINUTE:10}
+  media-storage-dir: ${MEDIA_STORAGE_DIR:/tmp/loadsense-media}

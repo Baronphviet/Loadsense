@@ -16,8 +16,10 @@ public class TestSuite {
     @Column(name="cases_json", nullable=false, columnDefinition="TEXT") public String casesJson;
     @Column(name="total_cases", nullable=false) public int totalCases;
     @Column(name="passed_cases", nullable=false) public int passedCases;
+    @Column(name="blocked_cases", nullable=false) public int blockedCases;
     @Column(name="failed_cases", nullable=false) public int failedCases;
     @Column(name="running_cases", nullable=false) public int runningCases;
+    @Column(name="environment_id") public UUID environmentId;
     @Column(name="prompt_scope", columnDefinition="TEXT") public String promptScope;
     @Column(name="run_status", nullable=false, length=32) public String runStatus = "IDLE";
     @Column(name="load_probe_enabled", nullable=false) public boolean loadProbeEnabled;
@@ -28,6 +30,9 @@ public class TestSuite {
     @Column(name="ai_report_json", columnDefinition="TEXT") public String aiReportJson;
     @Column(name="critical_findings", nullable=false) public int criticalFindings;
     @Column(name="high_findings", nullable=false) public int highFindings;
+    @Column(name="is_gate_run", nullable=false) public boolean isGateRun = false;
+    @Column(name="telemetry_json", columnDefinition="TEXT") public String telemetryJson;
+    @Column(name="regression_diff_json", columnDefinition="TEXT") public String regressionDiffJson;
     @Column(name="last_run_at") public Instant lastRunAt;
     @Column(name="created_at", nullable=false) public Instant createdAt = Instant.now();
     @Column(name="updated_at", nullable=false) public Instant updatedAt = Instant.now();

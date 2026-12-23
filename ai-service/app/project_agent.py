@@ -5,9 +5,11 @@ import logging
 import re
 from typing import Any
 from urllib.parse import urlparse
+from .auth_discovery import attempt_auto_signup_and_login, build_exploration_markdown
 from .browser_agent import _run_pw_command
 from .github_context import fetch_github_code_summary
 from .model import NvidiaModel
+from .product_memory import select_relevant_memory
 from .project_planner import (
     analyze_project_and_ask_questions,
     build_exploration_notes,
@@ -15,15 +17,16 @@ from .project_planner import (
     generate_dynamic_test_plan,
     refine_test_plan,
 )
+from .safety import SecretRedactor, wrap_untrusted_observation
 
 logger = logging.getLogger(__name__)
 
 
-def _crawl_target(url: str, allowed_hosts: list[str], max_pages: int = 12) -> dict[str, Any]:
+def _crawl_target(url: str, allowed_hosts: list[str], max_pages: int = 8) -> dict[str, Any]:
     parsed = urlparse(url)
     hosts = list(dict.fromkeys([*(allowed_hosts or []), *([parsed.hostname] if parsed.hostname else [])]))
     results = list(_run_pw_command({
-        "action": "crawl",
+        "action": "exploratory_walkthrough",
         "url": url,
         "maxPages": max_pages,
         "allowedHosts": hosts,
@@ -95,6 +98,87 @@ def _is_question_or_learning(
     return any(p in norm for p in QUESTION_PATTERNS)
 
 
+ALLOWED_INTENT_ACTIONS = (
+    "PROPOSE_SETUP",
+    "SETUP_AND_RECON",
+    "EXPLORE_AND_GENERATE_PLAN",
+    "MODIFY_PLAN_BY_CHAT",
+    "EXECUTE_TESTS",
+    "TRIAGE_FAILURES_AND_FIX_PROMPT",
+    "PROJECT_QA_CONVERSATION",
+)
+
+
+def _classify_intent_with_llm(
+    *,
+    message: str,
+    project_state: dict[str, Any],
+    latest_run: dict[str, Any] | None,
+    model: NvidiaModel,
+    redactor: SecretRedactor | None = None,
+) -> dict[str, Any] | None:
+    """Structured Intent Router using the fast LLM tier with closed enum guardrails."""
+    if not model.is_configured() or not (message or "").strip():
+        return None
+    has_plan = bool(project_state.get("proposedPlan") or project_state.get("committedCases"))
+    has_notes = bool(project_state.get("explorationNotes"))
+    has_run = bool(latest_run and (latest_run.get("totalCases", 0) > 0 or latest_run.get("findings")))
+    is_draft = (project_state.get("onboardingStatus") or "DRAFT") == "DRAFT"
+
+    schema = {
+        "type": "object",
+        "properties": {
+            "action": {"type": "string", "enum": list(ALLOWED_INTENT_ACTIONS)},
+            "mode": {"type": "string", "enum": ["ALL", "FAILED_ONLY"]},
+            "enableLoadProbe": {"type": "boolean"},
+        },
+        "required": ["action", "mode", "enableLoadProbe"],
+    }
+    instruction = (
+        "Bạn là bộ phân loại ý định (Intent Router) cho QA Agent. Chọn ĐÚNG MỘT `action` từ enum. "
+        "Quy tắc an toàn:\n"
+        "- Nếu chỉ hỏi đáp/giải thích/hướng dẫn → `PROJECT_QA_CONVERSATION`.\n"
+        "- Nếu dự án đang ở trạng thái DRAFT chưa có explorationNotes → KHÔNG chọn `SETUP_AND_RECON` tự động; chọn `PROPOSE_SETUP` hoặc `PROJECT_QA_CONVERSATION`.\n"
+        "- Chỉ chọn `MODIFY_PLAN_BY_CHAT` khi `hasPlan=true` và người dùng yêu cầu thêm/bớt/sửa/thay kế hoạch.\n"
+        "- Chỉ chọn `EXECUTE_TESTS` khi người dùng rõ ràng yêu cầu chạy test.\n"
+        "- Chỉ chọn `TRIAGE_FAILURES_AND_FIX_PROMPT` khi `hasRun=true` và hỏi về lỗi/nguyên nhân/fix."
+    )
+    try:
+        res = model.generate(
+            instruction,
+            {
+                "message": message[:600],
+                "hasPlan": has_plan,
+                "hasNotes": has_notes,
+                "hasRun": has_run,
+                "isDraft": is_draft,
+                "hasBaseUrl": bool(str(project_state.get("baseUrl") or "").strip()),
+            },
+            schema,
+            max_tokens=200,
+            tier="fast",
+            redactor=redactor,
+        )
+        act = str(res.get("action") or "").upper()
+        if act not in ALLOWED_INTENT_ACTIONS:
+            return None
+        # Hard guardrails regardless of model output
+        if is_draft and not has_notes and act == "SETUP_AND_RECON":
+            act = "PROPOSE_SETUP"
+        if not has_plan and act == "MODIFY_PLAN_BY_CHAT":
+            act = "EXPLORE_AND_GENERATE_PLAN" if has_notes else "PROPOSE_SETUP"
+        if not has_run and act == "TRIAGE_FAILURES_AND_FIX_PROMPT":
+            act = "PROJECT_QA_CONVERSATION"
+        return {
+            "action": act,
+            "mode": str(res.get("mode") or "ALL").upper() if str(res.get("mode") or "").upper() in ("ALL", "FAILED_ONLY") else "ALL",
+            "enableLoadProbe": bool(res.get("enableLoadProbe", False)),
+        }
+    except Exception as exc:
+        logger.debug("Structured intent router fallback to heuristic: %s", exc)
+        return None
+
+
 def _classify_agent_action(
     *,
     message: str,
@@ -103,6 +187,8 @@ def _classify_agent_action(
     project_state: dict[str, Any],
     latest_run: dict[str, Any] | None,
     new_url_from_message: bool = False,
+    model: NvidiaModel | None = None,
+    redactor: SecretRedactor | None = None,
 ) -> str:
     if card_action and card_action.get("type"):
         t = str(card_action["type"]).upper()
@@ -115,6 +201,8 @@ def _classify_agent_action(
             "EXECUTE_TESTS",
             "TRIAGE_FAILURES_AND_FIX_PROMPT",
             "PROJECT_QA_CONVERSATION",
+            "AUTO_SIGNUP_AND_LOGIN",
+            "CONTINUE_PUBLIC_ONLY",
         ):
             return t
 
@@ -175,6 +263,17 @@ def _classify_agent_action(
     if is_draft and not has_plan:
         return "PROPOSE_SETUP"
 
+    if model is not None and model.is_configured():
+        routed = _classify_intent_with_llm(
+            message=message,
+            project_state=project_state,
+            latest_run=latest_run,
+            model=model,
+            redactor=redactor,
+        )
+        if routed and routed.get("action"):
+            return str(routed["action"])
+
     return "PROJECT_QA_CONVERSATION"
 
 
@@ -194,6 +293,7 @@ def handle_project_agent_chat(payload: dict[str, Any], model: NvidiaModel | None
     github_token = attachments.get("githubToken")
     docs_context = str(attachments.get("docsContext") or project_state.get("docsContext") or "").strip()
     auth_roles = attachments.get("authRoles") if attachments.get("authRoles") is not None else (project_state.get("authRoles") or [])
+    knowledge_items = project_state.get("knowledgeItems") or []
 
     # Detect URL pasted straight in chat if project doesn't have one yet
     url_in_msg = re.search(r"https?://[^\s]+", message)
@@ -210,6 +310,7 @@ def handle_project_agent_chat(payload: dict[str, Any], model: NvidiaModel | None
         or attachments.get("authRoles")
     )
 
+    redactor = SecretRedactor.from_context(auth_roles=auth_roles, github_token=github_token)
     action = _classify_agent_action(
         message=message,
         card_action=card_action,
@@ -217,6 +318,8 @@ def handle_project_agent_chat(payload: dict[str, Any], model: NvidiaModel | None
         project_state=project_state,
         latest_run=latest_run,
         new_url_from_message=new_url_from_message,
+        model=model,
+        redactor=redactor,
     )
 
     updated_state: dict[str, Any] = {
@@ -225,6 +328,49 @@ def handle_project_agent_chat(payload: dict[str, Any], model: NvidiaModel | None
         "githubBranch": github_branch,
         "docsContext": docs_context,
     }
+
+    if action == "CONTINUE_PUBLIC_ONLY":
+        return handle_project_agent_chat(
+            {**payload, "cardAction": {"type": "SETUP_AND_RECON", "ignoreAuthWall": True}},
+            model=model,
+        )
+
+    if action == "AUTO_SIGNUP_AND_LOGIN":
+        if not base_url:
+            return {
+                "assistantMessage": "Dự án chưa có URL đích để thử đăng ký tài khoản.",
+                "actionType": "PROPOSE_SETUP",
+                "cardType": None,
+                "cardPayload": None,
+                "updatedState": updated_state,
+                "triggerRun": None,
+            }
+        signup_res = attempt_auto_signup_and_login(
+            base_url,
+            allowed_hosts,
+            signup_url=(card_action or {}).get("signupUrl"),
+        )
+        if signup_res.get("ok"):
+            updated_state["autoRegisteredAccount"] = signup_res["account"]
+            msg_text = (
+                f"Đã **tự đăng ký và đăng nhập thành công** vào `{base_url}`!\n"
+                f"- **Email / Username:** `{signup_res['account']['email']}`\n"
+                f"- **Mật khẩu:** `{signup_res['account']['password']}`\n"
+                "Tài khoản đã được mã hóa lưu vào **Environment** của dự án. Bạn có thể bấm **Lập Kế hoạch Test** để kiểm thử sâu bên trong."
+            )
+        else:
+            msg_text = (
+                f"Chưa thể tự đăng ký tài khoản tại `{base_url}`: **{signup_res.get('reason')}** "
+                "Bạn có thể cung cấp tài khoản test có sẵn qua nút **+** → **RBAC**, hoặc chọn chỉ kiểm thử phần công khai."
+            )
+        return {
+            "assistantMessage": msg_text,
+            "actionType": "AUTO_SIGNUP_AND_LOGIN",
+            "cardType": "AUTO_SIGNUP_RESULT",
+            "cardPayload": signup_res,
+            "updatedState": updated_state,
+            "triggerRun": None,
+        }
 
     if action == "SETUP_AND_RECON":
         if not base_url:
@@ -268,16 +414,46 @@ def handle_project_agent_chat(payload: dict[str, Any], model: NvidiaModel | None
         )
         notes = recon["explorationNotes"]
         questions = recon["clarificationQuestions"]
+        walkthrough_steps = crawl_data.get("walkthroughSteps") or []
+        auth_wall = crawl_data.get("authWall") or {}
+        ai_doc_md = build_exploration_markdown(base_url, notes, walkthrough_steps, code_summary, auth_wall)
         updated_state["explorationNotes"] = notes
+        updated_state["explorationRecord"] = {
+            "targetUrl": base_url,
+            "rootScreenshot": crawl_data.get("rootScreenshot", ""),
+            "walkthroughSteps": walkthrough_steps,
+            "aiDocMarkdown": ai_doc_md,
+            "authWall": auth_wall,
+        }
         updated_state["clarificationQuestions"] = questions
         updated_state["onboardingStatus"] = "ANALYZED"
+
+        if auth_wall.get("detected") and not auth_roles and not (card_action or {}).get("ignoreAuthWall"):
+            return {
+                "assistantMessage": (
+                    f"Mình đã mở `{base_url}` và phát hiện **màn hình đăng nhập (Login Wall)** tại `{auth_wall.get('loginUrl') or base_url}` "
+                    "(đã lưu ảnh chụp trang đầu tiên vào mục **Exploration**). "
+                    "Để kiểm thử sâu các tính năng bên trong, bạn muốn mình xử lý đăng nhập thế nào?"
+                ),
+                "actionType": "AUTH_REQUIRED_CHOICE",
+                "cardType": "AUTH_CHOICE",
+                "cardPayload": {
+                    "baseUrl": base_url,
+                    "loginUrl": auth_wall.get("loginUrl") or base_url,
+                    "signupCandidates": auth_wall.get("signupCandidates") or [],
+                    "appOverview": notes.get("appOverview", ""),
+                },
+                "updatedState": updated_state,
+                "triggerRun": None,
+            }
 
         pages_cnt = len(notes.get("pagesVisited") or [])
         forms_cnt = len(notes.get("formsFound") or [])
         msg_text = (
-            f"Mình đã quét xong **{pages_cnt} trang** và **{forms_cnt} biểu mẫu** tại `{base_url}`"
+            f"Mình đã mở trình duyệt chạy thử 1 luồng, quét xong **{pages_cnt} trang** và **{forms_cnt} biểu mẫu** tại `{base_url}`"
             + (f" cùng mã nguồn `{code_summary.get('repoFullName')}`" if code_summary.get("connected") else "")
-            + ". Trước khi mình lập Kế hoạch Test Case chi tiết, bạn giúp mình làm rõ nhanh các điểm dưới đây (hoặc bấm Bỏ qua & Lập kế hoạch luôn):"
+            + " (đã lưu tài liệu tổng quan & ảnh trang đầu ở tab **Khám phá**). "
+            "Trước khi mình sinh Test Case chi tiết, bạn giúp mình làm rõ nhanh các điểm dưới đây:"
         )
         return {
             "assistantMessage": msg_text,
@@ -373,6 +549,68 @@ def handle_project_agent_chat(payload: dict[str, Any], model: NvidiaModel | None
             }
 
         notes = build_exploration_notes(base_url, crawl_data, code_summary)
+        walkthrough_steps = crawl_data.get("walkthroughSteps") or []
+        auth_wall = crawl_data.get("authWall") or {}
+        ai_doc_md = build_exploration_markdown(base_url, notes, walkthrough_steps, code_summary, auth_wall)
+        updated_state["explorationNotes"] = notes
+        updated_state["explorationRecord"] = {
+            "targetUrl": base_url,
+            "rootScreenshot": crawl_data.get("rootScreenshot", ""),
+            "walkthroughSteps": walkthrough_steps,
+            "aiDocMarkdown": ai_doc_md,
+            "authWall": auth_wall,
+        }
+
+        # Explore-First by default: ask user for context / auth before generating Test Cases
+        if not (card_action or {}).get("generatePlanNow"):
+            updated_state["onboardingStatus"] = "ANALYZED"
+            if auth_wall.get("detected") and not auth_roles and not (card_action or {}).get("ignoreAuthWall"):
+                return {
+                    "assistantMessage": (
+                        f"Mình đã mở `{base_url}` và phát hiện **màn hình đăng nhập (Login Wall)** tại `{auth_wall.get('loginUrl') or base_url}` "
+                        "(đã lưu ảnh trang đầu tiên và tài liệu tổng quan vào **Exploration**). "
+                        "Bạn muốn cung cấp tài khoản test, để mình **tự đăng ký rồi đăng nhập**, hay chỉ test phần công khai?"
+                    ),
+                    "actionType": "AUTH_REQUIRED_CHOICE",
+                    "cardType": "AUTH_CHOICE",
+                    "cardPayload": {
+                        "baseUrl": base_url,
+                        "loginUrl": auth_wall.get("loginUrl") or base_url,
+                        "signupCandidates": auth_wall.get("signupCandidates") or [],
+                        "appOverview": notes.get("appOverview", ""),
+                    },
+                    "updatedState": updated_state,
+                    "triggerRun": None,
+                }
+            recon = analyze_project_and_ask_questions(
+                base_url=base_url,
+                crawl_data=crawl_data,
+                code_summary=code_summary,
+                docs_context=docs_context,
+                model=model,
+            )
+            questions = recon["clarificationQuestions"]
+            updated_state["clarificationQuestions"] = questions
+            pages_cnt = len(notes.get("pagesVisited") or [])
+            forms_cnt = len(notes.get("formsFound") or [])
+            return {
+                "assistantMessage": (
+                    f"Mình đã truy cập `{base_url}`, chạy thử 1 luồng khám phá (**{pages_cnt} trang, {forms_cnt} biểu mẫu**) "
+                    "và lưu tổng quan + ảnh trang đầu tiên vào **Exploration**. "
+                    "Mình **chưa sinh Test Case vội** — bạn bổ sung giúp các thông tin dưới đây để bộ kiểm thử sâu và sát nghiệp vụ nhất nhé:"
+                ),
+                "actionType": "SETUP_AND_RECON",
+                "cardType": "CLARIFICATION",
+                "cardPayload": {
+                    "appOverview": notes.get("appOverview", ""),
+                    "detectedRoles": notes.get("detectedRoles", ["guest"]),
+                    "questions": questions,
+                    "codeSummary": code_summary,
+                },
+                "updatedState": updated_state,
+                "triggerRun": None,
+            }
+
         qa_answers = (card_action or {}).get("answers") or project_state.get("clarificationQa") or []
         prompt_scope = re.sub(r"^/(plan|explore)\s*", "", str((card_action or {}).get("promptScope") or message or "").strip(), flags=re.IGNORECASE).strip()
         if prompt_scope.lower() in ("xác nhận & khám phá ngay", "khám phá & lập kế hoạch", "confirm") or prompt_scope.lower().startswith("xác nhận"):
@@ -398,8 +636,9 @@ def handle_project_agent_chat(payload: dict[str, Any], model: NvidiaModel | None
             prompt_scope=prompt_scope,
             model=model,
             previous_groups=baseline_cases,
+            knowledge_items=knowledge_items,
+            case_registry=project_state.get("caseRegistry"),
         )
-        updated_state["explorationNotes"] = notes
         updated_state["clarificationQa"] = qa_answers
         updated_state["normalizedSpec"] = spec
         updated_state["proposedPlan"] = groups
@@ -418,6 +657,7 @@ def handle_project_agent_chat(payload: dict[str, Any], model: NvidiaModel | None
             "cardType": "PLAN_DIFF",
             "cardPayload": {
                 "diff": diff,
+                "gateReport": diff.get("gateReport"),
                 "useCases": groups,
                 "normalizedSpec": spec,
                 "enableLoadProbe": bool((card_action or {}).get("enableLoadProbe", False)),
@@ -469,6 +709,8 @@ def handle_project_agent_chat(payload: dict[str, Any], model: NvidiaModel | None
             prompt_scope=prompt_scope,
             model=model,
             previous_groups=project_state.get("committedCases") or project_state.get("proposedPlan"),
+            knowledge_items=knowledge_items,
+            case_registry=project_state.get("caseRegistry"),
         )
         updated_state["explorationNotes"] = notes
         updated_state["clarificationQa"] = qa_answers
@@ -487,6 +729,7 @@ def handle_project_agent_chat(payload: dict[str, Any], model: NvidiaModel | None
             "cardType": "PLAN_DIFF",
             "cardPayload": {
                 "diff": diff,
+                "gateReport": diff.get("gateReport"),
                 "useCases": groups,
                 "normalizedSpec": spec,
                 "enableLoadProbe": bool((card_action or {}).get("enableLoadProbe", False)),
@@ -508,6 +751,7 @@ def handle_project_agent_chat(payload: dict[str, Any], model: NvidiaModel | None
             user_feedback=message,
             auth_roles=auth_roles,
             model=model,
+            knowledge_items=knowledge_items,
         )
         updated_state["proposedPlan"] = new_groups
         updated_state["onboardingStatus"] = "PLAN_PROPOSED"
@@ -517,6 +761,7 @@ def handle_project_agent_chat(payload: dict[str, Any], model: NvidiaModel | None
             "cardType": "PLAN_DIFF",
             "cardPayload": {
                 "diff": diff,
+                "gateReport": diff.get("gateReport"),
                 "useCases": new_groups,
                 "normalizedSpec": project_state.get("normalizedSpec") or {},
                 "enableLoadProbe": False,
@@ -589,10 +834,12 @@ def handle_project_agent_chat(payload: dict[str, Any], model: NvidiaModel | None
                         *(recent_messages[-4:] if recent_messages else []),
                         {
                             "role": "user",
-                            "content": f"Câu hỏi: {message or 'Phân tích lỗi phiên chạy gần nhất'}\nClusters: {clusters[:6]}\nFailed cases: {failed_cases[:8]}",
+                            "content": f"Câu hỏi: {message or 'Phân tích lỗi phiên chạy gần nhất'}\n{wrap_untrusted_observation(f'Clusters: {clusters[:6]}\nFailed cases: {failed_cases[:8]}', 'run failure evidence')}",
                         },
                     ],
                     temperature=0.3,
+                    tier="fast",
+                    redactor=redactor,
                 )
             except Exception as exc:
                 logger.warning("Triage chat LLM fallback: %s", exc)
@@ -642,10 +889,15 @@ def handle_project_agent_chat(payload: dict[str, Any], model: NvidiaModel | None
                 f"Detected Roles: {notes.get('detectedRoles', [])}\n"
                 f"CommittedCases: {committed_cnt}, PendingProposalCases: {proposed_cnt}, SampleCases: {sample_cases}, LatestRun: {bool(latest_run)}"
             )
+            mem_sel = select_relevant_memory(knowledge_items, [base_url] if base_url else None, message)
+            mem_ctx = wrap_untrusted_observation(mem_sel["brief"], "product memory") if mem_sel["brief"] else None
             reply = model.generate_chat(
-                system_prompt + "\n\nNgữ cảnh Project:\n" + ctx_blob,
+                system_prompt + "\n\nNgữ cảnh Project:\n" + wrap_untrusted_observation(ctx_blob, "project context"),
                 [*(recent_messages[-6:] if recent_messages else []), {"role": "user", "content": message or "Xin chào"}],
                 temperature=0.35,
+                tier="fast",
+                context_block=mem_ctx,
+                redactor=redactor,
             )
             return {
                 "assistantMessage": reply,
