@@ -37,6 +37,7 @@ export const statusLabels = {
   RUNNING_LOAD_PROBE: 'Đang đo điểm nghẽn',
   COMPLETED: 'Hoàn thành',
   STOPPED: 'Đã dừng',
+  SKIPPED: 'Bỏ qua',
   FAILED: 'Thất bại',
   IDLE: 'Sẵn sàng',
 }

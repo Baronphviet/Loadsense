@@ -144,6 +144,15 @@ class BrowserAgentRunRequest(Contract):
     concurrency: int = Field(default=3, ge=1, le=4)
 
 
+class FunctionalBrowserRunRequest(Contract):
+    targetUrl: str = Field(min_length=1, max_length=2048)
+    promptScope: str = Field(default="", max_length=4000)
+    maxCases: int = Field(default=24, ge=1, le=60)
+    allowedHosts: list[str] = Field(min_length=1, max_length=32)
+    plannedCases: list[dict[str, Any]] = Field(min_length=1, max_length=30)
+    concurrency: int = Field(default=3, ge=1, le=4)
+
+
 class DocChatMessage(Contract):
     role: Literal["user", "assistant"]
     content: str = Field(min_length=1, max_length=2000)

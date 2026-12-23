@@ -367,13 +367,16 @@ public class TestProjectService {
         msg.role = "assistant";
         msg.actionType = "PLAN_APPLIED";
         msg.content = req.runImmediately()
-            ? String.format("Đã lưu **%d Test Cases** vào tab **Test Cases** và đang khởi chạy phiên kiểm thử trên trình duyệt.", appliedCount)
+            ? String.format("Đã lưu **%d Test Cases** vào tab **Test Cases** và đang khởi chạy phiên kiểm thử chức năng trên trình duyệt.", appliedCount)
             : String.format("Đã lưu **%d Test Cases** vào tab **Test Cases**. Bạn có thể chạy bất kỳ lúc nào bằng nút **Chạy Suite** hoặc gõ `/run`.", appliedCount);
         messages.save(msg);
 
         TestSuiteView startedRun = null;
         if (req.runImmediately()) {
-            startedRun = startProjectRun(owner, projectId, new StartProjectRunRequest(null, null, req.enableLoadProbe(), req.resolvedLoadProbeLevel()));
+            startedRun = suiteService.startFunctionalSuite(owner, new StartAutonomousSuiteRequest(
+                p.baseUrl, p.name, null, true, 60, req.enableLoadProbe(), req.resolvedLoadProbeLevel(),
+                p.id, selectedGroups, null, null
+            ));
         }
         return new ApplyPlanResponseDto(detail(owned(owner, projectId), owner), startedRun);
     }
@@ -440,14 +443,12 @@ public class TestProjectService {
     public TestSuiteView startProjectRun(UUID owner, UUID projectId, StartProjectRunRequest req) {
         TestProject p = owned(owner, projectId);
         List<Map<String, Object>> baseCases = decodeList(p.committedCasesJson);
-        if (baseCases.isEmpty()) {
-            baseCases = decodeList(p.proposedPlanJson);
-            if (!baseCases.isEmpty()) {
-                p.committedCasesJson = p.proposedPlanJson;
-                p.proposedPlanJson = "[]";
-            }
-        }
+        boolean useProposedPlan = baseCases.isEmpty();
+        if (useProposedPlan) baseCases = decodeList(p.proposedPlanJson);
         List<Map<String, Object>> plan = filterPlanByIds(baseCases, req.caseIds());
+        if (req.caseIds() != null && !req.caseIds().isEmpty() && plan.isEmpty()) {
+            throw ApiException.invalid("Các Test Case đã chọn không còn tồn tại. Hãy tải lại danh sách và chọn lại.");
+        }
         List<AuthRoleInput> authProfiles = vault.decryptAuthRoles(p.authProfilesEnc);
         Map<String, Object> normSpec = decodeMap(p.normalizedSpecJson);
 
@@ -464,6 +465,10 @@ public class TestProjectService {
             authProfiles,
             normSpec
         );
+        if (useProposedPlan && !baseCases.isEmpty()) {
+            p.committedCasesJson = p.proposedPlanJson;
+            p.proposedPlanJson = "[]";
+        }
         p.onboardingStatus = "READY";
         p.updatedAt = Instant.now();
         projects.save(p);

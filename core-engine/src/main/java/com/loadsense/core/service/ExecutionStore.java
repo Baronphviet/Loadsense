@@ -46,6 +46,10 @@ public class ExecutionStore {
         return finish(id, m, breakdown, anomalyWarning, status, failure, null);
     }
     @Transactional public ExecutionEvent finish(UUID id, TestMetric m, Map<String,Long> breakdown, String anomalyWarning, ExecutionStatus status, String failure, String stopReason) {
+        return finish(id, m, breakdown, anomalyWarning, status, failure, stopReason, false);
+    }
+    @Transactional public ExecutionEvent finish(UUID id, TestMetric m, Map<String,Long> breakdown, String anomalyWarning,
+        ExecutionStatus status, String failure, String stopReason, boolean aiPending) {
         var e=executions.findById(id).orElseThrow();
         e.status=status; e.endTime=Instant.now(); e.failureReason=failure; apply(e,m);
         e.errorBreakdown=encodeBreakdown(breakdown);
@@ -54,6 +58,7 @@ public class ExecutionStore {
         e.throughput=m.totalRequests/Math.max(0.001,m.elapsedSeconds);
         executions.save(e); metrics.save(m);
         var report=new TestReport(); report.executionId=id;
+        if(aiPending) report.aiStatus="PENDING";
         report.assessment=status==ExecutionStatus.FAILED ? "ENGINE_FAILED" : m.totalRequests==0 ? "NO_SAMPLES" : m.errorRate>=5 ? "HIGH_ERROR_RATE" : m.p95LatencyMs>=1000 ? "HIGH_LATENCY" : "WITHIN_DEFAULT_THRESHOLDS";
         report.summary=String.format(Locale.ROOT,"%s · %d requests · %.2f%% errors · p95 %.0f ms · p99 %.0f ms. Đánh giá theo ngưỡng cố định (error ≥ 5%%, p95 ≥ 1000 ms); không phải chẩn đoán AI.", status,m.totalRequests,m.errorRate,m.p95LatencyMs,m.p99LatencyMs);
         reports.save(report); return new ExecutionEvent(view(e),MetricView.of(m));
@@ -108,8 +113,11 @@ public class ExecutionStore {
         var execution=owned(id,owner);
         return AiAnalysisInput.build(snapshot(execution), view(execution), metrics(id,owner));
     }
-    @Transactional public void markAiPending(UUID id) {
-        reports.findByExecutionId(id).ifPresent(r -> { r.aiStatus="PENDING"; reports.save(r); });
+    @Transactional public void markAiDeferred(UUID id) {
+        reports.findByExecutionId(id).filter(r -> "PENDING".equals(r.aiStatus)).ifPresent(r -> {
+            r.aiStatus="DEFERRED";
+            reports.save(r);
+        });
     }
     @Transactional public void markAiFailed(UUID id) {
         reports.findByExecutionId(id).ifPresent(r -> { r.aiStatus="FAILED"; reports.save(r); });

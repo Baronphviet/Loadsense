@@ -8,6 +8,8 @@ from jsonschema import validators, exceptions as schema_errors
 from pydantic import ValidationError
 from .model import NvidiaModel
 from .browser_agent import stream_autonomous_browser_run
+from .functional_browser_agent import stream_functional_browser_run
+from .playwright_bridge import browser_ndjson
 from .doc_chatbot import DocKnowledgeBase
 from .github_context import fetch_github_code_summary
 from .project_agent import _crawl_target, handle_project_agent_chat
@@ -21,7 +23,7 @@ from .schemas import (
     ParsePromptRequest, ParsePromptResponse, GenerateMockDataRequest,
     GenerateMockDataResponse, AnalyzeLogRequest, AnalyzeLogResponse,
     ValidateMockDataRequest, ExplainSuiteCaseRequest, ExplainSuiteCaseResponse,
-    BrowserAgentRunRequest, DocChatRequest, ProjectAnalyzeRequest,
+    BrowserAgentRunRequest, FunctionalBrowserRunRequest, DocChatRequest, ProjectAnalyzeRequest,
     ProjectGeneratePlanRequest, ProjectRefinePlanRequest, ProjectAgentChatRequest,
     SummarizeRunReportRequest,
 )
@@ -410,10 +412,18 @@ def explain_suite_case(request: ExplainSuiteCaseRequest):
     return result
 
 
+class BrowserStreamingResponse(StreamingResponse):
+    async def __call__(self, scope, receive, send):
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            await self.body_iterator.aclose()
+
+
 @app.post("/browser-agent/run-stream")
-def browser_agent_run_stream(request: BrowserAgentRunRequest):
-    def generate():
-        for event in stream_autonomous_browser_run(
+def browser_agent_run_stream(request: BrowserAgentRunRequest, connection: Request):
+    def events(cancellation):
+        return stream_autonomous_browser_run(
             target_url=request.targetUrl,
             prompt_scope=request.promptScope,
             max_cases=request.maxCases,
@@ -423,10 +433,22 @@ def browser_agent_run_stream(request: BrowserAgentRunRequest):
             auth_profiles=request.authProfiles or None,
             normalized_spec=request.normalizedSpec,
             concurrency=request.concurrency,
-        ):
-            yield json.dumps(event, ensure_ascii=False) + "\n"
+            cancellation=cancellation,
+        )
 
-    return StreamingResponse(generate(), media_type="application/x-ndjson")
+    return BrowserStreamingResponse(browser_ndjson(events, connection.is_disconnected), media_type="application/x-ndjson")
+
+
+@app.post("/browser-agent/run-functional-stream")
+def functional_browser_run_stream(request: FunctionalBrowserRunRequest, connection: Request):
+    def events(cancellation):
+        return stream_functional_browser_run(
+            target_url=request.targetUrl, planned_cases=request.plannedCases,
+            allowed_hosts=request.allowedHosts, prompt_scope=request.promptScope,
+            max_cases=request.maxCases, concurrency=request.concurrency, cancellation=cancellation,
+        )
+
+    return BrowserStreamingResponse(browser_ndjson(events, connection.is_disconnected), media_type="application/x-ndjson")
 
 
 @app.post("/browser-agent/run")

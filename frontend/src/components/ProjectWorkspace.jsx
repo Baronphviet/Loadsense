@@ -286,7 +286,7 @@ export default function ProjectWorkspace({
         setInitialSuite(res.startedRun)
         setRunSubTab('replay')
         onTabChange?.('runs')
-        setNotice('Đã lưu Test Cases và khởi chạy phiên kiểm thử!')
+        setNotice('Đã lưu Test Cases và khởi chạy phiên kiểm thử chức năng.')
       } else {
         onTabChange?.('cases')
         setNotice('Đã áp dụng kế hoạch vào tab Test Cases.')
@@ -811,7 +811,7 @@ export default function ProjectWorkspace({
                 <div className="card-head">
                   <div>
                     <h3>Đề xuất Kế hoạch Test Case (Chờ phê duyệt)</h3>
-                    <p>Bỏ tick các case không muốn đưa vào bộ Test Cases, chỉnh sửa chi tiết hoặc yêu cầu Agent tinh chỉnh bằng chat bên trái.</p>
+                    <p>Chọn các case cần lưu. Chạy chức năng hỗ trợ điều hướng và kiểm tra chỉ đọc với vai trò khách.</p>
                   </div>
                   <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
                     {proposedGroups.length > 0 && (
@@ -833,7 +833,7 @@ export default function ProjectWorkspace({
                           onClick={() => void handleApplyPlan({ runImmediately: true, enableLoadProbe: planEnableProbe, loadProbeLevel: planProbeLevel })}
                         >
                           <PlayIcon size={13} />
-                          Áp dụng &amp; Chạy ({checkedPlanIds.size})
+                          Áp dụng &amp; Chạy chức năng ({checkedPlanIds.size})
                         </button>
                       </>
                     )}
@@ -1228,7 +1228,12 @@ export default function ProjectWorkspace({
 
                   {runSubTab === 'bottleneck' && (
                     <div className="surface-card">
-                      <BottleneckPanel report={activeSuite.bottleneckReport} liveStages={stream.bottleneckStages} isProbing={activeSuite.runStatus === 'RUNNING_LOAD_PROBE'} theme={theme} />
+                      <BottleneckPanel
+                        report={activeSuite.bottleneckReport}
+                        liveSamples={stream.liveBottleneckSamples}
+                        running={activeSuite.runStatus === 'RUNNING_LOAD_PROBE'}
+                        theme={theme}
+                      />
                     </div>
                   )}
 

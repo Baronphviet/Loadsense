@@ -17,6 +17,8 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.messaging.simp.SimpMessagingTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.yaml.snakeyaml.DumperOptions;
 import org.yaml.snakeyaml.Yaml;
 
@@ -25,6 +27,7 @@ import java.time.Instant;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Consumer;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -90,7 +93,7 @@ public class TestSuiteService {
     private final ProjectAgentMessageRepository agentMessages;
     private final ExecutorService autonomousExecutor = new ThreadPoolExecutor(
         2, 4, 60L, TimeUnit.SECONDS, new LinkedBlockingQueue<>(16));
-    private final Map<UUID, AtomicBoolean> activeAutonomousRuns = new ConcurrentHashMap<>();
+    private final Map<UUID, CompletableFuture<Void>> activeAutonomousRuns = new ConcurrentHashMap<>();
 
     public TestSuiteService(TestSuiteRepository suites, TargetPolicy policy, TargetHttpClient http,
                             AiClient ai, ObjectMapper json, BottleneckProbeService bottleneckProbe,
@@ -114,7 +117,7 @@ public class TestSuiteService {
 
     @PreDestroy
     public void shutdownAutonomousExecutor() {
-        activeAutonomousRuns.values().forEach(flag -> flag.set(true));
+        activeAutonomousRuns.values().forEach(signal -> signal.complete(null));
         autonomousExecutor.shutdownNow();
     }
 
@@ -128,6 +131,14 @@ public class TestSuiteService {
 
     /** Khởi chạy phiên Tự kiểm thử Trình duyệt Thật (Playwright Chromium Pool) + Đo thông lượng & Điểm nghẽn (tùy chọn). */
     public TestSuiteView startAutonomousSuite(UUID owner, StartAutonomousSuiteRequest req) {
+        return startBrowserSuite(owner, req, false);
+    }
+
+    public TestSuiteView startFunctionalSuite(UUID owner, StartAutonomousSuiteRequest req) {
+        return startBrowserSuite(owner, req, true);
+    }
+
+    private TestSuiteView startBrowserSuite(UUID owner, StartAutonomousSuiteRequest req, boolean functional) {
         URI startUri = policy.validateEndpointForProbe(req.targetUrl(), "GET", Map.of(), null, owner, true);
         String host = startUri.getHost().toLowerCase(Locale.ROOT);
         int plannedCount = 0;
@@ -157,45 +168,77 @@ public class TestSuiteService {
         entity.updatedAt = Instant.now();
         TestSuite saved = suites.save(entity);
 
-        AtomicBoolean cancelled = new AtomicBoolean(false);
-        activeAutonomousRuns.put(saved.id, cancelled);
-        autonomousExecutor.submit(() -> executeAutonomousLifecycle(
-            owner, saved.id, startUri.toString(), promptScope, maxCases,
-            req.enableLoadProbe(), probeLevel, req.plannedCases(),
-            req.authProfiles(), req.normalizedSpec(), cancelled
-        ));
+        Runnable launch = () -> {
+            var cancelled = new CompletableFuture<Void>();
+            synchronized (activeAutonomousRuns) {
+                activeAutonomousRuns.put(saved.id, cancelled);
+            }
+            autonomousExecutor.submit(() -> executeBrowserLifecycle(
+                owner, saved.id, startUri.toString(), promptScope, maxCases,
+                req.enableLoadProbe(), probeLevel, req.plannedCases(),
+                req.authProfiles(), req.normalizedSpec(), cancelled, functional
+            ));
+        };
+        if (functional && TransactionSynchronizationManager.isActualTransactionActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    try {
+                        launch.run();
+                    } catch (RejectedExecutionException ex) {
+                        activeAutonomousRuns.remove(saved.id);
+                        suites.markFunctionalStartFailed(saved.id, Instant.now());
+                        log.warn("Could not enqueue committed functional suite {}", saved.id, ex);
+                    }
+                }
+            });
+        } else {
+            launch.run();
+        }
         return view(saved);
     }
 
     public TestSuiteView stopAutonomousSuite(UUID owner, UUID suiteId) {
-        TestSuite entity = owned(owner, suiteId);
-        AtomicBoolean flag = activeAutonomousRuns.get(suiteId);
-        if (flag != null) flag.set(true);
+        CompletableFuture<Void> cancelled;
+        synchronized (activeAutonomousRuns) {
+            cancelled = activeAutonomousRuns.get(suiteId);
+            if (cancelled == null) return markStopped(owned(owner, suiteId));
+        }
+        synchronized (cancelled) {
+            TestSuite entity = owned(owner, suiteId);
+            cancelled.complete(null);
+            return markStopped(entity);
+        }
+    }
+
+    private TestSuiteView markStopped(TestSuite entity) {
         if (entity.runStatus != null && entity.runStatus.startsWith("RUNNING")) {
             entity.runStatus = "STOPPED";
             entity.updatedAt = Instant.now();
             entity = suites.save(entity);
-            publishSuiteEvent(owner, suiteId, new SuiteLiveEventDto(
-                suiteId, "RUN_STOPPED", "STOPPED", null, "Người dùng đã dừng phiên kiểm thử.",
+            publishSuiteEvent(entity.userId, entity.id, new SuiteLiveEventDto(
+                entity.id, "RUN_STOPPED", "STOPPED", null, "Phiên kiểm thử đã dừng.",
                 entity.targetUrl, null, null, null, null, null, view(entity)
             ));
         }
         return view(entity);
     }
 
-    private void executeAutonomousLifecycle(
+    private void executeBrowserLifecycle(
         UUID owner, UUID suiteId, String targetUrl, String promptScope,
         int maxCases, boolean enableLoadProbe, String probeLevel,
         List<Map<String, Object>> plannedCases, List<AuthRoleInput> authProfiles,
-        Map<String, Object> normalizedSpec, AtomicBoolean cancelled
+        Map<String, Object> normalizedSpec, CompletableFuture<Void> cancelled, boolean functional
     ) {
         List<SuiteUseCaseGroup> currentGroups = new ArrayList<>();
         List<FindingDto> findings = new ArrayList<>();
         List<BottleneckProbeService.ProbeEndpoint> capturedEndpoints = new ArrayList<>();
-        String terminalStatus = "COMPLETED";
-
+        AtomicBoolean receivedRunSummary = new AtomicBoolean(false);
         try {
-            List<String> allowedHosts = new ArrayList<>(policy.allowedHosts(owner));
+            if (cancelled.isDone() || !"RUNNING_BROWSER".equals(owned(owner, suiteId).runStatus)) return;
+            List<String> allowedHosts = functional
+                ? List.of(URI.create(targetUrl).getHost())
+                : new ArrayList<>(policy.allowedHosts(owner));
             Map<String, Object> agentBody = new LinkedHashMap<>();
             agentBody.put("targetUrl", targetUrl);
             agentBody.put("promptScope", promptScope);
@@ -205,14 +248,15 @@ public class TestSuiteService {
             if (plannedCases != null && !plannedCases.isEmpty()) {
                 agentBody.put("plannedCases", plannedCases);
             }
-            if (authProfiles != null && !authProfiles.isEmpty()) {
+            if (!functional && authProfiles != null && !authProfiles.isEmpty()) {
                 agentBody.put("authProfiles", authProfiles);
             }
-            if (normalizedSpec != null && !normalizedSpec.isEmpty()) {
+            if (!functional && normalizedSpec != null && !normalizedSpec.isEmpty()) {
                 agentBody.put("normalizedSpec", normalizedSpec);
             }
 
-            ai.streamNdjson("/browser-agent/run-stream", agentBody, event -> {
+            String streamPath = functional ? "/browser-agent/run-functional-stream" : "/browser-agent/run-stream";
+            Consumer<JsonNode> onEvent = event -> {
                 String type = event.path("type").asText("");
                 switch (type) {
                     case "PLAN_CREATED" -> {
@@ -312,6 +356,7 @@ public class TestSuiteService {
                         s.lastRunAt = Instant.now();
                         s.updatedAt = s.lastRunAt;
                         suites.save(s);
+                        receivedRunSummary.set(true);
                     }
                     case "AI_REPORT_READY" -> {
                         Map<String, Object> aiReport = json.convertValue(
@@ -333,26 +378,36 @@ public class TestSuiteService {
                         // ignore unknown event
                     }
                 }
-            }, cancelled::get);
+            };
+            ai.streamNdjson(streamPath, agentBody, event -> {
+                synchronized (cancelled) {
+                    if (!cancelled.isDone()) onEvent.accept(event);
+                }
+            }, cancelled);
 
-            if (cancelled.get()) {
-                terminalStatus = "STOPPED";
-            } else if (enableLoadProbe) {
+            if (cancelled.isDone()) return;
+            if (!receivedRunSummary.get()) {
+                throw new IllegalStateException("Luồng Browser Agent kết thúc trước khi nhận RUN_SUMMARY.");
+            }
+            if (enableLoadProbe && (!functional || !capturedEndpoints.isEmpty())) {
                 if (capturedEndpoints.isEmpty()) {
                     capturedEndpoints.add(new BottleneckProbeService.ProbeEndpoint("GET", targetUrl, 40.0));
                 }
-                TestSuite sProbe = owned(owner, suiteId);
-                sProbe.runStatus = "RUNNING_LOAD_PROBE";
-                sProbe.updatedAt = Instant.now();
-                suites.save(sProbe);
-                publishSuiteEvent(owner, suiteId, new SuiteLiveEventDto(
-                    suiteId, "BOTTLENECK_STARTED", "RUNNING_LOAD_PROBE", null,
-                    "Đang chạy đo thông lượng & định vị điểm nghẽn trên " + capturedEndpoints.size() + " endpoint...",
-                    targetUrl, null, null, null, null, null, view(sProbe)
-                ));
+                synchronized (cancelled) {
+                    if (cancelled.isDone()) return;
+                    TestSuite sProbe = owned(owner, suiteId);
+                    sProbe.runStatus = "RUNNING_LOAD_PROBE";
+                    sProbe.updatedAt = Instant.now();
+                    suites.save(sProbe);
+                    publishSuiteEvent(owner, suiteId, new SuiteLiveEventDto(
+                        suiteId, "BOTTLENECK_STARTED", "RUNNING_LOAD_PROBE", null,
+                        "Đang chạy đo thông lượng & định vị điểm nghẽn trên " + capturedEndpoints.size() + " endpoint...",
+                        targetUrl, null, null, null, null, null, view(sProbe)
+                    ));
+                }
 
                 BottleneckReportDto report = bottleneckProbe.runProbe(
-                    owner, capturedEndpoints, probeLevel, cancelled::get,
+                    owner, capturedEndpoints, probeLevel, cancelled::isDone,
                     sample -> publishSuiteEvent(owner, suiteId, new SuiteLiveEventDto(
                         suiteId, "BOTTLENECK_STAGE", "RUNNING_LOAD_PROBE", null,
                         "Bậc " + sample.stageIndex() + " · " + sample.targetRps() + " req/s",
@@ -360,8 +415,8 @@ public class TestSuiteService {
                     ))
                 );
 
-                TestSuite sDone = owned(owner, suiteId);
-                sDone.bottleneckJson = writeJsonSafe(report);
+                if (cancelled.isDone()) return;
+                String updatedReportJson = null;
                 if (ai.configured()) {
                     try {
                         Map<String, Object> sumReq = new LinkedHashMap<>();
@@ -373,43 +428,64 @@ public class TestSuiteService {
                             sumReq.put("normalizedSpec", normalizedSpec);
                         }
                         JsonNode updatedReport = ai.call("/agent/runs/summarize-report", sumReq);
-                        sDone.aiReportJson = writeJsonSafe(updatedReport);
+                        updatedReportJson = writeJsonSafe(updatedReport);
                     } catch (Exception ex) {
                         log.warn("Could not refresh AI report with bottleneck data: {}", ex.getMessage());
                     }
                 }
-                sDone.updatedAt = Instant.now();
-                suites.save(sDone);
-                terminalStatus = cancelled.get() ? "STOPPED" : "COMPLETED";
+                synchronized (cancelled) {
+                    if (cancelled.isDone()) return;
+                    TestSuite sDone = owned(owner, suiteId);
+                    sDone.bottleneckJson = writeJsonSafe(report);
+                    if (updatedReportJson != null) sDone.aiReportJson = updatedReportJson;
+                    sDone.updatedAt = Instant.now();
+                    suites.save(sDone);
+                }
             }
 
-            TestSuite finalEntity = owned(owner, suiteId);
-            finalEntity.runStatus = terminalStatus;
-            finalEntity.lastRunAt = Instant.now();
-            finalEntity.updatedAt = finalEntity.lastRunAt;
-            finalEntity = suites.save(finalEntity);
-            appendProjectRunTriageMessage(finalEntity, currentGroups);
-            publishSuiteEvent(owner, suiteId, new SuiteLiveEventDto(
-                suiteId, "RUN_COMPLETED", terminalStatus, null,
-                "Hoàn tất phiên kiểm thử tự hành", targetUrl,
-                null, null, null, null, null, view(finalEntity)
-            ));
-        } catch (Exception ex) {
-            try {
-                TestSuite failed = owned(owner, suiteId);
-                failed.runStatus = cancelled.get() ? "STOPPED" : "FAILED";
-                failed.updatedAt = Instant.now();
-                failed = suites.save(failed);
+            synchronized (cancelled) {
+                if (cancelled.isDone()) return;
+                TestSuite finalEntity = owned(owner, suiteId);
+                finalEntity.runStatus = "COMPLETED";
+                finalEntity.lastRunAt = Instant.now();
+                finalEntity.updatedAt = finalEntity.lastRunAt;
+                finalEntity = suites.save(finalEntity);
+                appendProjectRunTriageMessage(finalEntity, currentGroups);
                 publishSuiteEvent(owner, suiteId, new SuiteLiveEventDto(
-                    suiteId, "RUN_FAILED", failed.runStatus, null,
-                    ex.getMessage() == null ? "Phiên kiểm thử gặp lỗi" : ex.getMessage(),
-                    targetUrl, null, null, null, null, null, view(failed)
+                    suiteId, "RUN_COMPLETED", "COMPLETED", null,
+                    "Hoàn tất phiên kiểm thử tự hành", targetUrl,
+                    null, null, null, null, null, view(finalEntity)
                 ));
-            } catch (Exception ignored) {
-                // ignore if deleted
+            }
+        } catch (Exception ex) {
+            synchronized (cancelled) {
+                if (cancelled.isDone()) return;
+                try {
+                    TestSuite failed = owned(owner, suiteId);
+                    failed.runStatus = "FAILED";
+                    failed.updatedAt = Instant.now();
+                    failed = suites.save(failed);
+                    publishSuiteEvent(owner, suiteId, new SuiteLiveEventDto(
+                        suiteId, "RUN_FAILED", "FAILED", null,
+                        ex.getMessage() == null ? "Phiên kiểm thử gặp lỗi" : ex.getMessage(),
+                        targetUrl, null, null, null, null, null, view(failed)
+                    ));
+                } catch (Exception ignored) {
+                    // ignore if deleted
+                }
             }
         } finally {
-            activeAutonomousRuns.remove(suiteId);
+            try {
+                if (cancelled.isDone()) {
+                    synchronized (cancelled) {
+                        suites.findByIdAndUserId(suiteId, owner).ifPresent(this::markStopped);
+                    }
+                }
+            } catch (RuntimeException ex) {
+                log.warn("Could not persist stop for browser suite {}", suiteId, ex);
+            } finally {
+                activeAutonomousRuns.remove(suiteId, cancelled);
+            }
         }
     }
 

@@ -2,20 +2,16 @@
 from __future__ import annotations
 
 import json
-import os
 import re
-import subprocess
 import unicodedata
 from datetime import datetime, timezone
-from pathlib import Path
 from typing import Any, Iterator
 from urllib.parse import urlparse
 
 from .model import NvidiaModel
+from .playwright_bridge import PlaywrightCancellation, run_playwright as _run_pw_command
 from .report_synthesizer import synthesize_ai_run_report
 from .vulnerability_auditor import VulnerabilityAndDefectAuditor
-
-PW_WORKER_PATH = Path(__file__).resolve().parent / "pw_worker.mjs"
 
 
 def _strip_accents(text: str) -> str:
@@ -28,42 +24,8 @@ def _tokens(text: str) -> set[str]:
     return set(re.findall(r"[a-z0-9_]{2,}", _strip_accents(text)))
 
 
-def _run_pw_command(cmd: dict[str, Any], timeout_s: int = 180) -> Iterator[dict[str, Any]]:
-    """Executes Chromium automation via Playwright Node bridge (supports host Chrome + Docker)."""
-    env = dict(os.environ)
-    if not env.get("CHROME_EXECUTABLE") and Path("/usr/bin/google-chrome").exists():
-        env["CHROME_EXECUTABLE"] = "/usr/bin/google-chrome"
-    proc = subprocess.Popen(
-        ["node", str(PW_WORKER_PATH)],
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        env=env,
-    )
-    try:
-        assert proc.stdin is not None and proc.stdout is not None
-        proc.stdin.write(json.dumps(cmd, ensure_ascii=False) + "\n")
-        proc.stdin.flush()
-        proc.stdin.close()
-        for raw_line in proc.stdout:
-            line = raw_line.strip()
-            if not line:
-                continue
-            try:
-                yield json.loads(line)
-            except json.JSONDecodeError:
-                continue
-    finally:
-        if proc.stdout:
-            proc.stdout.close()
-        if proc.stderr:
-            proc.stderr.close()
-        proc.wait(timeout=timeout_s)
-
-
-def _observe_page(url: str, allowed_hosts: list[str]) -> dict[str, Any]:
-    results = list(_run_pw_command({"action": "observe", "url": url, "allowedHosts": allowed_hosts}))
+def _observe_page(url: str, allowed_hosts: list[str], cancellation: PlaywrightCancellation | None = None) -> dict[str, Any]:
+    results = list(_run_pw_command({"action": "observe", "url": url, "allowedHosts": allowed_hosts}, cancellation=cancellation))
     if not results:
         return {"ok": False, "error": "Không nhận được phản hồi từ trình duyệt Chromium"}
     return results[-1]
@@ -504,6 +466,7 @@ def stream_autonomous_browser_run(
     auth_profiles: list[dict[str, Any]] | None = None,
     normalized_spec: dict[str, Any] | None = None,
     concurrency: int = 3,
+    cancellation: PlaywrightCancellation | None = None,
 ) -> Iterator[dict[str, Any]]:
     """Executes real Playwright exploration + pooled parallel execution, yielding NDJSON event dicts."""
     model = model or NvidiaModel()
@@ -512,7 +475,9 @@ def stream_autonomous_browser_run(
     hosts = list(dict.fromkeys([*(allowed_hosts or []), *([parsed.hostname] if parsed.hostname else [])]))
 
     auditor = VulnerabilityAndDefectAuditor()
-    observed = _observe_page(target_url, hosts)
+    observed = _observe_page(target_url, hosts, cancellation)
+    if cancellation is not None and cancellation.cancelled:
+        return
     if not observed.get("ok"):
         err_msg = observed.get("error", "Không thể kết nối tới website mục tiêu")
         yield {"type": "RUN_ERROR", "error": err_msg}
@@ -621,7 +586,7 @@ def stream_autonomous_browser_run(
         "authProfiles": auth_profiles or [],
         "allowedHosts": hosts,
         "concurrency": max(1, min(4, int(concurrency or 3))),
-    }):
+    }, cancellation=cancellation):
         ev_type = evt.get("event")
         cid = evt.get("caseId")
         if ev_type == "case_started" and cid in case_lookup:

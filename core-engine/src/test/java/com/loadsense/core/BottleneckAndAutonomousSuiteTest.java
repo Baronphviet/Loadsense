@@ -1,5 +1,6 @@
 package com.loadsense.core;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.loadsense.core.client.AiClient;
 import com.loadsense.core.client.TargetHttpClient;
@@ -16,6 +17,8 @@ import com.loadsense.core.service.TargetPolicy;
 import com.loadsense.core.service.TestSuiteService;
 import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.messaging.simp.SimpMessagingTemplate;
@@ -26,9 +29,17 @@ import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.CompletableFuture;
+import java.util.function.Consumer;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 
 @SpringBootTest
 @ActiveProfiles("test")
@@ -41,6 +52,54 @@ class BottleneckAndAutonomousSuiteTest {
     @Autowired UserAccountRepository users;
     @Autowired ObjectMapper json;
     @Autowired SimpMessagingTemplate realtime;
+
+    @ParameterizedTest
+    @CsvSource({"false, false, FAILED, 0", "false, true, FAILED, 0", "true, true, COMPLETED, 1"})
+    void requiresRunSummaryBeforeCompletingOrProbing(
+        boolean sendSummary, boolean enableLoadProbe, String expectedStatus, int probeCalls
+    ) throws Exception {
+        UserAccount user = new UserAccount();
+        user.username = "stream_" + UUID.randomUUID().toString().substring(0, 8);
+        user.passwordHash = "unused-test-hash";
+        UUID owner = users.save(user).id;
+
+        JsonNode plan = json.readTree("""
+            {"type":"PLAN_CREATED","useCases":[],"scopeSummary":{
+              "mode":"SCOPED","promptScope":"Test shop","strictBoundary":true,"requestedUseCases":[]
+            }}
+            """);
+        JsonNode summary = json.readTree("""
+            {"type":"RUN_SUMMARY","useCases":[],"findings":[],"capturedEndpoints":[],"scopeSummary":{
+              "mode":"SCOPED","promptScope":"Test shop","strictBoundary":true,"requestedUseCases":[]
+            }}
+            """);
+        AiClient agent = new AiClient("", "", json) {
+            @Override
+            public void streamNdjson(String path, Object body, Consumer<JsonNode> onLine, CompletableFuture<Void> cancelled) {
+                onLine.accept(plan);
+                if (sendSummary) onLine.accept(summary);
+            }
+        };
+        BottleneckProbeService probe = mock(BottleneckProbeService.class);
+        TestSuiteService service = new TestSuiteService(suites, policy, http, agent, json, probe, realtime);
+
+        try {
+            TestSuiteView current = service.startAutonomousSuite(owner, new StartAutonomousSuiteRequest(
+                "http://127.0.0.1/shop", "Auto Shop", "Test shop", true, 5, enableLoadProbe, "QUICK"
+            ));
+            UUID suiteId = current.id();
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            while (current.runStatus().startsWith("RUNNING") && System.nanoTime() < deadline) {
+                Thread.sleep(20);
+                current = service.get(owner, suiteId);
+            }
+
+            assertThat(current.runStatus()).isEqualTo(expectedStatus);
+            verify(probe, times(probeCalls)).runProbe(eq(owner), any(), eq("QUICK"), any(), any());
+        } finally {
+            service.shutdownAutonomousExecutor();
+        }
+    }
 
     @Test
     void identifiesBottleneckEndpointAndSafeThroughput() throws Exception {

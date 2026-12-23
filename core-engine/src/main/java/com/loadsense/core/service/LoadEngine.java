@@ -148,27 +148,43 @@ public class LoadEngine {
         } finally {
             run.workers.shutdownNow();
             try { run.workers.awaitTermination(5,TimeUnit.SECONDS); } catch(InterruptedException ex) { Thread.currentThread().interrupt(); }
+            boolean analyze=shouldAutoAnalyze && !closing && ai.configured();
+            ExecutionEvent completed;
             try {
-                publish(e.userId,store.finish(e.id,run.metrics.sample(e.id,elapsed(started),0),run.metrics.errorBreakdown(),anomalyWarning,terminal,failure,stopReason));
+                completed=store.finish(e.id,run.metrics.sample(e.id,elapsed(started),0),run.metrics.errorBreakdown(),
+                    anomalyWarning,terminal,failure,stopReason,analyze);
             } finally { active.remove(e.id); }
-            if(shouldAutoAnalyze && !closing && ai.available()) {
-                store.markAiPending(e.id);
+            try { publish(e.userId,completed); }
+            finally { if(analyze) submitAiAnalysis(e); }
+        }
+    }
+    private void submitAiAnalysis(TestExecution e) {
+        try {
+            aiExecutor.submit(() -> {
                 try {
-                    aiExecutor.submit(() -> {
-                        try {
-                            var input=store.aiAnalysisInput(e.id,e.userId);
-                            var result=ai.call("/analyze-log",input);
-                            store.saveAiAnalysis(e.id,e.userId,json.writeValueAsString(result));
-                        } catch(Exception ex) {
-                            store.markAiFailed(e.id);
-                        }
-                        try { publish(e.userId,new ExecutionEvent(store.get(e.id,e.userId),null)); }
-                        catch(Exception ignored) {}
-                    });
-                } catch(RejectedExecutionException ex) {
+                    if(ai.available()) {
+                        var input=store.aiAnalysisInput(e.id,e.userId);
+                        var result=ai.call("/analyze-log",input);
+                        store.saveAiAnalysis(e.id,e.userId,json.writeValueAsString(result));
+                    } else {
+                        store.markAiDeferred(e.id);
+                    }
+                } catch(Exception ex) {
                     store.markAiFailed(e.id);
+                } finally {
+                    publishReportUpdate(e);
                 }
-            }
+            });
+        } catch(RejectedExecutionException ex) {
+            store.markAiFailed(e.id);
+            publishReportUpdate(e);
+        }
+    }
+    private void publishReportUpdate(TestExecution e) {
+        try {
+            publish(e.userId,new ExecutionEvent(store.get(e.id,e.userId),null));
+        } catch(Exception ignored) {
+            // The report may have been deleted, or a subscriber may be unavailable.
         }
     }
     private boolean executeChain(ConfigRequest c,List<ScenarioStep> steps,String firstPayload,long deadline,Run run) {
