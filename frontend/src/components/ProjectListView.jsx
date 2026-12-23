@@ -59,7 +59,7 @@ export default function ProjectListView({
             type="search"
             value={search}
             onChange={e => setSearch(e.target.value)}
-            placeholder="Tìm dự án theo tên, URL, GitHub…"
+            placeholder="Tìm dự án…"
             aria-label="Tìm kiếm dự án"
             style={{ width: 250 }}
           />

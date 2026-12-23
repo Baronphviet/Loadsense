@@ -12,6 +12,7 @@ import {
 const READINESS_LABELS = {
   READY: 'Sẵn sàng phát hành',
   NEEDS_FIX: 'Cần xử lý lỗi trước',
+  INCOMPLETE: 'Chưa đủ kết luận',
   BLOCKED: 'Không đạt ngưỡng phát hành',
 }
 
@@ -171,6 +172,27 @@ export default function AiRunReportPanel({ suite, onCopyText }) {
           <p style={{ fontSize: 13.5, lineHeight: 1.6, color: 'var(--fg-primary)' }}>
             {report.executiveSummary}
           </p>
+
+          {(report.verdictCounts || report.flakyCases > 0 || report.inconclusiveCases > 0 || report.testErrorCases > 0) && (() => {
+            const vc = report.verdictCounts || {
+              PASSED: report.passedCases || 0,
+              APP_BUG: report.failedCases || 0,
+              BLOCKED: report.blockedCases || 0,
+              INCONCLUSIVE: report.inconclusiveCases || 0,
+              TEST_ERROR: report.testErrorCases || 0,
+              FLAKY: report.flakyCases || 0,
+            }
+            return (
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center', borderTop: '1px solid var(--border-hairline)', paddingTop: 8 }}>
+                <span className="status-pill passed">Đạt: {vc.PASSED ?? 0}</span>
+                <span className="status-pill failed">Lỗi ứng dụng: {vc.APP_BUG ?? 0}</span>
+                <span className="status-pill blocked">Bị chặn: {vc.BLOCKED ?? 0}</span>
+                <span className="status-pill inconclusive">Chưa đủ bằng chứng: {vc.INCONCLUSIVE ?? 0}</span>
+                <span className="status-pill test_error">Lỗi kịch bản: {vc.TEST_ERROR ?? 0}</span>
+                <span className="status-pill flaky">Chập chờn: {vc.FLAKY ?? 0}</span>
+              </div>
+            )
+          })()}
 
           {(suite?.regressionDiff?.hasBaseline || report?.regressionDiff?.hasBaseline) && (() => {
             const rd = suite?.regressionDiff?.hasBaseline ? suite.regressionDiff : report.regressionDiff

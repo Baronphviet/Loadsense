@@ -650,6 +650,7 @@ def _normalize_planned_groups(planned_groups: list[dict[str, Any]], target_url: 
                 "httpMethod": tc.get("httpMethod", "GET"),
                 "steps": steps,
                 "canaryToken": tc.get("canaryToken"),
+                "requirementCode": tc.get("requirementCode") or tc.get("reqCode"),
                 "depth": tc.get("depth", 1),
             })
             total += 1
@@ -681,6 +682,7 @@ def stream_autonomous_browser_run(
     allow_mutations: bool = False,
     record_traces: bool = False,
     trace_dir: str | None = None,
+    retry_flaky: bool = False,
 ) -> Iterator[dict[str, Any]]:
     """Executes real Playwright exploration + hybrid cached/self-healing execution, yielding NDJSON events."""
     env_type = str(environment_type or "STAGING").strip().upper()
@@ -811,13 +813,28 @@ def stream_autonomous_browser_run(
                 boot = bridge.call("bootstrap_roles", {"authProfiles": auth_profiles, "allowedHosts": hosts}, timeout_s=60.0)
                 failed_roles = {str(r).lower() for r in (boot.get("failedRoles") or [])}
 
-            def _exec_one_case(bc: dict[str, Any]) -> None:
+            def _is_eligible_for_flake_retry(attempt: dict[str, Any]) -> bool:
+                if not retry_flaky:
+                    return False
+                if attempt.get("ok") and not any(s.get("status") in ("FAILED", "BLOCKED") for s in (attempt.get("stepLogs") or [])):
+                    return False
+                if attempt.get("mutationBlocked") or attempt.get("authBootstrapFailed"):
+                    return False
+                if any(str(s.get("errorCode") or "").upper() in ("UNSUPPORTED_STEP_KIND", "MUTATION_BLOCKED_IN_PRODUCTION") for s in (attempt.get("stepLogs") or [])):
+                    return False
+                if int(attempt.get("status") or 0) >= 500:
+                    return False
+                for ex in (attempt.get("exchanges") or []):
+                    if int(ex.get("status") or 0) >= 500:
+                        return False
+                return True
+
+            def _execute_attempt(bc: dict[str, Any], attempt_num: int, emit_steps: bool) -> dict[str, Any]:
                 cid = bc["id"]
                 role = bc.get("role", "guest")
                 steps = bc.get("steps") or []
-                ctx_id = f"ctx-{cid}"
+                ctx_id = f"ctx-{cid}-a{attempt_num}"
                 budget = HealingBudget(max_per_step=2, max_per_case=5)
-                event_queue.put({"event": "case_started", "caseId": cid})
                 step_logs: list[dict[str, Any]] = []
                 interaction_defects: list[dict[str, Any]] = []
                 case_started = datetime.now(timezone.utc)
@@ -856,7 +873,8 @@ def stream_autonomous_browser_run(
                                 "currentUrl": last_url,
                             }
                             step_logs.append(skip_log)
-                            event_queue.put({"event": "step", "caseId": cid, "step": skip_log})
+                            if emit_steps:
+                                event_queue.put({"event": "step", "caseId": cid, "step": skip_log})
                             continue
 
                         # Fail-fast on quarantined invalid DSL step
@@ -876,7 +894,8 @@ def stream_autonomous_browser_run(
                                 "currentUrl": last_url,
                             }
                             step_logs.append(inv_log)
-                            event_queue.put({"event": "step", "caseId": cid, "step": inv_log})
+                            if emit_steps:
+                                event_queue.put({"event": "step", "caseId": cid, "step": inv_log})
                             continue
 
                         # Production Read-Only Guardrail
@@ -897,7 +916,8 @@ def stream_autonomous_browser_run(
                                 "currentUrl": last_url,
                             }
                             step_logs.append(blk_log)
-                            event_queue.put({"event": "step", "caseId": cid, "step": blk_log})
+                            if emit_steps:
+                                event_queue.put({"event": "step", "caseId": cid, "step": blk_log})
                             continue
 
                         elapsed_s = (datetime.now(timezone.utc) - case_started).total_seconds()
@@ -914,7 +934,8 @@ def stream_autonomous_browser_run(
                                 "currentUrl": last_url,
                             }
                             step_logs.append(timeout_log)
-                            event_queue.put({"event": "step", "caseId": cid, "step": timeout_log})
+                            if emit_steps:
+                                event_queue.put({"event": "step", "caseId": cid, "step": timeout_log})
                             break
 
                         if kind == "assert_semantic":
@@ -949,7 +970,8 @@ def stream_autonomous_browser_run(
                             if not ver["passed"]:
                                 case_ok = False
                             step_logs.append(sem_log)
-                            event_queue.put({"event": "step", "caseId": cid, "step": sem_log})
+                            if emit_steps:
+                                event_queue.put({"event": "step", "caseId": cid, "step": sem_log})
                             continue
 
                         # Hybrid cache lookup (0-token deterministic replay for cacheable interactive steps)
@@ -980,7 +1002,8 @@ def stream_autonomous_browser_run(
                                 "currentUrl": last_url,
                             }
                             step_logs.append(err_log)
-                            event_queue.put({"event": "step", "caseId": cid, "step": err_log})
+                            if emit_steps:
+                                event_queue.put({"event": "step", "caseId": cid, "step": err_log})
                             prior_failed = True
                             continue
 
@@ -1061,7 +1084,8 @@ def stream_autonomous_browser_run(
                                 prior_failed = True
                                 bridge.call("set_prior_failed", {"contextId": ctx_id, "value": True}, timeout_s=5.0)
                         step_logs.append(step_log)
-                        event_queue.put({"event": "step", "caseId": cid, "step": step_log})
+                        if emit_steps:
+                            event_queue.put({"event": "step", "caseId": cid, "step": step_log})
                 except PlaywrightBridgeError as exc:
                     case_ok = False
                     step_logs.append({
@@ -1084,25 +1108,44 @@ def stream_autonomous_browser_run(
                     except Exception:
                         flushed = {}
                     elapsed_ms = int((datetime.now(timezone.utc) - case_started).total_seconds() * 1000)
-                    done_result = {
-                        "ok": case_ok and flushed.get("ok", False),
-                        "status": int(flushed.get("mainStatus") or main_status or 200),
-                        "latencyMs": elapsed_ms,
-                        "finalUrl": flushed.get("finalUrl") or last_url,
-                        "screenshot": flushed.get("screenshot") or last_shot,
-                        "tracePath": flushed.get("tracePath") or "",
-                        "stepLogs": step_logs,
-                        "interactionDefects": interaction_defects,
-                        "dom": flushed.get("dom") or {},
-                        "exchanges": flushed.get("exchanges") or [],
-                        "consoleErrors": flushed.get("consoleErrors") or [],
-                        "pageErrors": flushed.get("pageErrors") or [],
-                        "failedRequests": flushed.get("failedRequests") or [],
-                        "requestCounts": flushed.get("requestCounts") or {},
-                        "authBootstrapFailed": str(role or "guest").lower() in failed_roles,
-                        "mutationBlocked": mutation_blocked,
-                    }
-                    event_queue.put({"event": "case_done", "caseId": cid, "result": done_result})
+                return {
+                    "ok": case_ok and flushed.get("ok", False),
+                    "status": int(flushed.get("mainStatus") or main_status or 200),
+                    "latencyMs": elapsed_ms,
+                    "finalUrl": flushed.get("finalUrl") or last_url,
+                    "screenshot": flushed.get("screenshot") or last_shot,
+                    "tracePath": flushed.get("tracePath") or "",
+                    "stepLogs": step_logs,
+                    "interactionDefects": interaction_defects,
+                    "dom": flushed.get("dom") or {},
+                    "exchanges": flushed.get("exchanges") or [],
+                    "consoleErrors": flushed.get("consoleErrors") or [],
+                    "pageErrors": flushed.get("pageErrors") or [],
+                    "failedRequests": flushed.get("failedRequests") or [],
+                    "requestCounts": flushed.get("requestCounts") or {},
+                    "authBootstrapFailed": str(role or "guest").lower() in failed_roles,
+                    "mutationBlocked": mutation_blocked,
+                    "flakyConfirmed": False,
+                    "retryAttempted": False,
+                }
+
+            def _exec_one_case(bc: dict[str, Any]) -> None:
+                cid = bc["id"]
+                event_queue.put({"event": "case_started", "caseId": cid})
+                done_result = _execute_attempt(bc, 1, emit_steps=True)
+                if _is_eligible_for_flake_retry(done_result):
+                    attempt2 = _execute_attempt(bc, 2, emit_steps=False)
+                    a2_has_fail = any(s.get("status") in ("FAILED", "BLOCKED") for s in (attempt2.get("stepLogs") or []))
+                    a2_has_5xx = int(attempt2.get("status") or 0) >= 500 or any(
+                        int(ex.get("status") or 0) >= 500 for ex in (attempt2.get("exchanges") or [])
+                    )
+                    if attempt2.get("ok") and not a2_has_fail and not a2_has_5xx:
+                        attempt2["flakyConfirmed"] = True
+                        attempt2["retryAttempted"] = True
+                        done_result = attempt2
+                    else:
+                        done_result["retryAttempted"] = True
+                event_queue.put({"event": "case_done", "caseId": cid, "result": done_result})
 
             with ThreadPoolExecutor(max_workers=max_workers) as pool:
                 futures = [pool.submit(_exec_one_case, bc) for bc in batch_cases]
@@ -1162,7 +1205,7 @@ def stream_autonomous_browser_run(
         elif ev_type == "case_done" and cid in case_lookup:
             _, tc = case_lookup[cid]
             done_payload = evt.get("result") or {"ok": False, "status": 0, "latencyMs": 0, "dom": {}}
-            step_events = steps_by_case.get(cid, [])
+            step_events = done_payload.get("stepLogs") if done_payload.get("flakyConfirmed") else steps_by_case.get(cid, [])
             repro_steps = [f"{s['stepNumber']}. {s['action']}" for s in step_events] or [f"1. Mở {tc['targetUrl']}"]
             case_findings: list[dict[str, Any]] = []
 
@@ -1274,6 +1317,7 @@ def stream_autonomous_browser_run(
                 requires_strong_assertion=requires_strong,
                 has_test_error=has_test_error,
                 mutation_blocked=bool(done_payload.get("mutationBlocked", False)),
+                flaky_confirmed=bool(done_payload.get("flakyConfirmed", False)),
                 model=model,
                 redactor=redactor,
                 tracker=tracker,
@@ -1283,7 +1327,7 @@ def stream_autonomous_browser_run(
 
             failure_summary = None
             if final_status != "PASSED":
-                if final_status in ("BLOCKED", "TEST_ERROR", "INCONCLUSIVE"):
+                if final_status in ("BLOCKED", "TEST_ERROR", "INCONCLUSIVE", "FLAKY"):
                     failure_summary = verdict_info.get("reason") or f"Trạng thái: {final_status}"
                 elif case_findings:
                     failure_summary = case_findings[0]["title"]
@@ -1322,6 +1366,15 @@ def stream_autonomous_browser_run(
                     "fixPrompt": "",
                     "aiGenerated": False,
                 }
+            elif final_status == "FLAKY":
+                diag = {
+                    "previewSummary": f"{tc['name']} — {final_url} (HTTP {main_status}, {latency_ms} ms). Thất bại lần 1 nhưng ĐẠT ở lần chạy lại.",
+                    "error": failure_summary or "Kết quả không ổn định giữa hai lần chạy độc lập.",
+                    "cause": "Kịch bản gặp điều kiện chập chờn (timing/race condition/state UI chưa ổn định).",
+                    "fix": "Bổ sung chờ wait_for_response hoặc selector ổn định trước khi thao tác/kiểm chứng.",
+                    "fixPrompt": "",
+                    "aiGenerated": False,
+                }
             elif final_status == "TEST_ERROR":
                 diag = {
                     "previewSummary": f"{tc['name']} — Lỗi định nghĩa kịch bản kiểm thử (DSL v2).",
@@ -1350,8 +1403,9 @@ def stream_autonomous_browser_run(
                 None if final_status == "PASSED"
                 else ("TEST_ERROR" if final_status == "TEST_ERROR"
                       else ("INCONCLUSIVE" if final_status == "INCONCLUSIVE"
-                            else ("AUTH_OR_ENV_BLOCKED" if final_status == "BLOCKED"
-                                  else classify_triage_category(case_findings, step_events, done_payload))))
+                            else ("FLAKY" if final_status == "FLAKY"
+                                  else ("AUTH_OR_ENV_BLOCKED" if final_status == "BLOCKED"
+                                        else classify_triage_category(case_findings, step_events, done_payload)))))
             )
 
             completed_case = {
@@ -1364,8 +1418,10 @@ def stream_autonomous_browser_run(
                 "steps": [s.get("label", "") for s in tc["steps"]],
                 "status": final_status,
                 "verdictType": verdict_info.get("verdictType", final_status),
+                "requirementCode": tc.get("requirementCode"),
                 "strongAssertionsPassed": strong_asserts_passed,
                 "tracePath": done_payload.get("tracePath") or "",
+                "retryAttempted": bool(done_payload.get("retryAttempted", False)),
                 "blockReasonType": block_reason_type,
                 "triageCategory": triage_category,
                 "lastRunAt": datetime.now(timezone.utc).isoformat(),

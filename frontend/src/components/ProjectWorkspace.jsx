@@ -1,9 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { api, date, number, resolveMediaUrl, statusLabels, suiteRunning } from '../api'
+import { api, date, resolveMediaUrl, statusLabels, suiteRunning } from '../api'
 import useSuiteStream from '../useSuiteStream'
 import AgentActionGraph from './AgentActionGraph'
 import AiRunReportPanel from './AiRunReportPanel'
-import BottleneckPanel from './BottleneckPanel'
 import FindingEvidencePanel from './FindingEvidencePanel'
 import ProjectAgentChat from './ProjectAgentChat'
 import ProjectBugTicketsPanel from './ProjectBugTicketsPanel'
@@ -46,6 +45,7 @@ const PINNED_TABS = [
 ]
 
 const RESOURCE_TAB_META = {
+  requirements: { label: 'Yêu cầu', Icon: BookOpenIcon },
   sources: { label: 'Sources', Icon: LayersIcon },
   cases: { label: 'Test Cases', Icon: FileTextIcon },
   runs: { label: 'Test Runs', Icon: PlayIcon },
@@ -57,7 +57,6 @@ const RESOURCE_TAB_META = {
 export default function ProjectWorkspace({
   token,
   username = '',
-  theme = 'light',
   project,
   activeTab = 'docs',
   openPages = [],
@@ -85,7 +84,7 @@ export default function ProjectWorkspace({
   const [initialSuite, setInitialSuite] = useState(null)
   const [selectedCaseId, setSelectedCaseId] = useState(null)
   const prevActiveCaseIdRef = useRef(null)
-  const [runSubTab, setRunSubTab] = useState('replay') // 'replay' | 'graph' | 'bottleneck' | 'report'
+  const [runSubTab, setRunSubTab] = useState('replay') // 'replay' | 'graph' | 'report'
   const [rightInspectorTab, setRightInspectorTab] = useState('findings') // 'findings' | 'code'
   const [aiExplaining, setAiExplaining] = useState(false)
   const prevActiveTabRef = useRef(activeTab)
@@ -98,22 +97,25 @@ export default function ProjectWorkspace({
   const [setupEnv, setSetupEnv] = useState(project?.environmentType || 'STAGING')
   const [setupDesc, setSetupDesc] = useState(project?.description || '')
   const [setupRepo, setSetupRepo] = useState(project?.githubRepoUrl || '')
-  const [setupBranch, setSetupBranch] = useState(project?.githubBranch || '')
   const [setupPat, setSetupPat] = useState('')
   const [setupDocs, setSetupDocs] = useState(project?.docsContext || '')
   const [newRole, setNewRole] = useState({ roleName: 'admin', loginUrl: '', username: '', password: '' })
+  const [showAddRole, setShowAddRole] = useState(false)
 
   // Plan Diff selection state
   const [checkedPlanIds, setCheckedPlanIds] = useState(() => new Set())
-  const [planEnableProbe, setPlanEnableProbe] = useState(false)
-  const [planProbeLevel, setPlanProbeLevel] = useState('STANDARD')
 
   // Test Cases tab selection & filter state
   const [caseSearch, setCaseSearch] = useState('')
   const [caseStatusFilter, setCaseStatusFilter] = useState('ALL')
   const [checkedCommittedIds, setCheckedCommittedIds] = useState([])
-  const [casesEnableProbe, setCasesEnableProbe] = useState(false)
-  const [casesProbeLevel, setCasesProbeLevel] = useState('STANDARD')
+
+  // V2 Requirements & State Graph
+  const [requirements, setRequirements] = useState([])
+  const [reqLoading, setReqLoading] = useState(false)
+  const [stateGraph, setStateGraph] = useState(null)
+  const [exploringV2, setExploringV2] = useState(false)
+  const [showAddFact, setShowAddFact] = useState(false)
 
   // Form Modal Editor for either 'plan' or 'cases'
   const [editTarget, setEditTarget] = useState(null) // null | 'plan' | 'cases'
@@ -145,7 +147,6 @@ export default function ProjectWorkspace({
     setSetupEnv(project?.environmentType || 'STAGING')
     setSetupDesc(project?.description || '')
     setSetupRepo(project?.githubRepoUrl || '')
-    setSetupBranch(project?.githubBranch || '')
     setSetupDocs(project?.docsContext || '')
     setRuns(project?.runs || [])
   }, [project])
@@ -255,12 +256,6 @@ export default function ProjectWorkspace({
   }, [project?.id, activeSuite?.id, activeSuite?.runStatus, token, onProjectUpdated])
 
   useEffect(() => {
-    if (activeSuite?.runStatus === 'RUNNING_LOAD_PROBE') {
-      setRunSubTab('bottleneck')
-    }
-  }, [activeSuite?.runStatus])
-
-  useEffect(() => {
     if (notice) {
       const t = setTimeout(() => setNotice(''), 4500)
       return () => clearTimeout(t)
@@ -300,7 +295,6 @@ export default function ProjectWorkspace({
         projectType: setupType,
         environmentType: setupEnv,
         githubRepoUrl: setupRepo.trim(),
-        githubBranch: setupBranch.trim(),
         docsContext: setupDocs.trim(),
       }
       if (setupPat.trim()) body.githubToken = setupPat.trim()
@@ -327,6 +321,7 @@ export default function ProjectWorkspace({
         body: { authRoles: [{ ...newRole, loginUrl: newRole.loginUrl.trim() || setupUrl.trim() }] },
       })
       setNewRole({ roleName: 'member', loginUrl: '', username: '', password: '' })
+      setShowAddRole(false)
       onProjectUpdated?.(updated)
       setNotice('Đã mã hóa AES-256-GCM và lưu tài khoản RBAC.')
     } catch (err) {
@@ -490,10 +485,84 @@ export default function ProjectWorkspace({
     void loadBugCount()
   }, [loadBugCount])
 
+  const loadRequirements = useCallback(async () => {
+    if (!project?.id || !token) return
+    setReqLoading(true)
+    try {
+      const list = await api(`/projects/${project.id}/requirements`, { token })
+      setRequirements(Array.isArray(list) ? list : [])
+    } catch {
+      setRequirements([])
+    } finally {
+      setReqLoading(false)
+    }
+  }, [project?.id, token])
+
+  const loadStateGraph = useCallback(async () => {
+    if (!project?.id || !token) return
+    try {
+      const sg = await api(`/projects/${project.id}/state-graph`, { token })
+      setStateGraph(sg && typeof sg === 'object' ? sg : null)
+    } catch {
+      setStateGraph(null)
+    }
+  }, [project?.id, token])
+
+  async function handleExtractRequirements() {
+    if (!project?.id) return
+    setReqLoading(true)
+    setError('')
+    try {
+      const list = await api(`/projects/${project.id}/requirements/extract`, { token, method: 'POST', body: {} })
+      setRequirements(Array.isArray(list) ? list : [])
+      setNotice('Đã trích xuất yêu cầu từ PRD/ngữ cảnh.')
+    } catch (err) {
+      setError(err.message)
+    } finally {
+      setReqLoading(false)
+    }
+  }
+
+  async function handleConfirmRequirement(reqCode) {
+    if (!project?.id || !reqCode) return
+    setBusy(true)
+    setError('')
+    try {
+      await api(`/projects/${project.id}/requirements/${encodeURIComponent(reqCode)}`, {
+        token,
+        method: 'PUT',
+        body: { confirmed: true },
+      })
+      await loadRequirements()
+      setNotice(`Đã xác nhận yêu cầu ${reqCode}.`)
+    } catch (err) {
+      setError(err.message)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function handleExploreV2() {
+    if (!project?.id || !hasUrl) return
+    setExploringV2(true)
+    setError('')
+    try {
+      const res = await api(`/projects/${project.id}/explore-v2`, { token, method: 'POST', body: {} })
+      setStateGraph(res?.stateGraph || res || null)
+      setNotice('Đã hoàn tất khám phá đa vai trò (State Graph).')
+    } catch (err) {
+      setError(err.message)
+    } finally {
+      setExploringV2(false)
+    }
+  }
+
   useEffect(() => {
     if (activeTab === 'knowledge') void loadKnowledge()
     if (activeTab === 'runs') void loadHealProposals()
-  }, [activeTab, loadKnowledge, loadHealProposals, activeSuite?.runStatus])
+    if (activeTab === 'requirements') void loadRequirements()
+    if (activeTab === 'exploration') void loadStateGraph()
+  }, [activeTab, loadKnowledge, loadHealProposals, loadRequirements, loadStateGraph, activeSuite?.runStatus])
 
   async function handleAddKnowledge(e) {
     e.preventDefault()
@@ -513,6 +582,7 @@ export default function ProjectWorkspace({
         },
       })
       setNewFact({ kind: 'PRODUCT_FACT', scopePath: '/', title: '', summary: '' })
+      setShowAddFact(false)
       await loadKnowledge()
       setNotice('Đã lưu tri thức sản phẩm mới vào Bộ nhớ AI.')
     } catch (err) {
@@ -636,8 +706,8 @@ export default function ProjectWorkspace({
         method: 'POST',
         body: {
           caseIds: caseIds && caseIds.length ? caseIds : null,
-          enableLoadProbe: casesEnableProbe,
-          loadProbeLevel: casesProbeLevel,
+          enableLoadProbe: false,
+          loadProbeLevel: 'STANDARD',
         },
       })
       setSelectedRunId(started.id)
@@ -1074,29 +1144,12 @@ export default function ProjectWorkspace({
 
                   <form onSubmit={saveSetup} style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
                     <section className="surface-card">
-                      <span className="block-label" style={{ marginBottom: 8 }}>Thuộc tính (Properties)</span>
-                      <div style={{ display: 'grid', gridTemplateColumns: '1.6fr 1fr', gap: 10 }}>
+                      <span className="block-label" style={{ marginBottom: 8 }}>Cấu hình Dự án</span>
+                      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
                         <label className="field-label">
                           Tên Dự án
-                          <input value={setupName} onChange={e => setSetupName(e.target.value)} required maxLength={160} />
+                          <input value={setupName} onChange={e => setSetupName(e.target.value)} required maxLength={160} placeholder="Tên dự án…" />
                         </label>
-                        <label className="field-label">
-                          Loại hệ thống
-                          <select value={setupType} onChange={e => setSetupType(e.target.value)}>
-                            <option value="UI">UI (Frontend Web)</option>
-                            <option value="API">API (Backend)</option>
-                          </select>
-                        </label>
-                      </div>
-                      <label className="field-label" style={{ marginTop: 10 }}>
-                        Mô tả ngắn (tùy chọn)
-                        <input value={setupDesc} onChange={e => setSetupDesc(e.target.value)} maxLength={2000} placeholder="Ví dụ: Cổng web thương mại điện tử có đăng nhập và giỏ hàng" />
-                      </label>
-                    </section>
-
-                    <section className="surface-card">
-                      <span className="block-label" style={{ marginBottom: 8 }}>Môi trường (Environments)</span>
-                      <div style={{ display: 'grid', gridTemplateColumns: '1.6fr 1fr', gap: 10 }}>
                         <label className="field-label">
                           URL Ứng dụng Đích
                           <input
@@ -1106,6 +1159,13 @@ export default function ProjectWorkspace({
                             placeholder="http://localhost:3000"
                             maxLength={2048}
                           />
+                        </label>
+                        <label className="field-label">
+                          Loại hệ thống
+                          <select value={setupType} onChange={e => setSetupType(e.target.value)}>
+                            <option value="UI">UI (Frontend Web)</option>
+                            <option value="API">API (Backend)</option>
+                          </select>
                         </label>
                         <label className="field-label">
                           Môi trường chạy
@@ -1167,11 +1227,38 @@ export default function ProjectWorkspace({
                         <h3>Ghi chú Khám phá Ứng dụng (Exploration)</h3>
                         <p>Agent lưu lại toàn bộ trang đã mở, biểu mẫu phát hiện và tiêu chuẩn đúng để mọi Phiên Agent dùng chung.</p>
                       </div>
-                      <button type="button" className="btn btn-primary btn-sm" disabled={busy || chatBusy || !hasUrl} onClick={() => void triggerConfirmAndExplore()}>
-                        <RefreshIcon size={13} />
-                        Khám phá lại &amp; Sinh Kế hoạch
-                      </button>
+                      <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                        <button type="button" className="btn btn-sm" disabled={exploringV2 || !hasUrl} onClick={() => void handleExploreV2()}>
+                          <GlobeIcon size={13} />
+                          {exploringV2 ? 'Đang quét…' : 'Khám phá đa vai trò'}
+                        </button>
+                        <button type="button" className="btn btn-primary btn-sm" disabled={busy || chatBusy || !hasUrl} onClick={() => void triggerConfirmAndExplore()}>
+                          <RefreshIcon size={13} />
+                          Khám phá &amp; Lập kế hoạch
+                        </button>
+                      </div>
                     </div>
+
+                    {stateGraph && (
+                      <div className="agent-card" style={{ marginBottom: 12, display: 'flex', flexDirection: 'column', gap: 8 }}>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+                          <strong style={{ fontSize: 13 }}>Sơ đồ Trạng thái Ứng dụng (State Graph)</strong>
+                          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                            <span className="mono-badge">{(stateGraph.rolesExplored || stateGraph.roles || []).length} vai trò</span>
+                            <span className="mono-badge subtle">{(stateGraph.states || []).length} trạng thái</span>
+                            <span className="mono-badge subtle">{(stateGraph.transitions || []).length} chuyển tiếp</span>
+                            {(stateGraph.unreachableAreas || []).length > 0 && (
+                              <span className="status-pill blocked">{stateGraph.unreachableAreas.length} vùng chưa vào được</span>
+                            )}
+                          </div>
+                        </div>
+                        {(stateGraph.unreachableAreas || []).length > 0 && (
+                          <div style={{ fontSize: 12, color: 'var(--fg-secondary)' }}>
+                            Chưa tiếp cận: {(stateGraph.unreachableAreas || []).slice(0, 5).map(u => typeof u === 'string' ? u : (u.path || u.url || JSON.stringify(u))).join(', ')}
+                          </div>
+                        )}
+                      </div>
+                    )}
 
                     {project.explorationNotes?.appOverview ? (
                       <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
@@ -1305,7 +1392,7 @@ export default function ProjectWorkspace({
                               type="button"
                               className="btn btn-primary btn-sm"
                               disabled={busy || checkedPlanIds.size === 0}
-                              onClick={() => void handleApplyPlan({ runImmediately: true, enableLoadProbe: planEnableProbe, loadProbeLevel: planProbeLevel })}
+                              onClick={() => void handleApplyPlan({ runImmediately: true, enableLoadProbe: false, loadProbeLevel: 'STANDARD' })}
                             >
                               <PlayIcon size={13} />
                               Áp dụng &amp; Chạy ({checkedPlanIds.size})
@@ -1341,24 +1428,6 @@ export default function ProjectWorkspace({
                             )}
                           </div>
                         )}
-                        <div className="probe-bar-inline">
-                          <label className="check-inline" style={{ fontSize: 12.5 }}>
-                            <input type="checkbox" checked={planEnableProbe} onChange={e => setPlanEnableProbe(e.target.checked)} />
-                            <GaugeIcon size={14} />
-                            <strong>Đo thông lượng &amp; Dò điểm nghẽn</strong>
-                            <span style={{ color: 'var(--fg-secondary)' }}>(chạy ngay sau kiểm thử chức năng)</span>
-                          </label>
-                          {planEnableProbe && (
-                            <div className="level-pills">
-                              {[['QUICK', 'Nhanh'], ['STANDARD', 'Tiêu chuẩn'], ['DEEP', 'Chuyên sâu']].map(([v, lbl]) => (
-                                <button key={v} type="button" className={planProbeLevel === v ? 'active' : ''} onClick={() => setPlanProbeLevel(v)}>
-                                  {lbl}
-                                </button>
-                              ))}
-                            </div>
-                          )}
-                        </div>
-
                         {proposedGroups.map(g => (
                           <div key={g.slug} className="agent-card">
                             <div className="agent-card-head">
@@ -1469,6 +1538,58 @@ export default function ProjectWorkspace({
                 </div>
               )}
 
+              {/* CLOSABLE RESOURCE TAB: V2 REQUIREMENTS (PRD) */}
+              {activeTab === 'requirements' && (
+                <div className="tab-panel-stack">
+                  <section className="surface-card" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+                    <div className="card-head" style={{ marginBottom: 0 }}>
+                      <div>
+                        <h3>Yêu cầu Đặc tả (PRD / Requirements · {requirements.length})</h3>
+                        <p>Theo dõi nguồn gốc yêu cầu và xác nhận trước khi thiết kế kịch bản kiểm thử.</p>
+                      </div>
+                      <button type="button" className="btn btn-primary btn-sm" disabled={reqLoading} onClick={() => void handleExtractRequirements()}>
+                        <SparklesIcon size={13} />
+                        {reqLoading ? 'Đang trích xuất…' : 'Trích xuất từ PRD'}
+                      </button>
+                    </div>
+                    {requirements.length === 0 ? (
+                      <div className="empty-box" style={{ padding: '40px 20px' }}>
+                        <BookOpenIcon size={24} />
+                        <strong>Chưa có yêu cầu nào</strong>
+                        <p>Đính kèm PRD/OpenAPI ở mục Sources rồi bấm Trích xuất từ PRD.</p>
+                      </div>
+                    ) : (
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                        {requirements.map(req => {
+                          const code = req.reqCode || req.code || req.id
+                          const source = String(req.sourceType || req.source || 'SPECIFIED').toUpperCase()
+                          const isConfirmed = Boolean(req.confirmed)
+                          return (
+                            <div key={code} style={{ border: '1px solid var(--border-hairline)', borderRadius: 6, padding: '10px 12px', display: 'flex', justifyContent: 'space-between', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
+                              <div style={{ flex: 1, minWidth: 200 }}>
+                                <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap', marginBottom: 4 }}>
+                                  <span className="mono-id">{code}</span>
+                                  <span className={`mono-badge ${source === 'SPECIFIED' ? '' : 'subtle'}`}>{source}</span>
+                                  {req.priority && <span className="mono-badge subtle">{req.priority}</span>}
+                                  {isConfirmed && <span className="status-pill passed">Đã xác nhận</span>}
+                                </div>
+                                <strong style={{ fontSize: 13 }}>{req.title}</strong>
+                                {req.description && <p style={{ fontSize: 12, color: 'var(--fg-secondary)', marginTop: 2 }}>{req.description}</p>}
+                              </div>
+                              {!isConfirmed && (
+                                <button type="button" className="btn btn-sm" disabled={busy} onClick={() => void handleConfirmRequirement(code)}>
+                                  <CheckCircleIcon size={13} /> Xác nhận
+                                </button>
+                              )}
+                            </div>
+                          )
+                        })}
+                      </div>
+                    )}
+                  </section>
+                </div>
+              )}
+
               {/* CLOSABLE RESOURCE TAB: SOURCES (GitHub + PRD + RBAC) */}
               {activeTab === 'sources' && (
                 <div className="tab-panel-stack">
@@ -1476,43 +1597,37 @@ export default function ProjectWorkspace({
                     <div className="card-head">
                       <div>
                         <h3>Mã nguồn &amp; Tài liệu đặc tả (Sources)</h3>
-                        <p>Cung cấp kho mã nguồn GitHub và tài liệu PRD/OpenAPI để Agent hiểu sâu kiến trúc ứng dụng.</p>
+                        <p>Kết nối GitHub và đính kèm PRD/OpenAPI.</p>
                       </div>
                     </div>
 
                     <form onSubmit={saveSetup} style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-                      <div style={{ display: 'grid', gridTemplateColumns: '1.6fr 0.7fr', gap: 10 }}>
-                        <label className="field-label">
-                          GitHub Repository URL
-                          <input type="url" placeholder="https://github.com/org/repo" value={setupRepo} onChange={e => setSetupRepo(e.target.value)} />
-                        </label>
-                        <label className="field-label">
-                          Branch
-                          <input placeholder="main" value={setupBranch} onChange={e => setSetupBranch(e.target.value)} />
-                        </label>
-                      </div>
+                      <label className="field-label">
+                        GitHub Repository URL
+                        <input type="url" placeholder="https://github.com/org/repo" value={setupRepo} onChange={e => setSetupRepo(e.target.value)} />
+                      </label>
 
                       <div className="secret-card-box">
                         <span style={{ fontSize: 12, fontWeight: 600, display: 'flex', alignItems: 'center', gap: 6 }}>
                           <LockIcon size={13} />
-                          GitHub PAT {project.hasGithubToken ? '(Đã lưu & mã hóa AES-256-GCM)' : '(Chỉ cần cho Private Repo)'}
+                          GitHub PAT {project.hasGithubToken ? '(Đã lưu)' : '(tùy chọn)'}
                         </span>
                         <input
                           type="password"
-                          placeholder={project.hasGithubToken ? 'Nhập token mới nếu muốn thay thế…' : 'ghp_...'}
+                          placeholder={project.hasGithubToken ? 'Token mới…' : 'ghp_…'}
                           value={setupPat}
                           onChange={e => setSetupPat(e.target.value)}
                         />
                       </div>
 
                       <label className="field-label">
-                        Tải file PRD / OpenAPI (.md, .txt, .json, .yaml)
+                        Tải file PRD / OpenAPI
                         <input type="file" accept=".md,.txt,.json,.yaml,.yml" onChange={handleDocsFileUpload} />
                       </label>
 
                       <label className="field-label">
-                        Nội dung PRD / OpenAPI / Quy tắc nghiệp vụ
-                        <textarea rows={6} value={setupDocs} onChange={e => setSetupDocs(e.target.value)} placeholder="Dán yêu cầu sản phẩm, acceptance criteria hoặc đặc tả endpoint…" />
+                        Nội dung PRD / OpenAPI
+                        <textarea rows={5} value={setupDocs} onChange={e => setSetupDocs(e.target.value)} placeholder="Dán PRD hoặc OpenAPI…" />
                       </label>
 
                       <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
@@ -1526,17 +1641,22 @@ export default function ProjectWorkspace({
                   <section className="surface-card">
                     <div className="card-head">
                       <div>
-                        <h3>Tài khoản Kiểm thử &amp; Phân quyền RBAC (Secret Card)</h3>
-                        <p>Mật khẩu được mã hóa AES-256-GCM trên server và tự động đăng nhập tạo phiên `storageState` khi chạy.</p>
+                        <h3>Tài khoản RBAC</h3>
+                        <p>Mật khẩu được mã hóa AES-256-GCM trên server.</p>
                       </div>
-                      <span className="mono-badge subtle">{project.authRoles?.length || 0} Role</span>
+                      <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                        <span className="mono-badge subtle">{project.authRoles?.length || 0} Role</span>
+                        <button type="button" className="btn btn-sm" onClick={() => setShowAddRole(v => !v)}>
+                          {showAddRole ? 'Đóng' : '+ Thêm tài khoản'}
+                        </button>
+                      </div>
                     </div>
 
                     {project.authRoles?.length > 0 && (
-                      <div className="table-scroll" style={{ marginBottom: 12 }}>
+                      <div className="table-scroll" style={{ marginBottom: showAddRole ? 12 : 0 }}>
                         <table className="mono-table">
                           <thead>
-                            <tr><th>Vai trò</th><th>Login URL</th><th>Tài khoản (Che kín)</th><th>Mật khẩu</th></tr>
+                            <tr><th>Vai trò</th><th>Login URL</th><th>Tài khoản</th><th>Mật khẩu</th></tr>
                           </thead>
                           <tbody>
                             {project.authRoles.map(r => (
@@ -1544,7 +1664,7 @@ export default function ProjectWorkspace({
                                 <td><span className="mono-badge">{r.roleName}</span></td>
                                 <td><code>{r.loginUrl || project.baseUrl}</code></td>
                                 <td><code>{r.usernameHint}</code></td>
-                                <td>{r.hasPassword ? '•••••••• (Đã mã hóa)' : 'Chưa đặt'}</td>
+                                <td>{r.hasPassword ? '••••••••' : 'Chưa đặt'}</td>
                               </tr>
                             ))}
                           </tbody>
@@ -1552,13 +1672,15 @@ export default function ProjectWorkspace({
                       </div>
                     )}
 
-                    <form onSubmit={addSecretRbacRole} style={{ display: 'grid', gridTemplateColumns: '0.8fr 1.3fr 1fr 1fr auto', gap: 8, alignItems: 'end' }}>
-                      <label className="field-label">Vai trò<input value={newRole.roleName} onChange={e => setNewRole(p => ({ ...p, roleName: e.target.value }))} placeholder="admin" required /></label>
-                      <label className="field-label">Login URL<input value={newRole.loginUrl} onChange={e => setNewRole(p => ({ ...p, loginUrl: e.target.value }))} placeholder={project.baseUrl || 'http://.../login'} /></label>
-                      <label className="field-label">Username<input value={newRole.username} onChange={e => setNewRole(p => ({ ...p, username: e.target.value }))} placeholder="user@example.com" required /></label>
-                      <label className="field-label">Mật khẩu<input type="password" value={newRole.password} onChange={e => setNewRole(p => ({ ...p, password: e.target.value }))} placeholder="••••••" /></label>
-                      <button type="submit" className="btn btn-sm btn-primary" disabled={busy}>+ Lưu Role</button>
-                    </form>
+                    {showAddRole && (
+                      <form onSubmit={addSecretRbacRole} style={{ display: 'grid', gridTemplateColumns: '0.8fr 1.3fr 1fr 1fr auto', gap: 8, alignItems: 'end' }}>
+                        <label className="field-label">Vai trò<input value={newRole.roleName} onChange={e => setNewRole(p => ({ ...p, roleName: e.target.value }))} placeholder="admin" required /></label>
+                        <label className="field-label">Login URL<input value={newRole.loginUrl} onChange={e => setNewRole(p => ({ ...p, loginUrl: e.target.value }))} placeholder="URL đăng nhập" /></label>
+                        <label className="field-label">Tài khoản<input value={newRole.username} onChange={e => setNewRole(p => ({ ...p, username: e.target.value }))} placeholder="user@example.com" required /></label>
+                        <label className="field-label">Mật khẩu<input type="password" value={newRole.password} onChange={e => setNewRole(p => ({ ...p, password: e.target.value }))} placeholder="••••••" /></label>
+                        <button type="submit" className="btn btn-sm btn-primary" disabled={busy}>Lưu</button>
+                      </form>
+                    )}
                   </section>
                 </div>
               )}
@@ -1595,33 +1717,16 @@ export default function ProjectWorkspace({
 
                     {committedTotal > 0 && (
                       <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-                        <div className="probe-bar-inline">
-                          <label className="check-inline" style={{ fontSize: 12 }}>
-                            <input type="checkbox" checked={casesEnableProbe} onChange={e => setCasesEnableProbe(e.target.checked)} />
-                            <GaugeIcon size={14} />
-                            <strong>Đo thông lượng &amp; Dò điểm nghẽn cùng lúc</strong>
-                          </label>
-                          {casesEnableProbe && (
-                            <div className="level-pills">
-                              {[['QUICK', 'Nhanh'], ['STANDARD', 'Tiêu chuẩn'], ['DEEP', 'Chuyên sâu']].map(([v, lbl]) => (
-                                <button key={v} type="button" className={casesProbeLevel === v ? 'active' : ''} onClick={() => setCasesProbeLevel(v)}>
-                                  {lbl}
-                                </button>
-                              ))}
-                            </div>
-                          )}
-                        </div>
-
                         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
                           <input
                             type="search"
                             value={caseSearch}
                             onChange={e => setCaseSearch(e.target.value)}
-                            placeholder="Tìm theo ID, tên case hoặc URL…"
-                            style={{ maxWidth: 320 }}
+                            placeholder="Tìm test case…"
+                            style={{ maxWidth: 280 }}
                           />
                           <div className="seg-tabs">
-                            {[['ALL', 'Tất cả'], ['FAILED', 'Lỗi gần nhất'], ['BLOCKED', 'Bị chặn'], ['PASSED', 'Đạt']].map(([k, lbl]) => (
+                            {[['ALL', 'Tất cả'], ['FAILED', 'Lỗi'], ['FLAKY', 'Chập chờn'], ['BLOCKED', 'Bị chặn'], ['INCONCLUSIVE', 'Chưa đủ'], ['PASSED', 'Đạt']].map(([k, lbl]) => (
                               <button key={k} type="button" className={caseStatusFilter === k ? 'active' : ''} onClick={() => setCaseStatusFilter(k)}>
                                 {lbl}
                               </button>
@@ -1650,7 +1755,8 @@ export default function ProjectWorkspace({
                                     <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
                                       <span className="mono-id">{tc.id}</span>
                                       <strong style={{ fontSize: 13 }}>{tc.name}</strong>
-                                      <span className={`status-pill ${String(st).toLowerCase()}`}>{st}</span>
+                                      <span className={`status-pill ${String(st).toLowerCase()}`}>{statusLabels[st] || st}</span>
+                                      {tc.requirementCode && <span className="mono-badge subtle">{tc.requirementCode}</span>}
                                       {tc.priority && <span className="mono-badge subtle">{tc.priority}</span>}
                                     </div>
                                     <small style={{ fontSize: 11.5, color: 'var(--fg-tertiary)', fontFamily: 'var(--font-mono)' }}>
@@ -1750,7 +1856,6 @@ export default function ProjectWorkspace({
                           {[
                             ['replay', 'Replay & Bằng chứng', GlobeIcon],
                             ['graph', 'Bản đồ', GitBranchIcon],
-                            ['bottleneck', 'Thông lượng', GaugeIcon],
                             ['report', 'Báo cáo AI', SparklesIcon],
                           ].map(([k, lbl, IconC]) => (
                             <button key={k} type="button" className={runSubTab === k ? 'active' : ''} onClick={() => setRunSubTab(k)}>
@@ -1818,10 +1923,13 @@ export default function ProjectWorkspace({
                                       >
                                         <div className="case-row-top">
                                           <code>{tc.id}</code>
-                                          <span className={`status-pill ${String(tc.status || 'PLANNED').toLowerCase()}`}>
-                                            <StatusIcon size={11} />
-                                            {statusLabels[tc.status] || tc.status}
-                                          </span>
+                                          <div style={{ display: 'flex', gap: 4, alignItems: 'center' }}>
+                                            {tc.requirementCode && <span className="mono-badge subtle" style={{ fontSize: 10 }}>{tc.requirementCode}</span>}
+                                            <span className={`status-pill ${String(tc.status || 'PLANNED').toLowerCase()}`}>
+                                              <StatusIcon size={11} />
+                                              {statusLabels[tc.status] || tc.status}
+                                            </span>
+                                          </div>
                                         </div>
                                         <strong>{tc.name}</strong>
                                         <small>{tc.httpMethod} {tc.targetUrl}{tc.latencyMs != null ? ` · ${tc.latencyMs}ms` : ''}</small>
@@ -1914,7 +2022,7 @@ export default function ProjectWorkspace({
                                         <WrenchIcon size={12} />
                                         {investigatingMode === 'FIX' ? 'Đang đề xuất…' : 'Find a Fix'}
                                       </button>
-                                      {(selectedRunCase.status === 'FAILED' || selectedRunCase.status === 'BLOCKED') && (
+                                      {(selectedRunCase.status === 'FAILED' || selectedRunCase.status === 'BLOCKED' || selectedRunCase.status === 'FLAKY' || selectedRunCase.status === 'TEST_ERROR' || selectedRunCase.status === 'INCONCLUSIVE') && (
                                         <button
                                           type="button"
                                           className="btn btn-sm btn-primary"
@@ -1995,12 +2103,6 @@ export default function ProjectWorkspace({
                         </div>
                       )}
 
-                      {runSubTab === 'bottleneck' && (
-                        <div className="surface-card">
-                          <BottleneckPanel report={activeSuite.bottleneckReport} liveStages={stream.bottleneckStages} isProbing={activeSuite.runStatus === 'RUNNING_LOAD_PROBE'} theme={theme} />
-                        </div>
-                      )}
-
                       {runSubTab === 'report' && (
                         <AiRunReportPanel suite={activeSuite} onCopyText={copyText} />
                       )}
@@ -2041,27 +2143,34 @@ export default function ProjectWorkspace({
                         <h3>Bộ nhớ Tri thức Sản phẩm (LoadSense Memidex)</h3>
                         <p>Lưu giữ Product Facts, Locator đã xác minh và Quy tắc nghiệp vụ giúp AI Agent càng chạy càng chính xác.</p>
                       </div>
-                      <button type="button" className="btn btn-sm" onClick={() => void loadKnowledge()}>
-                        <RefreshIcon size={13} /> Làm mới
-                      </button>
+                      <div style={{ display: 'flex', gap: 6 }}>
+                        <button type="button" className="btn btn-sm" onClick={() => setShowAddFact(v => !v)}>
+                          {showAddFact ? 'Đóng' : '+ Thêm tri thức'}
+                        </button>
+                        <button type="button" className="btn btn-sm" onClick={() => void loadKnowledge()}>
+                          <RefreshIcon size={13} /> Làm mới
+                        </button>
+                      </div>
                     </div>
-                    <form onSubmit={e => void handleAddKnowledge(e)} style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                      <div style={{ display: 'grid', gridTemplateColumns: '160px 150px 1fr', gap: 8, alignItems: 'center' }}>
-                        <select value={newFact.kind} onChange={e => setNewFact(p => ({ ...p, kind: e.target.value }))}>
-                          <option value="PRODUCT_FACT">PRODUCT_FACT</option>
-                          <option value="PROCEDURE">PROCEDURE</option>
-                          <option value="AUTH_PATTERN">AUTH_PATTERN</option>
-                          <option value="OVERLAY_RULE">OVERLAY_RULE</option>
-                          <option value="BUSINESS_RULE">BUSINESS_RULE</option>
-                        </select>
-                        <input type="text" placeholder="/route" value={newFact.scopePath} onChange={e => setNewFact(p => ({ ...p, scopePath: e.target.value }))} />
-                        <input type="text" placeholder="Tiêu đề tri thức" value={newFact.title} onChange={e => setNewFact(p => ({ ...p, title: e.target.value }))} />
-                      </div>
-                      <div style={{ display: 'grid', gridTemplateColumns: '1fr auto', gap: 8, alignItems: 'center' }}>
-                        <input type="text" placeholder="Mô tả ngắn (tùy chọn)" value={newFact.summary} onChange={e => setNewFact(p => ({ ...p, summary: e.target.value }))} />
-                        <button type="submit" className="btn btn-primary btn-sm" disabled={busy || !newFact.title.trim()}>Thêm</button>
-                      </div>
-                    </form>
+                    {showAddFact && (
+                      <form onSubmit={e => void handleAddKnowledge(e)} style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                        <div style={{ display: 'grid', gridTemplateColumns: '160px 140px 1fr', gap: 8, alignItems: 'center' }}>
+                          <select value={newFact.kind} onChange={e => setNewFact(p => ({ ...p, kind: e.target.value }))}>
+                            <option value="PRODUCT_FACT">PRODUCT_FACT</option>
+                            <option value="PROCEDURE">PROCEDURE</option>
+                            <option value="AUTH_PATTERN">AUTH_PATTERN</option>
+                            <option value="OVERLAY_RULE">OVERLAY_RULE</option>
+                            <option value="BUSINESS_RULE">BUSINESS_RULE</option>
+                          </select>
+                          <input type="text" placeholder="Route" value={newFact.scopePath} onChange={e => setNewFact(p => ({ ...p, scopePath: e.target.value }))} />
+                          <input type="text" placeholder="Tiêu đề" value={newFact.title} onChange={e => setNewFact(p => ({ ...p, title: e.target.value }))} />
+                        </div>
+                        <div style={{ display: 'grid', gridTemplateColumns: '1fr auto', gap: 8, alignItems: 'center' }}>
+                          <input type="text" placeholder="Mô tả ngắn" value={newFact.summary} onChange={e => setNewFact(p => ({ ...p, summary: e.target.value }))} />
+                          <button type="submit" className="btn btn-primary btn-sm" disabled={busy || !newFact.title.trim()}>Thêm</button>
+                        </div>
+                      </form>
+                    )}
                     {knowledgeItems.length === 0 ? (
                       <div className="empty-box">
                         <BookOpenIcon size={20} />
@@ -2128,9 +2237,9 @@ export default function ProjectWorkspace({
                       <small>{committedTotal} Test Cases đã lưu</small>
                     </div>
                     <div className="kpi-tile">
-                      <span>Ngưỡng Thông lượng</span>
-                      <strong>{activeSuite?.bottleneckReport ? `${number(activeSuite.bottleneckReport.safeThroughputRps, 1)} rps` : '—'}</strong>
-                      <small>{activeSuite?.bottleneckReport?.primaryBottleneckEndpoint || 'Bật đo tải khi chạy'}</small>
+                      <span>Phát hiện lỗi</span>
+                      <strong>{runFindings.length}</strong>
+                      <small>{runFindings.filter(f => f.severity === 'CRITICAL' || f.severity === 'HIGH').length} mức Nghiêm trọng / Cao</small>
                     </div>
                   </div>
 

@@ -1,9 +1,10 @@
-"""Multi-State Verdict Classifier: PASSED | BLOCKED | FAILED | TEST_ERROR | INCONCLUSIVE.
+"""Multi-State Verdict Classifier: PASSED | BLOCKED | FAILED | TEST_ERROR | INCONCLUSIVE | FLAKY.
 
 Enforces Zero False PASS:
 - Invalid/unsupported DSL steps return ``TEST_ERROR``.
 - Functional tests without any executed strong business assertion return ``INCONCLUSIVE``.
 - Precondition / environment / sign-in / CAPTCHA / Production read-only guards return ``BLOCKED``.
+- Failures that pass on isolated 1x re-run confirmation return ``FLAKY``.
 - Confirmed defects return ``FAILED`` with ``verdictType='APP_BUG'``.
 """
 from __future__ import annotations
@@ -38,11 +39,12 @@ def classify_case_verdict(
     requires_strong_assertion: bool = False,
     has_test_error: bool = False,
     mutation_blocked: bool = False,
+    flaky_confirmed: bool = False,
     model: NvidiaModel | None = None,
     redactor: SecretRedactor | None = None,
     tracker: TokenTracker | None = None,
 ) -> dict[str, Any]:
-    """Classify test outcome cleanly into PASSED, BLOCKED, TEST_ERROR, INCONCLUSIVE, or FAILED."""
+    """Classify test outcome cleanly into PASSED, BLOCKED, TEST_ERROR, INCONCLUSIVE, FLAKY, or FAILED."""
     # 0. Explicit TEST_ERROR (invalid/unsupported DSL step)
     if has_test_error or any(str(s.get("errorCode") or "").upper() == "UNSUPPORTED_STEP_KIND" for s in (step_logs or [])):
         err_step = next(
@@ -67,6 +69,15 @@ def classify_case_verdict(
             "verdictType": "BLOCKED",
             "blockReasonType": "MUTATION_BLOCKED_IN_PRODUCTION",
             "reason": str((blk_step or {}).get("detail") or "Đã chặn thao tác ghi dữ liệu trên môi trường PRODUCTION."),
+        }
+
+    # 0c. Flake confirmed by 1x isolated re-run passing after an initial non-deterministic failure
+    if flaky_confirmed:
+        return {
+            "status": "FLAKY",
+            "verdictType": "FLAKY",
+            "blockReasonType": "FLAKY_PASS_ON_RETRY",
+            "reason": "Kịch bản thất bại ở lần chạy đầu nhưng ĐẠT khi chạy lại trên context độc lập (Flaky).",
         }
 
     if case_ok:
@@ -97,6 +108,7 @@ def classify_case_verdict(
     if auth_bootstrap_failed and role not in ("", "guest"):
         return {
             "status": "BLOCKED",
+            "verdictType": "BLOCKED",
             "blockReasonType": "SIGN_IN_BLOCKED",
             "reason": f"Không thể đăng nhập tài khoản kiểm thử cho vai trò '{role}' trước khi chạy kịch bản.",
         }
@@ -111,6 +123,7 @@ def classify_case_verdict(
     if _CAPTCHA_RE.search(all_details_blob):
         return {
             "status": "BLOCKED",
+            "verdictType": "BLOCKED",
             "blockReasonType": "CAPTCHA_OR_2FA",
             "reason": failed_detail or "Kịch bản bị chặn bởi CAPTCHA, OTP hoặc xác thực hai bước.",
         }
@@ -119,6 +132,7 @@ def classify_case_verdict(
     if failed_idx == 1 and (_UNREACHABLE_RE.search(failed_detail) or main_status in (502, 503, 504)):
         return {
             "status": "BLOCKED",
+            "verdictType": "BLOCKED",
             "blockReasonType": "TARGET_UNREACHABLE",
             "reason": failed_detail or f"Không thể truy cập máy chủ đích (HTTP {main_status}).",
         }
@@ -130,12 +144,14 @@ def classify_case_verdict(
         if redirected_to_login:
             return {
                 "status": "BLOCKED",
+                "verdictType": "BLOCKED",
                 "blockReasonType": "SIGN_IN_BLOCKED",
                 "reason": f"Bị chặn tại trang đăng nhập ({final_path}) — chưa có phiên xác thực hợp lệ để kiểm tra màn hình {target_path}.",
             }
         if failed_idx <= 2 and main_status in (401, 403):
             return {
                 "status": "BLOCKED",
+                "verdictType": "BLOCKED",
                 "blockReasonType": "AUTH_REQUIRED",
                 "reason": f"Màn hình {target_path} yêu cầu quyền truy cập (HTTP {main_status}) trước khi thao tác kịch bản.",
             }
@@ -190,6 +206,7 @@ def classify_case_verdict(
             if verdict == "BLOCKED":
                 return {
                     "status": "BLOCKED",
+                    "verdictType": "BLOCKED",
                     "blockReasonType": str(res.get("blockReasonType") or "PRECONDITION_MISSING"),
                     "reason": str(res.get("reason") or failed_detail or "Bị chặn bởi điều kiện tiên quyết."),
                 }

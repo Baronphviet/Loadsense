@@ -102,12 +102,12 @@ const STAGE_GUIDES = {
     title: 'Chạy Test Cases & Theo dõi Trực tiếp',
     summary: 'Bộ Test Cases đã được lưu vào dự án. Bạn có thể chạy toàn bộ, chạy riêng từng ca chọn lọc ở Sources/Test Cases hoặc gõ /run trong khung chat.',
     checklist: [
-      'Có thể bật Đo thông lượng & Dò điểm nghẽn để phát hiện API chậm khi chịu tải.',
+      'Xem danh sách Test Cases và kiểm tra yêu cầu PRD được ánh xạ.',
       'Sau khi chạy xong, xem ảnh chụp từng bước ở Test Runs và tổng kết ở Insights.',
     ],
     askPrompts: [
       'Khi bấm chạy test thì có tốn nhiều thời gian không và xem trực tiếp ở đâu?',
-      'Đo thông lượng & Dò điểm nghẽn (Knee Point) dùng để kiểm tra điều gì?',
+      'Sự khác nhau giữa trạng thái Bị chặn, Lỗi kịch bản và Lỗi ứng dụng là gì?',
     ],
     actionTab: { id: 'cases', label: 'Mở Test Cases' },
   },
@@ -140,8 +140,8 @@ const TOPIC_GROUPS = [
   },
   {
     id: 'reports-load',
-    label: 'Đọc Kết quả, Lỗi & Điểm nghẽn',
-    articleIds: ['ai-executive-report', 'http-errors-400-500', 'security-findings-guide', 'reading-knee-point'],
+    label: 'Đọc Kết quả & Báo cáo Lỗi',
+    articleIds: ['ai-executive-report', 'http-errors-400-500', 'security-findings-guide'],
   },
 ]
 
@@ -272,7 +272,7 @@ export default function ProjectDocsPanel({
           type="search"
           value={query}
           onChange={e => setQuery(e.target.value)}
-          placeholder="Tra cứu nhanh tài liệu (ví dụ: RBAC, PRD, 400, điểm nghẽn…)"
+          placeholder="Tìm tài liệu…"
           aria-label="Tra cứu nhanh tài liệu hướng dẫn"
         />
         {query && (

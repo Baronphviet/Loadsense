@@ -172,7 +172,7 @@ export default function ProjectBugTicketsPanel({
             type="search"
             value={query}
             onChange={e => setQuery(e.target.value)}
-            placeholder="Tìm theo mã BUG, tiêu đề, case ID hoặc URL…"
+            placeholder="Tìm bug ticket…"
             style={{ maxWidth: 300 }}
           />
           <div className="seg-tabs">

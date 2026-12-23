@@ -1,8 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
-import { api, date, number, statusLabels, terminal } from './api'
+import { api, date, statusLabels } from './api'
 import useTheme from './useTheme'
 import Auth from './components/Auth'
-import Charts from './components/Charts'
 import DocChatDrawer from './components/DocChatDrawer'
 import GetStartedView from './components/GetStartedView'
 import Guide from './components/Guide'
@@ -37,7 +36,6 @@ import {
   SunIcon,
   TrashIcon,
 } from './components/Icons'
-import { compareExecutions, parseAiAnalysis } from './reportModel'
 
 const ROOT_PAGES = [
   ['get-started', 'Bắt đầu', CompassIcon],
@@ -47,6 +45,7 @@ const ROOT_PAGES = [
 ]
 
 const PROJECT_RESOURCE_ITEMS = [
+  ['requirements', 'Yêu cầu (PRD)', BookOpenIcon],
   ['sources', 'Nguồn ngữ cảnh', LayersIcon],
   ['cases', 'Test Cases', FileTextIcon],
   ['runs', 'Test Runs', PlayIcon],
@@ -60,6 +59,7 @@ const TAB_LABELS = {
   setup: 'Thiết lập',
   exploration: 'Khám phá',
   plan: 'Kế hoạch',
+  requirements: 'Yêu cầu',
   sources: 'Sources',
   cases: 'Test Cases',
   runs: 'Test Runs',
@@ -92,17 +92,11 @@ export default function App() {
   const [chatPrompt, setChatPrompt] = useState('')
 
   const [suites, setSuites] = useState([])
-  const [executions, setExecutions] = useState([])
-  const [selectedExecId, setSelectedExecId] = useState(null)
-  const [selectedExecMetrics, setSelectedExecMetrics] = useState([])
-  const [selectedExecReport, setSelectedExecReport] = useState(null)
 
   const [capabilities, setCapabilities] = useState(null)
   const [settings, setSettings] = useState(null)
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [historySearch, setHistorySearch] = useState('')
-  const [compareBaseId, setCompareBaseId] = useState('')
-  const [compareCurrId, setCompareCurrId] = useState('')
   const [busy, setBusy] = useState(false)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
@@ -114,7 +108,6 @@ export default function App() {
     setProjects([])
     setActiveProject(null)
     setSuites([])
-    setExecutions([])
     setCapabilities(null)
     setSettings(null)
     setSettingsOpen(false)
@@ -142,19 +135,16 @@ export default function App() {
     if (!session) return
     setLoading(true)
     try {
-      const [pList, sList, eList, caps, sett] = await Promise.all([
+      const [pList, sList, caps, sett] = await Promise.all([
         api('/projects', { token: session.token }).catch(() => []),
         api('/suites', { token: session.token }),
-        api('/executions', { token: session.token }),
         api('/capabilities', { token: session.token }),
         api('/settings', { token: session.token }),
       ])
       setProjects(pList || [])
       setSuites(sList)
-      setExecutions(eList)
       setCapabilities(caps)
       setSettings(sett)
-      setSelectedExecId(prev => prev || eList[0]?.id || null)
       setError('')
     } catch (e) {
       setError(e.message)
@@ -174,7 +164,7 @@ export default function App() {
       const proj = await api(`/projects/${projectId}`, { token: session.token })
       setActiveProject(proj)
       setActiveSuiteId(runId || proj.runs?.[0]?.id || null)
-      const isResourceTab = t => ['sources', 'cases', 'runs', 'insights'].includes(t)
+      const isResourceTab = t => ['requirements', 'sources', 'cases', 'runs', 'bugs', 'insights', 'knowledge'].includes(t)
       if (targetTab) {
         setOpenProjectPages(isResourceTab(targetTab) ? [targetTab] : [])
         setProjectTab(targetTab)
@@ -204,7 +194,7 @@ export default function App() {
   }, [session])
 
   const openProjectResourcePage = useCallback(tabId => {
-    if (['sources', 'cases', 'runs', 'insights'].includes(tabId)) {
+    if (['requirements', 'sources', 'cases', 'runs', 'bugs', 'insights', 'knowledge'].includes(tabId)) {
       setOpenProjectPages(prev => (prev.includes(tabId) ? prev : [...prev, tabId]))
     }
     setProjectTab(tabId)
@@ -240,20 +230,6 @@ export default function App() {
   }
 
   useEffect(() => { void refresh() }, [refresh])
-
-  useEffect(() => {
-    if (!session || !selectedExecId || page !== 'history') return
-    let active = true
-    Promise.all([
-      api(`/executions/${selectedExecId}/metrics`, { token: session.token }),
-      api(`/executions/${selectedExecId}/report`, { token: session.token }).catch(() => null),
-    ]).then(([m, r]) => {
-      if (!active) return
-      setSelectedExecMetrics(m || [])
-      setSelectedExecReport(r)
-    }).catch(() => {})
-    return () => { active = false }
-  }, [session, selectedExecId, page])
 
   useEffect(() => {
     if (notice) {
@@ -305,20 +281,6 @@ export default function App() {
     }
   }
 
-  async function exportExecCsv(id) {
-    try {
-      const text = await api(`/executions/${id}/metrics.csv`, { token: session.token, raw: true })
-      const url = URL.createObjectURL(new Blob([text], { type: 'text/csv;charset=utf-8;' }))
-      const a = document.createElement('a')
-      a.href = url
-      a.download = `loadsense-metrics-${id.slice(0, 8)}.csv`
-      a.click()
-      URL.revokeObjectURL(url)
-    } catch (e) {
-      setError(e.message)
-    }
-  }
-
   if (!session) {
     return (
       <Auth
@@ -344,8 +306,6 @@ export default function App() {
   const filteredSuites = suites.filter(s =>
     `${s.name} ${s.targetUrl} ${s.promptScope || ''}`.toLowerCase().includes(historySearch.toLowerCase()),
   )
-  const selectedExec = executions.find(e => e.id === selectedExecId) || null
-  const parsedAiReport = selectedExecReport ? parseAiAnalysis(selectedExecReport.summary) : null
 
   return (
     <div className="app-shell">
@@ -708,23 +668,22 @@ export default function App() {
               <div className="page-head">
                 <div>
                   <h1>Lịch sử &amp; Báo cáo</h1>
-                  <p>Xem lại các phiên Kiểm thử Tự hành, tải báo cáo bằng chứng và đối chiếu hiệu năng.</p>
+                  <p>Xem lại các phiên kiểm thử và tải báo cáo.</p>
                 </div>
                 <input
                   type="search"
                   value={historySearch}
                   onChange={e => setHistorySearch(e.target.value)}
-                  placeholder="Tìm theo tên, URL hoặc Prompt…"
+                  placeholder="Tìm phiên chạy…"
                   aria-label="Tìm lịch sử kiểm thử"
-                  style={{ maxWidth: 320 }}
+                  style={{ maxWidth: 280 }}
                 />
               </div>
 
               <section className="surface-card" style={{ padding: 0, overflow: 'hidden' }}>
                 <div className="card-head" style={{ padding: '14px 18px', marginBottom: 0, borderBottom: '1px solid var(--border-hairline)' }}>
                   <div>
-                    <h3>Các phiên Kiểm thử Tự hành ({filteredSuites.length})</h3>
-                    <p>Bấm mở phiên để xem lại toàn bộ ảnh chụp từng bước, bằng chứng lỗ hổng và biểu đồ điểm nghẽn.</p>
+                    <h3>Phiên kiểm thử ({filteredSuites.length})</h3>
                   </div>
                 </div>
                 <div className="table-scroll">
@@ -735,7 +694,6 @@ export default function App() {
                         <th>Trạng thái</th>
                         <th>Test Cases</th>
                         <th>Phát hiện</th>
-                        <th>Đo thông lượng</th>
                         <th>Cập nhật</th>
                         <th />
                       </tr>
@@ -755,7 +713,6 @@ export default function App() {
                           <td><span className={`status-pill ${String(s.runStatus || 'IDLE').toLowerCase()}`}>{statusLabels[s.runStatus] || s.runStatus}</span></td>
                           <td className="mono-num">{s.passedCases}/{s.totalCases} đạt ({s.failedCases} lỗi)</td>
                           <td className="mono-num">{s.totalFindings ?? 0} vấn đề ({s.criticalFindings ?? 0} nghiêm trọng)</td>
-                          <td>{s.loadProbeEnabled ? <span className="mono-badge">{s.loadProbeLevel || 'STANDARD'}</span> : <span style={{ color: 'var(--fg-tertiary)' }}>Không bật</span>}</td>
                           <td style={{ fontSize: 12, color: 'var(--fg-secondary)' }}>{date(s.updatedAt)}</td>
                           <td>
                             <div style={{ display: 'flex', gap: 6, justifyContent: 'flex-end' }}>
@@ -788,83 +745,11 @@ export default function App() {
                 </div>
                 {!filteredSuites.length && (
                   <div className="empty-box" style={{ border: 0 }}>
-                    <strong>Chưa có lịch sử kiểm thử tự hành</strong>
-                    <p>Hãy chạy phiên kiểm thử đầu tiên tại mục Kiểm thử Tự hành.</p>
+                    <strong>Chưa có lịch sử kiểm thử</strong>
+                    <p>Hãy chạy phiên kiểm thử đầu tiên trong Workspace.</p>
                   </div>
                 )}
               </section>
-
-              {executions.length >= 2 && (
-                <ComparePanel
-                  executions={executions}
-                  baseId={compareBaseId}
-                  currId={compareCurrId}
-                  onBaseChange={setCompareBaseId}
-                  onCurrChange={setCompareCurrId}
-                />
-              )}
-
-              {executions.length > 0 && (
-                <section className="surface-card" style={{ padding: 0, overflow: 'hidden' }}>
-                  <div className="card-head" style={{ padding: '14px 18px', marginBottom: 0, borderBottom: '1px solid var(--border-hairline)' }}>
-                    <div>
-                      <h3>Lịch sử Đo tải Chuyên sâu ({executions.length})</h3>
-                      <p>Chọn một lần chạy để xem biểu đồ p95/p99 và xuất CSV.</p>
-                    </div>
-                  </div>
-                  <div className="table-scroll">
-                    <table className="mono-table">
-                      <thead>
-                        <tr>
-                          <th>Bài đo</th>
-                          <th>Trạng thái</th>
-                          <th>Requests</th>
-                          <th>Throughput</th>
-                          <th>p95 / p99</th>
-                          <th>Lỗi</th>
-                          <th />
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {executions.map(e => (
-                          <tr key={e.id}>
-                            <td>
-                              <strong>{e.name}</strong>
-                              <small style={{ display: 'block', color: 'var(--fg-tertiary)', fontFamily: 'var(--font-mono)', fontSize: 11 }}>{e.httpMethod} {e.targetUrl}</small>
-                            </td>
-                            <td><span className={`status-pill ${String(e.status).toLowerCase()}`}>{statusLabels[e.status] || e.status}</span></td>
-                            <td className="mono-num">{number(e.totalRequests)}</td>
-                            <td className="mono-num">{number(e.throughput, 1)} rps</td>
-                            <td className="mono-num">{number(e.p95LatencyMs)} / {number(e.p99LatencyMs)} ms</td>
-                            <td className="mono-num">{number(e.errorRate, 2)}%</td>
-                            <td>
-                              <div style={{ display: 'flex', gap: 6 }}>
-                                <button type="button" className="btn btn-sm" onClick={() => setSelectedExecId(e.id)}>Xem biểu đồ</button>
-                                <button type="button" className="btn btn-sm" onClick={() => exportExecCsv(e.id)} disabled={!terminal(e.status)}>CSV</button>
-                              </div>
-                            </td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-                </section>
-              )}
-
-              {selectedExec && (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-                  <Charts metrics={selectedExecMetrics} theme={theme} />
-                  {parsedAiReport && (
-                    <section className="surface-card">
-                      <h3>Tóm tắt đánh giá</h3>
-                      <p style={{ fontSize: 13, color: 'var(--fg-secondary)', marginTop: 6 }}>{parsedAiReport.summary}</p>
-                      {parsedAiReport.capacitySummary && (
-                        <p style={{ fontSize: 13, marginTop: 6, fontWeight: 500 }}>{parsedAiReport.capacitySummary}</p>
-                      )}
-                    </section>
-                  )}
-                </div>
-              )}
             </div>
           )}
 
@@ -904,52 +789,8 @@ export default function App() {
   )
 }
 
-function ComparePanel({ executions, baseId, currId, onBaseChange, onCurrChange }) {
-  const base = executions.find(e => e.id === baseId) || executions[1]
-  const curr = executions.find(e => e.id === currId) || executions[0]
-  const delta = compareExecutions(base, curr)
-
-  return (
-    <section className="surface-card">
-      <div className="card-head">
-        <div>
-          <h3>So sánh 2 lần đo tải (Baseline vs Current)</h3>
-          <p>Đối chiếu độ trễ và thông lượng trước và sau khi tối ưu mã nguồn.</p>
-        </div>
-        <span className="mono-badge">COMPARE</span>
-      </div>
-      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
-        <label className="field-label">
-          Lần chạy chuẩn (Baseline)
-          <select value={base?.id || ''} onChange={e => onBaseChange(e.target.value)}>
-            {executions.map(e => <option key={e.id} value={e.id}>{e.name} · {date(e.createdAt)}</option>)}
-          </select>
-        </label>
-        <label className="field-label">
-          Lần chạy hiện tại (Current)
-          <select value={curr?.id || ''} onChange={e => onCurrChange(e.target.value)}>
-            {executions.map(e => <option key={e.id} value={e.id}>{e.name} · {date(e.createdAt)}</option>)}
-          </select>
-        </label>
-      </div>
-      {delta && (
-        <div className="kpi-strip" style={{ marginTop: 12 }}>
-          <div className="kpi-tile"><span>Throughput</span><strong>{number(base.throughput, 1)} → {number(curr.throughput, 1)}</strong><small>Chênh {number(delta.throughputDelta, 1)} req/s</small></div>
-          <div className="kpi-tile"><span>Độ trễ p95</span><strong>{number(base.p95LatencyMs)} → {number(curr.p95LatencyMs)} ms</strong><small>Chênh {number(delta.p95DeltaMs)} ms</small></div>
-          <div className="kpi-tile"><span>Độ trễ p99</span><strong>{number(base.p99LatencyMs)} → {number(curr.p99LatencyMs)} ms</strong><small>Chênh {number(delta.p99DeltaMs)} ms</small></div>
-          <div className="kpi-tile"><span>Tỷ lệ lỗi</span><strong>{number(base.errorRate, 2)}% → {number(curr.errorRate, 2)}%</strong><small>Chênh {number(delta.errorRateDelta, 2)}%</small></div>
-        </div>
-      )}
-    </section>
-  )
-}
-
 function SettingsDialog({ token, settings, busy, onClose, onSave }) {
   const [autoAiAnalyze, setAutoAiAnalyze] = useState(settings?.autoAiAnalyze ?? true)
-  const [earlyAnomalyEnabled, setEarlyAnomalyEnabled] = useState(settings?.earlyAnomalyEnabled ?? true)
-  const [anomalyErrorRateThreshold, setAnomalyErrorRateThreshold] = useState(settings?.anomalyErrorRateThreshold ?? 5.0)
-  const [anomalyP95ThresholdMs, setAnomalyP95ThresholdMs] = useState(settings?.anomalyP95ThresholdMs ?? 1000)
-  const [autoStopOnAnomaly, setAutoStopOnAnomaly] = useState(settings?.autoStopOnAnomaly ?? false)
   const [apiKeys, setApiKeys] = useState([])
   const [newKeyName, setNewKeyName] = useState('')
   const [createdSecret, setCreatedSecret] = useState('')
@@ -1020,7 +861,7 @@ function SettingsDialog({ token, settings, busy, onClose, onSave }) {
     <div className="modal-backdrop" onClick={onClose}>
       <section className="modal-card" style={{ maxWidth: 640, maxHeight: '88vh', overflowY: 'auto' }} role="dialog" aria-modal="true" aria-label="Cài đặt hệ thống" onClick={e => e.stopPropagation()}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-          <h2 style={{ fontSize: 18 }}>Cài đặt Bảo vệ, Phân tích &amp; API Key</h2>
+          <h2 style={{ fontSize: 18 }}>Cài đặt &amp; API Key</h2>
           <button type="button" className="btn btn-sm" onClick={onClose}>Đóng</button>
         </div>
 
@@ -1030,34 +871,16 @@ function SettingsDialog({ token, settings, busy, onClose, onSave }) {
             e.preventDefault()
             onSave({
               autoAiAnalyze,
-              earlyAnomalyEnabled,
-              anomalyErrorRateThreshold: Number(anomalyErrorRateThreshold),
-              anomalyP95ThresholdMs: Number(anomalyP95ThresholdMs),
-              autoStopOnAnomaly,
+              earlyAnomalyEnabled: settings?.earlyAnomalyEnabled ?? true,
+              anomalyErrorRateThreshold: Number(settings?.anomalyErrorRateThreshold ?? 5.0),
+              anomalyP95ThresholdMs: Number(settings?.anomalyP95ThresholdMs ?? 1000),
+              autoStopOnAnomaly: settings?.autoStopOnAnomaly ?? false,
             })
           }}
         >
           <label className="check-inline">
             <input type="checkbox" checked={autoAiAnalyze} onChange={e => setAutoAiAnalyze(e.target.checked)} />
             <span>Tự động phân tích chuyên sâu sau khi kết thúc phiên chạy.</span>
-          </label>
-          <label className="check-inline">
-            <input type="checkbox" checked={earlyAnomalyEnabled} onChange={e => setEarlyAnomalyEnabled(e.target.checked)} />
-            <span>Bật phát hiện bất thường sớm khi đo tải.</span>
-          </label>
-          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
-            <label className="field-label">
-              Ngưỡng lỗi cảnh báo (%)
-              <input type="number" step="0.5" min="0.5" max="100" value={anomalyErrorRateThreshold} onChange={e => setAnomalyErrorRateThreshold(e.target.value)} />
-            </label>
-            <label className="field-label">
-              Ngưỡng p95 cảnh báo (ms)
-              <input type="number" step="50" min="50" max="30000" value={anomalyP95ThresholdMs} onChange={e => setAnomalyP95ThresholdMs(e.target.value)} />
-            </label>
-          </div>
-          <label className="check-inline">
-            <input type="checkbox" checked={autoStopOnAnomaly} onChange={e => setAutoStopOnAnomaly(e.target.checked)} />
-            <span>Tự động dừng bảo vệ khi quá ngưỡng 3 chu kỳ liên tiếp.</span>
           </label>
           <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 6 }}>
             <button type="button" className="btn" onClick={onClose}>Hủy</button>
@@ -1070,13 +893,13 @@ function SettingsDialog({ token, settings, busy, onClose, onSave }) {
           <div>
             <h3 style={{ fontSize: 15, marginBottom: 4 }}>API Keys cho CLI &amp; MCP Server</h3>
             <p style={{ fontSize: 12.5, color: 'var(--fg-secondary)' }}>
-              Dùng <code>X-API-Key</code> để kết nối Cursor, Claude Code, Antigravity hoặc GitHub Actions vào LoadSense.
+              Dùng <code>X-API-Key</code> để kết nối Cursor, Claude Code, Antigravity hoặc CI.
             </p>
           </div>
           <div style={{ display: 'flex', gap: 8 }}>
             <input
               type="text"
-              placeholder="Tên API key (ví dụ: Cursor Local / CI)"
+              placeholder="Tên API key…"
               value={newKeyName}
               onChange={e => setNewKeyName(e.target.value)}
               style={{ flex: 1 }}

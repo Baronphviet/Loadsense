@@ -442,6 +442,7 @@ def browser_agent_run_stream(request: BrowserAgentRunRequest):
             environment_type=request.environmentType,
             allow_mutations=request.allowMutations,
             record_traces=request.recordTraces,
+            retry_flaky=request.retryFlaky,
         ):
             yield json.dumps(event, ensure_ascii=False) + "\n"
 
@@ -470,6 +471,7 @@ def browser_agent_run(request: BrowserAgentRunRequest):
         environment_type=request.environmentType,
         allow_mutations=request.allowMutations,
         record_traces=request.recordTraces,
+        retry_flaky=request.retryFlaky,
     ):
         if event.get("type") == "RUN_SUMMARY":
             summary = event

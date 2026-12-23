@@ -149,6 +149,7 @@ class BrowserAgentRunRequest(Contract):
     environmentType: Literal["DEVELOPMENT", "STAGING", "PRODUCTION"] = "STAGING"
     allowMutations: bool = False
     recordTraces: bool = False
+    retryFlaky: bool = False
 
 
 class DocChatMessage(Contract):

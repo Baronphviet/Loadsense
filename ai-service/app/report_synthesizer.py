@@ -111,6 +111,7 @@ def _build_deterministic_report(
     blocked = sum(1 for tc in all_cases if tc.get("status") in ("BLOCKED", "STOPPED"))
     inconclusive = sum(1 for tc in all_cases if tc.get("status") == "INCONCLUSIVE")
     test_errors = sum(1 for tc in all_cases if tc.get("status") == "TEST_ERROR")
+    flaky = sum(1 for tc in all_cases if tc.get("status") == "FLAKY")
 
     pass_rate = round((passed / total_cases) * 100.0, 1) if total_cases > 0 else 0.0
     crit = sum(1 for f in findings if f.get("severity") == "CRITICAL")
@@ -122,7 +123,7 @@ def _build_deterministic_report(
         readiness = "BLOCKED"
     elif failed > 0 or high > 0:
         readiness = "NEEDS_FIX"
-    elif blocked > 0 or inconclusive > 0 or test_errors > 0:
+    elif blocked > 0 or inconclusive > 0 or test_errors > 0 or flaky > 0:
         readiness = "INCOMPLETE"
     else:
         readiness = "READY"
@@ -191,7 +192,9 @@ def _build_deterministic_report(
 
     exec_summary = (
         f"Phiên kiểm thử trên {target_url} hoàn tất {total_cases} test cases "
-        f"({passed} đạt, {blocked} bị chặn, {failed} thất bại, tỷ lệ đạt {pass_rate}%). "
+        f"({passed} đạt, {blocked} bị chặn, {failed} thất bại"
+        + (f", {flaky} chập chờn" if flaky > 0 else "")
+        + f", tỷ lệ đạt {pass_rate}%). "
         f"Ghi nhận {len(findings)} phát hiện kỹ thuật được gom thành {len(issue_clusters)} cụm nguyên nhân gốc "
         f"({crit} Nghiêm trọng, {high} Cao)."
     )
@@ -226,6 +229,8 @@ def _build_deterministic_report(
         recs.append("Xử lý triệt để các cụm lỗi mức Nghiêm trọng/Cao trước khi phát hành.")
     if inconclusive > 0 or test_errors > 0:
         recs.append(f"Rà soát {inconclusive} kịch bản chưa đủ bằng chứng (INCONCLUSIVE) và {test_errors} lỗi kịch bản (TEST_ERROR) để đảm bảo độ tin cậy kiểm thử.")
+    if flaky > 0:
+        recs.append(f"Ổn định hóa {flaky} kịch bản chập chờn (FLAKY) — đã trượt lần đầu nhưng đạt khi chạy lại.")
     if blocked > 0:
         recs.append(f"Khắc phục điều kiện tiên quyết/tài khoản kiểm thử cho {blocked} kịch bản đang bị chặn (BLOCKED).")
     if any(c["triageLabel"] == "SECURITY_RISK" for c in issue_clusters):
@@ -244,6 +249,15 @@ def _build_deterministic_report(
         "blockedCases": blocked,
         "inconclusiveCases": inconclusive,
         "testErrorCases": test_errors,
+        "flakyCases": flaky,
+        "verdictCounts": {
+            "PASSED": passed,
+            "APP_BUG": failed,
+            "TEST_ERROR": test_errors,
+            "BLOCKED": blocked,
+            "INCONCLUSIVE": inconclusive,
+            "FLAKY": flaky,
+        },
         "issueClusters": issue_clusters,
         "useCaseCoverage": coverage,
         "masterFixPrompt": master_prompt,

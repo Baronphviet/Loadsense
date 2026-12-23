@@ -25,13 +25,12 @@ const SLASH_COMMANDS = [
 
 export default function NewProjectWizard({ token, onCreated, onOpenDocs }) {
   const [prompt, setPrompt] = useState('')
-  const [docsOpen, setDocsOpen] = useState(true)
+  const [docsOpen, setDocsOpen] = useState(false)
   const [attachOpen, setAttachOpen] = useState(false)
   const [attachMode, setAttachMode] = useState('docs') // 'docs' | 'github' | 'rbac'
   const [slashOpen, setSlashOpen] = useState(false)
 
   const [githubRepoUrl, setGithubRepoUrl] = useState('')
-  const [githubBranch, setGithubBranch] = useState('')
   const [githubToken, setGithubToken] = useState('')
   const [docsContext, setDocsContext] = useState('')
   const [authRoles, setAuthRoles] = useState([])
@@ -77,7 +76,6 @@ export default function NewProjectWizard({ token, onCreated, onOpenDocs }) {
         body: {
           prompt: text,
           githubRepoUrl: githubRepoUrl.trim() || null,
-          githubBranch: githubBranch.trim() || null,
           githubToken: githubToken.trim() || null,
           docsContext: docsContext.trim() || null,
           authRoles: validRoles,
@@ -114,15 +112,15 @@ export default function NewProjectWizard({ token, onCreated, onOpenDocs }) {
       {/* Left Column: Clean Agent-First Entry (TestSprite-style) */}
       <section className="new-proj-agent-col" aria-label="Khởi tạo dự án mới cùng AI Test Agent">
         <div className="new-proj-col-bar">
-          <span className="mono-badge subtle">NEW PROJECT · AGENT-FIRST DRAFT</span>
+          <span />
           <button
             type="button"
             className="btn btn-sm"
             onClick={() => setDocsOpen(v => !v)}
-            aria-label={docsOpen ? 'Ẩn Khung Tài liệu Cố định' : 'Mở Khung Tài liệu Cố định'}
+            aria-label={docsOpen ? 'Ẩn Tài liệu' : 'Mở Tài liệu'}
           >
             {docsOpen ? <MinimizeIcon size={13} /> : <MaximizeIcon size={13} />}
-            <span>{docsOpen ? 'Ẩn Tài liệu' : 'Mở Tài liệu'}</span>
+            <span>{docsOpen ? 'Ẩn Tài liệu' : 'Tài liệu'}</span>
           </button>
         </div>
 
@@ -130,10 +128,7 @@ export default function NewProjectWizard({ token, onCreated, onOpenDocs }) {
           <div className="new-proj-hero">
             <span className="brand-box" style={{ width: 34, height: 34 }}><BrandMark size={18} /></span>
             <h1>Hôm nay chúng ta kiểm thử gì?</h1>
-            <p>
-              Dán URL ứng dụng, mô tả luồng cần kiểm tra, hoặc hỏi Agent nếu bạn mới bắt đầu.
-              Không có bài kiểm thử nào chạy trước khi bạn xác nhận.
-            </p>
+            <p>Dán URL hoặc mô tả luồng cần kiểm thử. Agent chỉ chạy khi bạn xác nhận.</p>
           </div>
 
           <form className="new-proj-composer-card" onSubmit={handleSubmit}>
@@ -153,7 +148,7 @@ export default function NewProjectWizard({ token, onCreated, onOpenDocs }) {
                   <span className="mono-badge subtle">
                     <GitBranchIcon size={11} />
                     {githubRepoUrl.replace(/^https?:\/\/github\.com\//i, '')}
-                    <button type="button" className="chip-x" aria-label="Bỏ GitHub" onClick={() => { setGithubRepoUrl(''); setGithubBranch(''); setGithubToken('') }}>
+                    <button type="button" className="chip-x" aria-label="Bỏ GitHub" onClick={() => { setGithubRepoUrl(''); setGithubToken('') }}>
                       <XIcon size={11} />
                     </button>
                   </span>
@@ -180,7 +175,7 @@ export default function NewProjectWizard({ token, onCreated, onOpenDocs }) {
                 else if (slashOpen && !e.target.value.startsWith('/')) setSlashOpen(false)
               }}
               onKeyDown={handleKeyDown}
-              placeholder="Dán địa chỉ ứng dụng (ví dụ http://localhost:3000), kho GitHub hoặc đặt câu hỏi cho Agent…"
+              placeholder="Dán URL ứng dụng hoặc mô tả điều cần test…"
               aria-label="Mô tả ứng dụng hoặc đặt câu hỏi cho Test Agent"
             />
 
@@ -219,7 +214,7 @@ export default function NewProjectWizard({ token, onCreated, onOpenDocs }) {
                     </div>
                     <textarea
                       rows={4}
-                      placeholder="Dán nội dung PRD, acceptance criteria hoặc Swagger/OpenAPI JSON…"
+                      placeholder="Dán PRD hoặc OpenAPI…"
                       value={docsContext}
                       onChange={e => setDocsContext(e.target.value)}
                     />
@@ -228,14 +223,11 @@ export default function NewProjectWizard({ token, onCreated, onOpenDocs }) {
 
                 {attachMode === 'github' && (
                   <div className="secret-card-box">
-                    <span style={{ fontSize: 12, fontWeight: 600 }}>Kết nối Kho mã nguồn GitHub</span>
-                    <div style={{ display: 'grid', gridTemplateColumns: '1.6fr 0.7fr', gap: 8 }}>
-                      <input type="url" placeholder="https://github.com/org/repo" value={githubRepoUrl} onChange={e => setGithubRepoUrl(e.target.value)} />
-                      <input type="text" placeholder="Branch (main)" value={githubBranch} onChange={e => setGithubBranch(e.target.value)} />
-                    </div>
+                    <span style={{ fontSize: 12, fontWeight: 600 }}>Kết nối GitHub</span>
+                    <input type="url" placeholder="https://github.com/org/repo" value={githubRepoUrl} onChange={e => setGithubRepoUrl(e.target.value)} />
                     <input
                       type="password"
-                      placeholder="GitHub PAT (chỉ cần nếu Private Repo — mã hóa AES-256-GCM)"
+                      placeholder="Token (nếu repo riêng tư)"
                       value={githubToken}
                       onChange={e => setGithubToken(e.target.value)}
                     />
@@ -245,14 +237,14 @@ export default function NewProjectWizard({ token, onCreated, onOpenDocs }) {
                 {attachMode === 'rbac' && (
                   <div className="secret-card-box">
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                      <span style={{ fontSize: 12, fontWeight: 600 }}>Secret Card · Tài khoản Đăng nhập Test</span>
+                      <span style={{ fontSize: 12, fontWeight: 600 }}>Tài khoản RBAC</span>
                       <button type="button" className="btn btn-sm" onClick={addRoleRow}>+ Thêm vai trò</button>
                     </div>
                     {authRoles.map((r, idx) => (
                       <div key={idx} style={{ display: 'grid', gridTemplateColumns: '0.8fr 1.2fr 1fr 1fr auto', gap: 6, alignItems: 'center' }}>
-                        <input placeholder="Role (admin/user)" value={r.roleName} onChange={e => updateRole(idx, 'roleName', e.target.value)} />
-                        <input placeholder="URL login" value={r.loginUrl} onChange={e => updateRole(idx, 'loginUrl', e.target.value)} />
-                        <input placeholder="Email / Username" value={r.username} onChange={e => updateRole(idx, 'username', e.target.value)} />
+                        <input placeholder="Vai trò" value={r.roleName} onChange={e => updateRole(idx, 'roleName', e.target.value)} />
+                        <input placeholder="URL đăng nhập" value={r.loginUrl} onChange={e => updateRole(idx, 'loginUrl', e.target.value)} />
+                        <input placeholder="Tài khoản" value={r.username} onChange={e => updateRole(idx, 'username', e.target.value)} />
                         <input type="password" placeholder="Mật khẩu" value={r.password} onChange={e => updateRole(idx, 'password', e.target.value)} />
                         <button type="button" className="btn btn-sm btn-danger" onClick={() => removeRole(idx)}>×</button>
                       </div>

@@ -43,6 +43,12 @@ def _classify_cause(
     st = (status or "PLANNED").upper()
     if st == "PASSED":
         return "PASSED_HEALTHY", 0.95, "LOW"
+    if st == "FLAKY":
+        return "FLAKY_TEST", 0.9, "MEDIUM"
+    if st == "TEST_ERROR":
+        return "TEST_SCRIPT_ERROR", 0.92, "MEDIUM"
+    if st == "INCONCLUSIVE":
+        return "INSUFFICIENT_ASSERTION", 0.88, "MEDIUM"
 
     br = (block_reason_type or "").upper()
     if br in ("SIGN_IN_BLOCKED", "AUTH_REQUIRED", "CAPTCHA_OR_2FA", "TARGET_UNREACHABLE", "PRECONDITION_MISSING"):
@@ -239,6 +245,25 @@ def _build_deterministic_diagnosis(
             "1) Bổ sung dữ liệu nền (seed) hoặc bước tạo dữ liệu trước khi kiểm tra thao tác đích.\n"
             "2) Xác minh đúng Environment/Base URL đang chọn.",
             f"[{case_id}] Thiếu tiền điều kiện kiểm thử tại {target_url}",
+        ),
+        "FLAKY_TEST": (
+            f"Kịch bản `{label}` tại `{target_url}` thất bại ở lần chạy đầu nhưng ĐẠT khi chạy lại trên context độc lập.",
+            "1) Kiểm tra điều kiện chờ (wait_for_response / selector ổn định) thay vì thao tác ngay khi trang đang render.\n"
+            "2) Kiểm tra race condition ở API backend hoặc state client khi gọi song song.\n"
+            "3) Chạy lại 2–3 lần để xác nhận mức độ ổn định trước khi phát hành.",
+            f"[{case_id}] Kịch bản chập chờn (Flaky) tại {target_url}",
+        ),
+        "TEST_SCRIPT_ERROR": (
+            f"Kịch bản `{label}` chứa bước kiểm thử DSL không hợp lệ hoặc thiếu tham số bắt buộc.",
+            "1) Rà soát danh sách actionSteps theo chuẩn DSL v2.\n"
+            "2) Sửa hoặc loại bỏ bước báo UNSUPPORTED_STEP_KIND rồi chạy lại.",
+            f"[{case_id}] Lỗi định nghĩa kịch bản test: {label}",
+        ),
+        "INSUFFICIENT_ASSERTION": (
+            f"Kịch bản `{label}` chạy không báo lỗi kỹ thuật nhưng chưa có bước kiểm chứng nghiệp vụ (strong assertion) nào được thực thi.",
+            "1) Bổ sung assertion cụ thể (assert_text, assert_value, assert_api_response, assert_access_denied hoặc assert_semantic).\n"
+            "2) Đảm bảo assertion xác minh đúng kết quả nghiệp vụ kỳ vọng (Zero False PASS).",
+            f"[{case_id}] Thiếu assertion kiểm chứng nghiệp vụ: {label}",
         ),
         "PASSED_HEALTHY": (
             f"Kịch bản `{label}` đã hoàn thành tất cả các bước kiểm chứng mà không phát hiện lỗi.",

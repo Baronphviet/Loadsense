@@ -5,7 +5,6 @@ import {
   ClockIcon,
   CopyIcon,
   FileTextIcon,
-  GaugeIcon,
   GitBranchIcon,
   GlobeIcon,
   LockIcon,
@@ -134,7 +133,6 @@ function renderMessageContent(text) {
 export default function ProjectAgentChat({
   project,
   token,
-  username = '',
   latestRun = null,
   activeRun = null,
   isRunning = false,
@@ -163,15 +161,12 @@ export default function ProjectAgentChat({
   // Temporary attachment drafts (cleared after send so secrets never linger)
   const [attUrl, setAttUrl] = useState('')
   const [attGithubUrl, setAttGithubUrl] = useState('')
-  const [attGithubBranch, setAttGithubBranch] = useState('')
   const [attGithubPat, setAttGithubPat] = useState('')
   const [attDocs, setAttDocs] = useState('')
   const [attRoles, setAttRoles] = useState([{ roleName: 'admin', loginUrl: '', username: '', password: '' }])
 
   // Interactive card state
   const [clarifyAnswers, setClarifyAnswers] = useState({})
-  const [cardEnableProbe, setCardEnableProbe] = useState(false)
-  const [cardProbeLevel, setCardProbeLevel] = useState('STANDARD')
 
   useEffect(() => {
     onBusyChange?.(busy)
@@ -341,7 +336,6 @@ export default function ProjectAgentChat({
     if (attachMode === 'url' && attUrl.trim()) payload.targetUrl = attUrl.trim()
     if (attachMode === 'github' && attGithubUrl.trim()) {
       payload.githubRepoUrl = attGithubUrl.trim()
-      if (attGithubBranch.trim()) payload.githubBranch = attGithubBranch.trim()
       if (attGithubPat.trim()) payload.githubToken = attGithubPat.trim()
     }
     if (attachMode === 'docs' && attDocs.trim()) payload.docsContext = attDocs.trim()
@@ -842,20 +836,6 @@ export default function ProjectAgentChat({
               Xem tab Kế hoạch
             </button>
           </div>
-          <label className="check-inline" style={{ fontSize: 11.5 }}>
-            <input type="checkbox" checked={cardEnableProbe} onChange={e => setCardEnableProbe(e.target.checked)} />
-            <GaugeIcon size={12} />
-            <span>Kèm Đo thông lượng &amp; Dò điểm nghẽn</span>
-          </label>
-          {cardEnableProbe && (
-            <div className="level-pills">
-              {[['QUICK', 'Nhanh'], ['STANDARD', 'Tiêu chuẩn'], ['DEEP', 'Chuyên sâu']].map(([v, lbl]) => (
-                <button key={v} type="button" className={cardProbeLevel === v ? 'active' : ''} onClick={() => setCardProbeLevel(v)}>
-                  {lbl}
-                </button>
-              ))}
-            </div>
-          )}
           <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
             <button type="button" className="btn btn-sm" disabled={busy} onClick={() => void onRejectPlan?.('')}>
               Từ chối
@@ -875,8 +855,8 @@ export default function ProjectAgentChat({
               onClick={() => void onApplyPlan?.({
                 selectedCaseIds: null,
                 runImmediately: true,
-                enableLoadProbe: cardEnableProbe,
-                loadProbeLevel: cardProbeLevel,
+                enableLoadProbe: false,
+                loadProbeLevel: 'STANDARD',
               })}
             >
               <PlayIcon size={12} />
@@ -958,15 +938,10 @@ export default function ProjectAgentChat({
           </div>
         )}
 
-        <div className="prompt-header-bar">
-          <span className="prompt-greeting">
-            Chào <strong>{username || 'bạn'}</strong>, bạn muốn test gì với <strong>{project?.name || 'dự án này'}</strong>?
-          </span>
-          <div className="prompt-stats-bar" aria-label="Thống kê kết quả kiểm thử dự án">
-            <span className="prompt-stat pass">{project?.caseStats?.passed || 0} pass</span>
-            <span className="prompt-stat block">{project?.caseStats?.blocked || 0} block</span>
-            <span className="prompt-stat fail">{project?.caseStats?.failed || 0} fail</span>
-          </div>
+        <div className="prompt-stats-bar" aria-label="Thống kê kết quả kiểm thử dự án" style={{ marginBottom: 4 }}>
+          <span className="prompt-stat pass">{project?.caseStats?.passed || 0} pass</span>
+          <span className="prompt-stat block">{project?.caseStats?.blocked || 0} block</span>
+          <span className="prompt-stat fail">{project?.caseStats?.failed || 0} fail</span>
         </div>
 
         {showSlashMenu && slashMatches.length > 0 && (
@@ -1019,17 +994,13 @@ export default function ProjectAgentChat({
                   GitHub Repository URL
                   <input type="url" placeholder="https://github.com/org/repo" value={attGithubUrl} onChange={e => setAttGithubUrl(e.target.value)} />
                 </label>
-                <label className="field-label">
-                  Branch (tùy chọn)
-                  <input type="text" placeholder="main" value={attGithubBranch} onChange={e => setAttGithubBranch(e.target.value)} />
-                </label>
                 <div className="secret-card-box">
                   <span style={{ fontSize: 11.5, fontWeight: 600, display: 'flex', alignItems: 'center', gap: 6 }}>
-                    <LockIcon size={12} /> Secret Card · GitHub PAT (chỉ cần cho repo Private)
+                    <LockIcon size={12} /> GitHub PAT (tùy chọn)
                   </span>
                   <input
                     type="password"
-                    placeholder="ghp_... (mã hóa AES-256-GCM, bỏ trống nếu public)"
+                    placeholder="Token (nếu private)"
                     value={attGithubPat}
                     onChange={e => setAttGithubPat(e.target.value)}
                   />
@@ -1040,12 +1011,12 @@ export default function ProjectAgentChat({
             {attachMode === 'docs' && (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
                 <label className="field-label">
-                  Tải file PRD / OpenAPI (.md, .txt, .json, .yaml)
+                  Tải file PRD / OpenAPI
                   <input type="file" accept=".md,.txt,.json,.yaml,.yml" onChange={handleDocFile} />
                 </label>
                 <label className="field-label">
-                  Hoặc dán nội dung đặc tả nghiệp vụ / API
-                  <textarea rows={5} placeholder="Mô tả các tính năng, quy tắc nghiệp vụ, tài liệu API…" value={attDocs} onChange={e => setAttDocs(e.target.value)} />
+                  Nội dung đặc tả
+                  <textarea rows={5} placeholder="Dán PRD hoặc OpenAPI…" value={attDocs} onChange={e => setAttDocs(e.target.value)} />
                 </label>
               </div>
             )}
@@ -1053,17 +1024,17 @@ export default function ProjectAgentChat({
             {attachMode === 'rbac' && (
               <div className="secret-card-box">
                 <span style={{ fontSize: 11.5, fontWeight: 600, display: 'flex', alignItems: 'center', gap: 6 }}>
-                  <LockIcon size={12} /> Secret Card · Tài khoản Phân quyền RBAC
+                  <LockIcon size={12} /> Tài khoản RBAC
                 </span>
                 {attRoles.map((role, rIdx) => (
                   <div key={rIdx} style={{ display: 'flex', flexDirection: 'column', gap: 6, paddingTop: rIdx ? 6 : 0, borderTop: rIdx ? '1px solid var(--border-hairline)' : 0 }}>
                     <div style={{ display: 'grid', gridTemplateColumns: '1fr 1.4fr', gap: 6 }}>
-                      <input placeholder="Vai trò (admin / user)" value={role.roleName} onChange={e => setAttRoles(prev => prev.map((x, i) => i === rIdx ? { ...x, roleName: e.target.value } : x))} />
-                      <input placeholder="Login URL (http://.../login)" value={role.loginUrl} onChange={e => setAttRoles(prev => prev.map((x, i) => i === rIdx ? { ...x, loginUrl: e.target.value } : x))} />
+                      <input placeholder="Vai trò" value={role.roleName} onChange={e => setAttRoles(prev => prev.map((x, i) => i === rIdx ? { ...x, roleName: e.target.value } : x))} />
+                      <input placeholder="URL đăng nhập" value={role.loginUrl} onChange={e => setAttRoles(prev => prev.map((x, i) => i === rIdx ? { ...x, loginUrl: e.target.value } : x))} />
                     </div>
                     <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6 }}>
-                      <input placeholder="Username / Email test" value={role.username} onChange={e => setAttRoles(prev => prev.map((x, i) => i === rIdx ? { ...x, username: e.target.value } : x))} />
-                      <input type="password" placeholder="Mật khẩu (che kín)" value={role.password} onChange={e => setAttRoles(prev => prev.map((x, i) => i === rIdx ? { ...x, password: e.target.value } : x))} />
+                      <input placeholder="Tài khoản" value={role.username} onChange={e => setAttRoles(prev => prev.map((x, i) => i === rIdx ? { ...x, username: e.target.value } : x))} />
+                      <input type="password" placeholder="Mật khẩu" value={role.password} onChange={e => setAttRoles(prev => prev.map((x, i) => i === rIdx ? { ...x, password: e.target.value } : x))} />
                     </div>
                   </div>
                 ))}
@@ -1121,7 +1092,7 @@ export default function ProjectAgentChat({
             type="text"
             value={input}
             onChange={e => setInput(e.target.value)}
-            placeholder={busy ? 'Nhập yêu cầu tiếp theo (sẽ xếp hàng chờ lượt)…' : 'Nhắn với Agent, hỏi về tài liệu hoặc gõ / để chọn lệnh…'}
+            placeholder={busy ? 'Thêm yêu cầu vào hàng đợi…' : 'Nhắn Agent hoặc gõ / …'}
             aria-label="Tin nhắn cho Project Testing Agent"
           />
           <button

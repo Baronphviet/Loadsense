@@ -1332,7 +1332,7 @@ public class TestProjectService {
                     String cid = String.valueOf(m.getOrDefault("id", "")).trim();
                     if (cid.isEmpty()) continue;
                     String st = String.valueOf(m.getOrDefault("status", "")).toUpperCase(Locale.ROOT);
-                    if (!Set.of("PASSED", "BLOCKED", "FAILED").contains(st)) continue;
+                    if (!Set.of("PASSED", "BLOCKED", "FAILED", "INCONCLUSIVE", "TEST_ERROR", "FLAKY").contains(st)) continue;
                     Map<String, Object> entry = new LinkedHashMap<>();
                     entry.put("id", cid);
                     entry.put("name", String.valueOf(m.getOrDefault("name", cid)));
@@ -1347,8 +1347,8 @@ public class TestProjectService {
         for (Map<String, Object> e : latestById.values()) {
             String st = String.valueOf(e.get("status"));
             if ("PASSED".equals(st)) passed++;
-            else if ("BLOCKED".equals(st)) blocked++;
-            else if ("FAILED".equals(st)) failed++;
+            else if ("BLOCKED".equals(st) || "INCONCLUSIVE".equals(st) || "TEST_ERROR".equals(st)) blocked++;
+            else if ("FAILED".equals(st) || "FLAKY".equals(st)) failed++;
         }
         return new CaseRegistryResult(
             new ArrayList<>(latestById.values()),
