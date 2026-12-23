@@ -59,6 +59,8 @@ def health():
         "aiEnabled": enabled,
         "modelStatus": "CONFIGURED" if enabled else "NOT_CONFIGURED",
         "modelName": model.model_name() if enabled else None,
+        "provider": model.provider_name() if hasattr(model, "provider_name") else "nvidia",
+        "thinkingEnabled": model.thinking_enabled() if hasattr(model, "thinking_enabled") else False,
         "modelTiers": model.tier_summary() if enabled else {"planner": None, "fast": None, "vision": None},
         "browserAgentEnabled": True,
         "docsEnabled": True,
@@ -431,6 +433,9 @@ def browser_agent_run_stream(request: BrowserAgentRunRequest):
             gate_run=request.gateRun,
             knowledge_items=request.knowledgeItems or None,
             previous_use_cases=request.previousRunUseCases or None,
+            environment_type=request.environmentType,
+            allow_mutations=request.allowMutations,
+            record_traces=request.recordTraces,
         ):
             yield json.dumps(event, ensure_ascii=False) + "\n"
 
@@ -456,6 +461,9 @@ def browser_agent_run(request: BrowserAgentRunRequest):
         gate_run=request.gateRun,
         knowledge_items=request.knowledgeItems or None,
         previous_use_cases=request.previousRunUseCases or None,
+        environment_type=request.environmentType,
+        allow_mutations=request.allowMutations,
+        record_traces=request.recordTraces,
     ):
         if event.get("type") == "RUN_SUMMARY":
             summary = event

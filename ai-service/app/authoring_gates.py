@@ -14,15 +14,9 @@ import json
 import re
 from typing import Any
 
-STRONG_ASSERTION_KINDS = frozenset({
-    "assert_url",
-    "assert_text",
-    "assert_visible",
-    "assert_access_denied",
-    "assert_semantic",
-})
+from .dsl_schema import INTERACTIVE_KINDS, STRONG_ASSERTION_KINDS
 
-INTERACTIVE_ACTION_KINDS = frozenset({"fill", "click", "select", "press"})
+INTERACTIVE_ACTION_KINDS = INTERACTIVE_KINDS
 
 VACUOUS_OUTCOME_PATTERNS = (
     re.compile(r"^(?:it works|no errors?(?: occurred)?|page (?:loads?|loaded|appears|is displayed|works))$", re.IGNORECASE),
@@ -277,24 +271,46 @@ def check_step_depth(use_cases: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+def check_dsl_validity(use_cases: list[dict[str, Any]]) -> dict[str, Any]:
+    """Gate 0: fail immediately if any test case contains an unsupported or invalid DSL v2 step."""
+    invalid_items: list[str] = []
+    warnings: list[str] = []
+    for g in use_cases or []:
+        for tc in g.get("testCases") or []:
+            for idx, s in enumerate(tc.get("actionSteps") or [], start=1):
+                if isinstance(s, dict) and s.get("invalid"):
+                    reason = str(s.get("validationError") or f"Unsupported step '{s.get('kind')}'")
+                    invalid_items.append(f"{tc.get('id')}#{idx}:{s.get('kind')}")
+                    warnings.append(f"{tc.get('id')} bước #{idx} không hợp lệ: {reason}")
+    return {
+        "passed": len(invalid_items) == 0,
+        "invalidCount": len(invalid_items),
+        "invalidSteps": invalid_items[:15],
+        "warnings": warnings[:12],
+    }
+
+
 def evaluate_authoring_gates(
     prompt_scope: str,
     use_cases: list[dict[str, Any]],
     exploration_notes: dict[str, Any] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Run all 4 deterministic authoring keep-gates and return ``(cleaned_groups, gate_report)``."""
+    """Run all deterministic authoring keep-gates and return ``(cleaned_groups, gate_report)``."""
+    dsl_res = check_dsl_validity(use_cases)
     deduped_groups, dedup_res = check_dedup_and_grounding(use_cases, exploration_notes)
     assertion_res = check_assertion_strength(deduped_groups)
     stated_res = check_stated_values(prompt_scope, deduped_groups)
     depth_res = check_step_depth(deduped_groups)
 
     all_warnings = [
+        *dsl_res["warnings"],
         *stated_res["warnings"],
         *assertion_res["warnings"],
         *depth_res["warnings"],
         *dedup_res["warnings"],
     ]
     score = 100
+    score -= dsl_res["invalidCount"] * 25
     score -= len(stated_res["missingValues"]) * 15
     if stated_res["expectedCount"] is not None and stated_res["actualCount"] != stated_res["expectedCount"]:
         score -= 15
@@ -304,13 +320,14 @@ def evaluate_authoring_gates(
     score -= min(15, len(dedup_res["ungroundedSelectors"]) * 3)
     score = max(0, min(100, score))
 
-    passed = stated_res["passed"] and assertion_res["passed"] and depth_res["passed"]
+    passed = dsl_res["passed"] and stated_res["passed"] and assertion_res["passed"] and depth_res["passed"]
     report = {
         "passed": passed,
         "score": score,
         "dedupRemoved": dedup_res["dedupRemoved"],
         "gateRunRecommended": not passed or assertion_res["weakCount"] > 0 or bool(dedup_res["ungroundedSelectors"]),
         "gates": {
+            "dslValidity": dsl_res,
             "statedValues": stated_res,
             "assertionStrength": assertion_res,
             "stepDepth": depth_res,

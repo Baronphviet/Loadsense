@@ -14,6 +14,7 @@ from typing import Any, Iterator
 from urllib.parse import urlparse
 
 from .action_cache import ActionLocatorCache
+from .dsl_schema import is_mutating_step, is_strong_assertion_step
 from .healing_engine import HealingBudget, can_heal_step, reground_step_with_llm
 from .model import NvidiaModel, TokenTracker
 from .product_memory import curate_post_run_memory, select_relevant_memory
@@ -123,8 +124,16 @@ def _extract_uc_clauses(prompt_scope: str) -> list[dict[str, Any]]:
 
 
 def _match_score(text: str, keywords: list[str]) -> int:
+    """Word-boundary keyword match so short words like 'loc' never match 'location'."""
     norm = _strip_accents(text)
-    return sum(1 for kw in keywords if kw in norm)
+    score = 0
+    for kw in keywords:
+        kw_norm = _strip_accents(str(kw or "")).strip()
+        if not kw_norm:
+            continue
+        if re.search(rf"(?<![a-z0-9_]){re.escape(kw_norm)}(?![a-z0-9_])", norm):
+            score += 1
+    return score
 
 
 def build_scoped_test_plan(
@@ -492,39 +501,84 @@ def _build_visited_pages(target_url: str, tc_target_url: str, step_events: list[
 
 def _render_playwright_code(cid: str, tc: dict[str, Any]) -> str:
     has_goto = any(s.get("kind") == "goto" for s in (tc.get("steps") or []))
+    has_api = any(s.get("kind") == "api_request" for s in (tc.get("steps") or []))
     test_title = f"{cid}: {tc.get('name', 'Test case')}"
+    fixtures = "{ page, request }" if has_api else "{ page }"
     pw_lines = [
         "import { test, expect } from '@playwright/test';",
         "",
-        f"test({json.dumps(test_title, ensure_ascii=False)}, async ({{ page }}) => {{",
+        f"test({json.dumps(test_title, ensure_ascii=False)}, async ({fixtures}) => {{",
     ]
     if has_goto:
         pw_lines.append("  let response;")
+
+    def _pw_locator(step: dict[str, Any]) -> str:
+        desc = step.get("descriptor") if isinstance(step.get("descriptor"), dict) else {}
+        if desc.get("testId"):
+            return f"page.getByTestId({json.dumps(str(desc['testId']))})"
+        if desc.get("role") and (desc.get("name") or desc.get("label")):
+            rname = str(desc.get("name") or desc.get("label"))
+            return f"page.getByRole({json.dumps(str(desc['role']))}, {{ name: {json.dumps(rname, ensure_ascii=False)} }})"
+        if desc.get("label"):
+            return f"page.getByLabel({json.dumps(str(desc['label']), ensure_ascii=False)})"
+        if desc.get("placeholder"):
+            return f"page.getByPlaceholder({json.dumps(str(desc['placeholder']), ensure_ascii=False)})"
+        sel = str(step.get("selector") or "")
+        fb = str(step.get("fallbackText") or "")
+        if sel:
+            return f"page.locator({json.dumps(sel)})"
+        return f"page.getByText({json.dumps(fb or 'body', ensure_ascii=False)})"
+
     for s in tc.get("steps") or []:
         kind = s.get("kind")
-        sel = str(s.get("selector") or "")
-        fb = str(s.get("fallbackText") or "")
         if kind == "goto":
             pw_lines.append(f"  response = await page.goto({json.dumps(str(s.get('url', '')))});")
+        elif kind == "reload":
+            pw_lines.append("  response = await page.reload();")
         elif kind == "fill":
-            loc_expr = f"page.locator({json.dumps(sel)})" if sel else f"page.getByPlaceholder({json.dumps(fb or 'input')})"
-            pw_lines.append(f"  await {loc_expr}.first().fill({json.dumps(str(s.get('value', '')), ensure_ascii=False)});")
+            pw_lines.append(f"  await {_pw_locator(s)}.first().fill({json.dumps(str(s.get('value', '')), ensure_ascii=False)});")
+        elif kind == "clear":
+            pw_lines.append(f"  await {_pw_locator(s)}.first().clear();")
+        elif kind == "select":
+            pw_lines.append(f"  await {_pw_locator(s)}.first().selectOption({json.dumps(str(s.get('value', '')), ensure_ascii=False)});")
+        elif kind == "check":
+            pw_lines.append(f"  await {_pw_locator(s)}.first().check();")
+        elif kind == "uncheck":
+            pw_lines.append(f"  await {_pw_locator(s)}.first().uncheck();")
+        elif kind == "hover":
+            pw_lines.append(f"  await {_pw_locator(s)}.first().hover();")
         elif kind == "click":
-            loc_expr = f"page.locator({json.dumps(sel)})" if sel else f"page.getByRole('link', {{ name: {json.dumps(fb or 'button', ensure_ascii=False)} }})"
-            pw_lines.append(f"  await {loc_expr}.first().click();")
+            pw_lines.append(f"  await {_pw_locator(s)}.first().click();")
         elif kind == "press":
-            loc_expr = f"page.locator({json.dumps(sel or 'body')})"
+            loc_expr = _pw_locator(s) if (s.get("selector") or s.get("descriptor") or s.get("fallbackText")) else "page.locator('body')"
             pw_lines.append(f"  await {loc_expr}.first().press({json.dumps(str(s.get('value', 'Enter')))});")
         elif kind == "wait_for":
             ms = min(4000, int(s.get("timeoutMs") or 600))
             pw_lines.append(f"  await page.waitForTimeout({ms});")
+        elif kind == "wait_for_response":
+            pat = str(s.get("urlPattern") or s.get("value") or "")
+            pw_lines.append(f"  await page.waitForResponse(r => r.url().includes({json.dumps(pat)}));")
+        elif kind == "api_request":
+            method = str(s.get("method") or "GET").lower()
+            pw_lines.append(f"  const apiRes = await request.{method}({json.dumps(str(s.get('url', '')))});")
+            if s.get("expectedStatus") is not None:
+                pw_lines.append(f"  expect(apiRes.status()).toBe({json.dumps(s['expectedStatus'])});")
         elif kind == "assert_url":
             pw_lines.append(f"  await expect(page).toHaveURL(new RegExp({json.dumps(re.escape(str(s.get('value', ''))))}, 'i'));")
         elif kind == "assert_text":
             pw_lines.append(f"  await expect(page.locator('body')).toContainText({json.dumps(str(s.get('value', '')), ensure_ascii=False)});")
+        elif kind == "assert_not_text":
+            pw_lines.append(f"  await expect(page.locator('body')).not.toContainText({json.dumps(str(s.get('value', '')), ensure_ascii=False)});")
         elif kind == "assert_visible":
-            loc_expr = f"page.locator({json.dumps(sel)})" if sel else f"page.getByText({json.dumps(fb or 'body', ensure_ascii=False)})"
-            pw_lines.append(f"  await expect({loc_expr}.first()).toBeVisible();")
+            pw_lines.append(f"  await expect({_pw_locator(s)}.first()).toBeVisible();")
+        elif kind == "assert_hidden":
+            pw_lines.append(f"  await expect({_pw_locator(s)}.first()).toBeHidden();")
+        elif kind == "assert_value":
+            pw_lines.append(f"  await expect({_pw_locator(s)}.first()).toHaveValue({json.dumps(str(s.get('value', '')), ensure_ascii=False)});")
+        elif kind == "assert_count":
+            pw_lines.append(f"  await expect({_pw_locator(s)}).toHaveCount({json.dumps(s.get('expectedCount', s.get('value', 0)))});")
+        elif kind == "assert_api_response":
+            pw_lines.append(f"  // API response assertion: {s.get('urlPattern') or ''} status={s.get('expectedStatus')}")
         elif kind == "assert_semantic":
             cond = str(s.get("value") or s.get("label") or "expected condition")
             pw_lines.append(f"  // Semantic assertion verified by LoadSense AI Verifier: {cond}")
@@ -536,6 +590,8 @@ def _render_playwright_code(cid: str, tc: dict[str, Any]) -> str:
                 pw_lines.append(f"  expect(response?.status() ?? 200).toBe({val});")
         elif kind == "assert_no_http_5xx":
             pw_lines.append("  // Verified zero HTTP 5xx network responses during execution")
+        elif s.get("invalid"):
+            pw_lines.append(f"  // INVALID STEP ({kind}): {s.get('validationError', 'unsupported')}")
     pw_lines.append("});")
     return "\n".join(pw_lines)
 
@@ -621,8 +677,14 @@ def stream_autonomous_browser_run(
     gate_run: bool = False,
     knowledge_items: list[dict[str, Any]] | None = None,
     previous_use_cases: list[dict[str, Any]] | None = None,
+    environment_type: str = "STAGING",
+    allow_mutations: bool = False,
+    record_traces: bool = False,
+    trace_dir: str | None = None,
 ) -> Iterator[dict[str, Any]]:
     """Executes real Playwright exploration + hybrid cached/self-healing execution, yielding NDJSON events."""
+    env_type = str(environment_type or "STAGING").strip().upper()
+    prod_read_only = env_type == "PRODUCTION" and not allow_mutations
     model = model or NvidiaModel()
     max_cases = max(1, min(60, int(max_cases or 24)))
     parsed = urlparse(target_url)
@@ -764,14 +826,85 @@ def stream_autonomous_browser_run(
                 main_status = 200
                 last_shot = ""
                 case_ok = True
+                mutation_blocked = False
+                trace_path_for_case = (
+                    str(Path(trace_dir) / f"{cid}.zip")
+                    if (record_traces and trace_dir)
+                    else ""
+                )
                 try:
-                    bridge.call("open_context", {"contextId": ctx_id, "role": role, "allowedHosts": hosts}, timeout_s=20.0)
+                    bridge.call(
+                        "open_context",
+                        {"contextId": ctx_id, "role": role, "allowedHosts": hosts, "recordTrace": bool(record_traces)},
+                        timeout_s=20.0,
+                    )
                     for s_idx, raw_step in enumerate(steps, start=1):
-                        step = dict(raw_step) if isinstance(raw_step, dict) else {"kind": "goto", "url": last_url, "label": str(raw_step)}
+                        step = dict(raw_step) if isinstance(raw_step, dict) else {"kind": "unknown", "label": str(raw_step), "invalid": True, "validationError": "Step must be an object"}
+                        kind = str(step.get("kind") or "").lower()
+
+                        # Stop dependent steps immediately after a precondition/action failure
+                        if prior_failed:
+                            skip_log = {
+                                "stepNumber": s_idx,
+                                "kind": kind,
+                                "action": step.get("label") or kind,
+                                "status": "SKIPPED",
+                                "durationMs": 0,
+                                "detail": "Bỏ qua vì bước tiền đề trước đó đã thất bại hoặc bị chặn.",
+                                "screenshot": last_shot,
+                                "highlightBox": None,
+                                "currentUrl": last_url,
+                            }
+                            step_logs.append(skip_log)
+                            event_queue.put({"event": "step", "caseId": cid, "step": skip_log})
+                            continue
+
+                        # Fail-fast on quarantined invalid DSL step
+                        if step.get("invalid"):
+                            case_ok = False
+                            prior_failed = True
+                            inv_log = {
+                                "stepNumber": s_idx,
+                                "kind": kind,
+                                "action": step.get("label") or kind,
+                                "status": "FAILED",
+                                "errorCode": "UNSUPPORTED_STEP_KIND",
+                                "durationMs": 0,
+                                "detail": str(step.get("validationError") or f"Bước DSL không hợp lệ: {kind}"),
+                                "screenshot": last_shot,
+                                "highlightBox": None,
+                                "currentUrl": last_url,
+                            }
+                            step_logs.append(inv_log)
+                            event_queue.put({"event": "step", "caseId": cid, "step": inv_log})
+                            continue
+
+                        # Production Read-Only Guardrail
+                        if prod_read_only and is_mutating_step(step):
+                            case_ok = False
+                            mutation_blocked = True
+                            prior_failed = True
+                            blk_log = {
+                                "stepNumber": s_idx,
+                                "kind": kind,
+                                "action": step.get("label") or kind,
+                                "status": "BLOCKED",
+                                "errorCode": "MUTATION_BLOCKED_IN_PRODUCTION",
+                                "durationMs": 0,
+                                "detail": f"Chặn thao tác ghi '{kind}' trên môi trường PRODUCTION (bật allowMutations nếu được phép).",
+                                "screenshot": last_shot,
+                                "highlightBox": None,
+                                "currentUrl": last_url,
+                            }
+                            step_logs.append(blk_log)
+                            event_queue.put({"event": "step", "caseId": cid, "step": blk_log})
+                            continue
+
                         elapsed_s = (datetime.now(timezone.utc) - case_started).total_seconds()
                         if elapsed_s > 60.0:
                             timeout_log = {
                                 "stepNumber": s_idx,
+                                "kind": kind,
                                 "action": step.get("label") or f"{step.get('kind')} timeout",
                                 "status": "FAILED",
                                 "durationMs": int(elapsed_s * 1000),
@@ -784,7 +917,6 @@ def stream_autonomous_browser_run(
                             event_queue.put({"event": "step", "caseId": cid, "step": timeout_log})
                             break
 
-                        kind = str(step.get("kind") or "").lower()
                         if kind == "assert_semantic":
                             obs = bridge.call("observe_aria", {"contextId": ctx_id, "includeScreenshot": True}, timeout_s=15.0)
                             ver = verify_semantic_condition(
@@ -805,6 +937,7 @@ def stream_autonomous_browser_run(
                             cite_note = f" | Bằng chứng: {'; '.join(ver['citedEvidence'][:2])}" if ver["citedEvidence"] else ""
                             sem_log = {
                                 "stepNumber": s_idx,
+                                "kind": kind,
                                 "action": step.get("label") or f"assert_semantic: {step.get('value', '')}",
                                 "status": "PASSED" if ver["passed"] else "FAILED",
                                 "durationMs": 0,
@@ -813,6 +946,8 @@ def stream_autonomous_browser_run(
                                 "highlightBox": None,
                                 "currentUrl": str(obs.get("url") or last_url),
                             }
+                            if not ver["passed"]:
+                                case_ok = False
                             step_logs.append(sem_log)
                             event_queue.put({"event": "step", "caseId": cid, "step": sem_log})
                             continue
@@ -850,6 +985,7 @@ def stream_autonomous_browser_run(
                             continue
 
                         step_log = res["stepLog"]
+                        step_log.setdefault("kind", kind)
                         grounding = res.get("grounding") or {}
                         last_url = res.get("currentUrl") or last_url
                         main_status = int(res.get("mainStatus") or main_status)
@@ -920,9 +1056,10 @@ def stream_autonomous_browser_run(
                                 locator_cache.record_verified(last_url, role, step, el_desc)
 
                         interaction_defects.extend(res.get("interactionDefects") or [])
-                        if step_log.get("status") == "FAILED" and kind in ("goto", "fill", "click", "select", "press"):
-                            prior_failed = True
-                            bridge.call("set_prior_failed", {"contextId": ctx_id, "value": True}, timeout_s=5.0)
+                        if step_log.get("status") == "FAILED":
+                            if kind in ("goto", "reload", "fill", "clear", "click", "select", "check", "uncheck", "press", "api_request") or step_log.get("errorCode") == "UNSUPPORTED_STEP_KIND":
+                                prior_failed = True
+                                bridge.call("set_prior_failed", {"contextId": ctx_id, "value": True}, timeout_s=5.0)
                         step_logs.append(step_log)
                         event_queue.put({"event": "step", "caseId": cid, "step": step_log})
                 except PlaywrightBridgeError as exc:
@@ -940,7 +1077,10 @@ def stream_autonomous_browser_run(
                 finally:
                     flushed = {}
                     try:
-                        flushed = bridge.call("flush_and_close_context", {"contextId": ctx_id}, timeout_s=15.0)
+                        flush_params: dict[str, Any] = {"contextId": ctx_id}
+                        if trace_path_for_case:
+                            flush_params["saveTracePath"] = trace_path_for_case
+                        flushed = bridge.call("flush_and_close_context", flush_params, timeout_s=15.0)
                     except Exception:
                         flushed = {}
                     elapsed_ms = int((datetime.now(timezone.utc) - case_started).total_seconds() * 1000)
@@ -950,6 +1090,7 @@ def stream_autonomous_browser_run(
                         "latencyMs": elapsed_ms,
                         "finalUrl": flushed.get("finalUrl") or last_url,
                         "screenshot": flushed.get("screenshot") or last_shot,
+                        "tracePath": flushed.get("tracePath") or "",
                         "stepLogs": step_logs,
                         "interactionDefects": interaction_defects,
                         "dom": flushed.get("dom") or {},
@@ -959,6 +1100,7 @@ def stream_autonomous_browser_run(
                         "failedRequests": flushed.get("failedRequests") or [],
                         "requestCounts": flushed.get("requestCounts") or {},
                         "authBootstrapFailed": str(role or "guest").lower() in failed_roles,
+                        "mutationBlocked": mutation_blocked,
                     }
                     event_queue.put({"event": "case_done", "caseId": cid, "result": done_result})
 
@@ -1088,12 +1230,32 @@ def stream_autonomous_browser_run(
                     case_findings.append(f)
                     yield {"type": "FINDING_DETECTED", "finding": f}
 
-            has_step_fail = any(s["status"] == "FAILED" for s in step_events)
+            has_step_fail = any(s["status"] in ("FAILED", "BLOCKED") for s in step_events)
             has_blocking_finding = any(
                 f["domain"] in ("HTTP_CONTRACT", "SPA_RUNTIME") and f["severity"] in ("CRITICAL", "HIGH")
                 for f in case_findings
             )
-            case_passed = not has_step_fail and not has_blocking_finding
+            has_test_error = any(
+                s.get("errorCode") == "UNSUPPORTED_STEP_KIND" for s in step_events
+            ) or any(isinstance(s, dict) and s.get("invalid") for s in (tc.get("steps") or []))
+            strong_asserts_passed = 0
+            for s_idx, s_ev in enumerate(step_events):
+                if s_ev.get("status") != "PASSED":
+                    continue
+                src_step = tc["steps"][s_idx] if s_idx < len(tc["steps"]) and isinstance(tc["steps"][s_idx], dict) else {}
+                probe_step = src_step if src_step.get("kind") else {"kind": s_ev.get("kind", "")}
+                if is_strong_assertion_step(probe_step):
+                    strong_asserts_passed += 1
+            tc_cat = str(tc.get("category") or "FUNCTIONAL").upper()
+            has_interactive = any(
+                isinstance(s, dict) and str(s.get("kind") or "").lower() in ("fill", "clear", "select", "check", "uncheck", "click", "press", "api_request")
+                for s in (tc.get("steps") or [])
+            )
+            requires_strong = tc_cat in ("FUNCTIONAL", "AUTH_RBAC", "FORM_BOUNDARY", "API_CONTRACT") and (
+                planned_cases is not None or has_interactive
+            )
+
+            case_passed = not has_step_fail and not has_blocking_finding and not has_test_error
             main_status = int(done_payload.get("status", 200) or 200)
             latency_ms = int(done_payload.get("latencyMs", 0) or 0)
             final_url = done_payload.get("finalUrl", tc["targetUrl"])
@@ -1108,6 +1270,10 @@ def stream_autonomous_browser_run(
                 exchanges=done_payload.get("exchanges") or [],
                 console_errors=done_payload.get("consoleErrors") or [],
                 auth_bootstrap_failed=bool(done_payload.get("authBootstrapFailed", False)),
+                strong_assertions_passed=strong_asserts_passed,
+                requires_strong_assertion=requires_strong,
+                has_test_error=has_test_error,
+                mutation_blocked=bool(done_payload.get("mutationBlocked", False)),
                 model=model,
                 redactor=redactor,
                 tracker=tracker,
@@ -1116,13 +1282,13 @@ def stream_autonomous_browser_run(
             block_reason_type = verdict_info.get("blockReasonType")
 
             failure_summary = None
-            if not case_passed:
-                if final_status == "BLOCKED":
-                    failure_summary = verdict_info.get("reason") or "Kịch bản bị chặn bởi điều kiện tiên quyết."
+            if final_status != "PASSED":
+                if final_status in ("BLOCKED", "TEST_ERROR", "INCONCLUSIVE"):
+                    failure_summary = verdict_info.get("reason") or f"Trạng thái: {final_status}"
                 elif case_findings:
                     failure_summary = case_findings[0]["title"]
                 else:
-                    failed_step = next((s for s in step_events if s["status"] == "FAILED"), None)
+                    failed_step = next((s for s in step_events if s["status"] in ("FAILED", "BLOCKED")), None)
                     failure_summary = failed_step["detail"] if failed_step else f"HTTP {main_status}"
 
             pw_code = _render_playwright_code(cid, tc)
@@ -1132,7 +1298,7 @@ def stream_autonomous_browser_run(
                 (f for f in case_findings if f["domain"] in ("HTTP_CONTRACT", "SPA_RUNTIME") and f["severity"] in ("CRITICAL", "HIGH")),
                 None,
             )
-            if case_passed:
+            if final_status == "PASSED":
                 diag = {
                     "previewSummary": (
                         f"{tc['name']} — {final_url} (HTTP {main_status}, {latency_ms} ms). "
@@ -1144,6 +1310,24 @@ def stream_autonomous_browser_run(
                         f"Không có lỗi chức năng. (Xem tab Bằng chứng cho {len(case_findings)} khuyến nghị bảo mật/hiệu năng thụ động nếu cần tối ưu thêm.)"
                         if case_findings else "Không cần chỉnh sửa."
                     ),
+                    "fixPrompt": "",
+                    "aiGenerated": False,
+                }
+            elif final_status == "INCONCLUSIVE":
+                diag = {
+                    "previewSummary": f"{tc['name']} — {final_url} (HTTP {main_status}, {latency_ms} ms). Chưa đủ bằng chứng kiểm chứng nghiệp vụ.",
+                    "error": failure_summary or "Thiếu strong assertion kiểm chứng kết quả nghiệp vụ.",
+                    "cause": "Kịch bản chạy không lỗi kỹ thuật nhưng không có assertion nghiệp vụ thực sự (Zero False PASS).",
+                    "fix": "Bổ sung assertion cụ thể (assert_text, assert_value, assert_api_response, assert_access_denied hoặc assert_semantic).",
+                    "fixPrompt": "",
+                    "aiGenerated": False,
+                }
+            elif final_status == "TEST_ERROR":
+                diag = {
+                    "previewSummary": f"{tc['name']} — Lỗi định nghĩa kịch bản kiểm thử (DSL v2).",
+                    "error": failure_summary or "Bước kiểm thử không hợp lệ.",
+                    "cause": "Kịch bản chứa bước DSL chưa hỗ trợ hoặc thiếu tham số bắt buộc.",
+                    "fix": "Kiểm tra lại danh sách actionSteps theo chuẩn DSL v2.",
                     "fixPrompt": "",
                     "aiGenerated": False,
                 }
@@ -1162,7 +1346,13 @@ def stream_autonomous_browser_run(
                 }
 
             visited = _build_visited_pages(target_url, tc["targetUrl"], step_events, final_url)
-            triage_category = None if case_passed else ("AUTH_OR_ENV_BLOCKED" if final_status == "BLOCKED" else classify_triage_category(case_findings, step_events, done_payload))
+            triage_category = (
+                None if final_status == "PASSED"
+                else ("TEST_ERROR" if final_status == "TEST_ERROR"
+                      else ("INCONCLUSIVE" if final_status == "INCONCLUSIVE"
+                            else ("AUTH_OR_ENV_BLOCKED" if final_status == "BLOCKED"
+                                  else classify_triage_category(case_findings, step_events, done_payload))))
+            )
 
             completed_case = {
                 "id": cid,
@@ -1173,6 +1363,9 @@ def stream_autonomous_browser_run(
                 "httpMethod": tc["httpMethod"],
                 "steps": [s.get("label", "") for s in tc["steps"]],
                 "status": final_status,
+                "verdictType": verdict_info.get("verdictType", final_status),
+                "strongAssertionsPassed": strong_asserts_passed,
+                "tracePath": done_payload.get("tracePath") or "",
                 "blockReasonType": block_reason_type,
                 "triageCategory": triage_category,
                 "lastRunAt": datetime.now(timezone.utc).isoformat(),

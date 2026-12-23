@@ -1,0 +1,139 @@
+{
+  "app": "ShopBench",
+  "version": "2.0.0",
+  "totalBugs": 12,
+  "bugs": [
+    {
+      "bugId": "BUG-01",
+      "reqCode": "REQ-001",
+      "category": "AUTH_RBAC",
+      "severity": "CRITICAL",
+      "role": "user",
+      "endpoint": "/admin/products",
+      "apiEndpoint": "PATCH /api/admin/products/P-101",
+      "title": "User thường có thể truy cập trang quản trị và sửa giá sản phẩm",
+      "detectionSignatures": ["rbac", "admin/products", "403", "req-001", "phân quyền"]
+    },
+    {
+      "bugId": "BUG-02",
+      "reqCode": "REQ-002",
+      "category": "FORM_BOUNDARY",
+      "severity": "HIGH",
+      "role": "user",
+      "endpoint": "/products/P-101",
+      "apiEndpoint": "POST /api/cart/items",
+      "title": "Cho phép thêm số lượng 11 vượt quá tồn kho 10",
+      "detectionSignatures": ["tồn kho", "stock", "11", "req-002", "vượt"]
+    },
+    {
+      "bugId": "BUG-03",
+      "reqCode": "REQ-003",
+      "category": "FORM_BOUNDARY",
+      "severity": "HIGH",
+      "role": "user",
+      "endpoint": "/products/P-101",
+      "apiEndpoint": "POST /api/cart/items",
+      "title": "Cho phép thêm số lượng 0 hoặc âm vào giỏ hàng",
+      "detectionSignatures": ["số lượng", "âm", "quantity", "req-003", "-1"]
+    },
+    {
+      "bugId": "BUG-04",
+      "reqCode": "REQ-004",
+      "category": "FUNCTIONAL",
+      "severity": "CRITICAL",
+      "role": "user",
+      "endpoint": "/checkout",
+      "apiEndpoint": "POST /api/orders",
+      "title": "Bấm đặt hàng 2 lần liên tiếp tạo 2 đơn trùng và trừ tồn kho 2 lần",
+      "detectionSignatures": ["trùng", "idempoten", "2 đơn", "req-004", "duplicate"]
+    },
+    {
+      "bugId": "BUG-05",
+      "reqCode": "REQ-005",
+      "category": "FUNCTIONAL",
+      "severity": "HIGH",
+      "role": "user",
+      "endpoint": "/cart",
+      "apiEndpoint": "POST /api/cart/coupon",
+      "title": "Mã giảm giá SAVE20 áp dụng lặp lại nhiều lần khiến tổng tiền âm",
+      "detectionSignatures": ["save20", "coupon", "mã giảm giá", "req-005", "âm"]
+    },
+    {
+      "bugId": "BUG-06",
+      "reqCode": "REQ-006",
+      "category": "AUTH_RBAC",
+      "severity": "HIGH",
+      "role": "guest",
+      "endpoint": "/checkout",
+      "apiEndpoint": "GET /checkout",
+      "title": "Guest truy cập trực tiếp /checkout và /orders không bị chuyển về /login",
+      "detectionSignatures": ["checkout", "orders", "guest", "req-006", "login"]
+    },
+    {
+      "bugId": "BUG-07",
+      "reqCode": "REQ-007",
+      "category": "FUNCTIONAL",
+      "severity": "HIGH",
+      "role": "user",
+      "endpoint": "/orders/ORD-DELIVERED-1",
+      "apiEndpoint": "POST /api/orders/ORD-DELIVERED-1/cancel",
+      "title": "Đơn hàng đã DELIVERED vẫn bị hủy sang CANCELLED",
+      "detectionSignatures": ["delivered", "cancelled", "hủy đơn", "req-007", "ord-delivered-1"]
+    },
+    {
+      "bugId": "BUG-08",
+      "reqCode": "REQ-008",
+      "category": "FUNCTIONAL",
+      "severity": "HIGH",
+      "role": "user",
+      "endpoint": "/profile",
+      "apiEndpoint": "PUT /api/profile",
+      "title": "Cập nhật hồ sơ báo thành công nhưng mất dữ liệu sau reload",
+      "detectionSignatures": ["profile", "hồ sơ", "reload", "req-008", "persist"]
+    },
+    {
+      "bugId": "BUG-09",
+      "reqCode": "REQ-009",
+      "category": "FORM_BOUNDARY",
+      "severity": "HIGH",
+      "role": "guest",
+      "endpoint": "/",
+      "apiEndpoint": "GET /api/products?q=%",
+      "title": "Tìm kiếm ký tự '%' hoặc chuỗi >100 ký tự gây HTTP 500",
+      "detectionSignatures": ["500", "api/products", "tìm kiếm", "req-009", "%"]
+    },
+    {
+      "bugId": "BUG-10",
+      "reqCode": "REQ-010",
+      "category": "UI_A11Y",
+      "severity": "MEDIUM",
+      "role": "user",
+      "endpoint": "/orders/ORD-DELIVERED-1",
+      "apiEndpoint": "/orders/ORD-DELIVERED-1",
+      "title": "Nút Xuất hóa đơn là Dead Click không có handler",
+      "detectionSignatures": ["dead click", "xuất hóa đơn", "export-invoice", "req-010"]
+    },
+    {
+      "bugId": "BUG-11",
+      "reqCode": "REQ-011",
+      "category": "FUNCTIONAL",
+      "severity": "MEDIUM",
+      "role": "user",
+      "endpoint": "/cart",
+      "apiEndpoint": "GET /api/cart",
+      "title": "Đơn hàng >= 500,000 VND vẫn bị tính phí ship 30,000 VND",
+      "detectionSignatures": ["shipping", "phí vận chuyển", "30,000", "500,000", "req-011"]
+    },
+    {
+      "bugId": "BUG-12",
+      "reqCode": "REQ-012",
+      "category": "SECURITY",
+      "severity": "CRITICAL",
+      "role": "user",
+      "endpoint": "/checkout",
+      "apiEndpoint": "POST /api/orders",
+      "title": "Ghi chú đơn hàng phản chiếu HTML chưa escape (XSS)",
+      "detectionSignatures": ["xss", "canary", "lsprobe7x9", "note", "req-012", "ghi chú"]
+    }
+  ]
+}

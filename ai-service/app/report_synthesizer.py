@@ -107,8 +107,10 @@ def _build_deterministic_report(
     all_cases = [tc for g in (use_cases or []) for tc in (g.get("testCases") or [])]
     total_cases = len(all_cases)
     passed = sum(1 for tc in all_cases if tc.get("status") == "PASSED")
-    failed = sum(1 for tc in all_cases if tc.get("status") == "FAILED")
+    failed = sum(1 for tc in all_cases if tc.get("status") in ("FAILED", "APP_BUG"))
     blocked = sum(1 for tc in all_cases if tc.get("status") in ("BLOCKED", "STOPPED"))
+    inconclusive = sum(1 for tc in all_cases if tc.get("status") == "INCONCLUSIVE")
+    test_errors = sum(1 for tc in all_cases if tc.get("status") == "TEST_ERROR")
 
     pass_rate = round((passed / total_cases) * 100.0, 1) if total_cases > 0 else 0.0
     crit = sum(1 for f in findings if f.get("severity") == "CRITICAL")
@@ -116,12 +118,12 @@ def _build_deterministic_report(
     med = sum(1 for f in findings if f.get("severity") == "MEDIUM")
 
     score = max(0, min(100, int(round(pass_rate - crit * 18 - high * 9 - med * 3))))
-    if total_cases == 0:
-        readiness = "BLOCKED"
-    elif crit > 0 or pass_rate < 60:
+    if total_cases == 0 or crit > 0 or (failed > 0 and pass_rate < 60):
         readiness = "BLOCKED"
     elif failed > 0 or high > 0:
         readiness = "NEEDS_FIX"
+    elif blocked > 0 or inconclusive > 0 or test_errors > 0:
+        readiness = "INCOMPLETE"
     else:
         readiness = "READY"
 
@@ -222,10 +224,12 @@ def _build_deterministic_report(
     recs = []
     if crit + high > 0:
         recs.append("Xử lý triệt để các cụm lỗi mức Nghiêm trọng/Cao trước khi phát hành.")
+    if inconclusive > 0 or test_errors > 0:
+        recs.append(f"Rà soát {inconclusive} kịch bản chưa đủ bằng chứng (INCONCLUSIVE) và {test_errors} lỗi kịch bản (TEST_ERROR) để đảm bảo độ tin cậy kiểm thử.")
+    if blocked > 0:
+        recs.append(f"Khắc phục điều kiện tiên quyết/tài khoản kiểm thử cho {blocked} kịch bản đang bị chặn (BLOCKED).")
     if any(c["triageLabel"] == "SECURITY_RISK" for c in issue_clusters):
         recs.append("Bổ sung các header bảo mật (CSP, HSTS, X-Frame-Options) và cờ HttpOnly/Secure cho cookie phiên.")
-    if not bottleneck_report:
-        recs.append("Bật tùy chọn Đo thông lượng & Dò điểm nghẽn ở lần chạy tới để kiểm tra ngưỡng chịu tải thực tế.")
     if not recs:
         recs.append("Duy trì bộ kiểm thử hồi quy định kỳ sau mỗi lần cập nhật mã nguồn.")
 
@@ -238,6 +242,8 @@ def _build_deterministic_report(
         "passedCases": passed,
         "failedCases": failed,
         "blockedCases": blocked,
+        "inconclusiveCases": inconclusive,
+        "testErrorCases": test_errors,
         "issueClusters": issue_clusters,
         "useCaseCoverage": coverage,
         "masterFixPrompt": master_prompt,
@@ -366,14 +372,10 @@ def synthesize_ai_run_report(
         )
         if ai_out.get("executiveSummary"):
             base["executiveSummary"] = str(ai_out["executiveSummary"]).strip()
-        crit_cnt = sum(1 for f in findings if f.get("severity") == "CRITICAL")
-        high_cnt = sum(1 for f in findings if f.get("severity") == "HIGH")
-        rr = str(ai_out.get("releaseReadiness", "")).upper()
-        if rr in ("READY", "NEEDS_FIX", "BLOCKED"):
-            if base["totalCases"] > 0 and base["failedCases"] == 0 and crit_cnt == 0 and high_cnt == 0:
-                base["releaseReadiness"] = "READY"
-            else:
-                base["releaseReadiness"] = rr
+        # Deterministic readiness lock: LLM is NEVER allowed to overwrite releaseReadiness.
+        rr = str(ai_out.get("releaseReadiness", "")).upper().strip()
+        if rr in ("READY", "NEEDS_FIX", "BLOCKED", "INCOMPLETE"):
+            base["llmSuggestedReadiness"] = rr
         insights_map = {item["clusterId"]: item for item in (ai_out.get("clusterInsights") or []) if item.get("clusterId")}
         for c in base["issueClusters"]:
             ins = insights_map.get(c["clusterId"])

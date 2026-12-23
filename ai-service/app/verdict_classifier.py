@@ -1,7 +1,10 @@
-"""3-State Verdict Classifier: PASSED | BLOCKED | FAILED.
+"""Multi-State Verdict Classifier: PASSED | BLOCKED | FAILED | TEST_ERROR | INCONCLUSIVE.
 
-Separates precondition / environment / sign-in / CAPTCHA blocks (``BLOCKED``)
-from genuine application defects (``FAILED``).
+Enforces Zero False PASS:
+- Invalid/unsupported DSL steps return ``TEST_ERROR``.
+- Functional tests without any executed strong business assertion return ``INCONCLUSIVE``.
+- Precondition / environment / sign-in / CAPTCHA / Production read-only guards return ``BLOCKED``.
+- Confirmed defects return ``FAILED`` with ``verdictType='APP_BUG'``.
 """
 from __future__ import annotations
 
@@ -31,13 +34,58 @@ def classify_case_verdict(
     exchanges: list[dict[str, Any]] | None = None,
     console_errors: list[str] | None = None,
     auth_bootstrap_failed: bool = False,
+    strong_assertions_passed: int | None = None,
+    requires_strong_assertion: bool = False,
+    has_test_error: bool = False,
+    mutation_blocked: bool = False,
     model: NvidiaModel | None = None,
     redactor: SecretRedactor | None = None,
     tracker: TokenTracker | None = None,
 ) -> dict[str, Any]:
-    """Classify test outcome cleanly into PASSED, BLOCKED, or FAILED."""
+    """Classify test outcome cleanly into PASSED, BLOCKED, TEST_ERROR, INCONCLUSIVE, or FAILED."""
+    # 0. Explicit TEST_ERROR (invalid/unsupported DSL step)
+    if has_test_error or any(str(s.get("errorCode") or "").upper() == "UNSUPPORTED_STEP_KIND" for s in (step_logs or [])):
+        err_step = next(
+            (s for s in (step_logs or []) if str(s.get("errorCode") or "").upper() == "UNSUPPORTED_STEP_KIND"),
+            None,
+        )
+        return {
+            "status": "TEST_ERROR",
+            "verdictType": "TEST_ERROR",
+            "blockReasonType": "INVALID_STEP_DSL",
+            "reason": str((err_step or {}).get("detail") or "Kịch bản chứa bước DSL không hợp lệ hoặc chưa được hỗ trợ."),
+        }
+
+    # 0b. Production read-only guardrail blocked a mutating step
+    if mutation_blocked or any(str(s.get("errorCode") or "").upper() == "MUTATION_BLOCKED_IN_PRODUCTION" for s in (step_logs or [])):
+        blk_step = next(
+            (s for s in (step_logs or []) if str(s.get("errorCode") or "").upper() == "MUTATION_BLOCKED_IN_PRODUCTION"),
+            None,
+        )
+        return {
+            "status": "BLOCKED",
+            "verdictType": "BLOCKED",
+            "blockReasonType": "MUTATION_BLOCKED_IN_PRODUCTION",
+            "reason": str((blk_step or {}).get("detail") or "Đã chặn thao tác ghi dữ liệu trên môi trường PRODUCTION."),
+        }
+
     if case_ok:
-        return {"status": "PASSED", "blockReasonType": None, "reason": ""}
+        # Zero False PASS guard: semantic verifier inconclusive or missing strong assertion
+        if any(str(s.get("detail") or "").startswith("[INCONCLUSIVE]") for s in (step_logs or [])):
+            return {
+                "status": "INCONCLUSIVE",
+                "verdictType": "INCONCLUSIVE",
+                "blockReasonType": "SEMANTIC_INCONCLUSIVE",
+                "reason": "Kiểm chứng ngữ nghĩa (assert_semantic) không đủ bằng chứng để kết luận PASSED.",
+            }
+        if requires_strong_assertion and strong_assertions_passed is not None and strong_assertions_passed <= 0:
+            return {
+                "status": "INCONCLUSIVE",
+                "verdictType": "INCONCLUSIVE",
+                "blockReasonType": "MISSING_BUSINESS_ASSERTION",
+                "reason": "Kịch bản không có bước kiểm chứng nghiệp vụ (strong assertion) nào được thực thi.",
+            }
+        return {"status": "PASSED", "verdictType": "PASSED", "blockReasonType": None, "reason": ""}
 
     role = str(test_case.get("role") or "guest").strip().lower()
     category = str(test_case.get("category") or "FUNCTIONAL").strip().upper()
@@ -154,6 +202,7 @@ def classify_case_verdict(
         reason = str(findings[0].get("title") or "")
     return {
         "status": "FAILED",
+        "verdictType": "APP_BUG",
         "blockReasonType": None,
         "reason": reason or f"HTTP {main_status}",
     }

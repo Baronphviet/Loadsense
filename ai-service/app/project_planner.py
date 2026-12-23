@@ -7,6 +7,7 @@ import re
 from typing import Any
 from urllib.parse import urljoin, urlparse
 from .authoring_gates import evaluate_authoring_gates
+from .dsl_schema import validate_and_normalize_step
 from .model import NvidiaModel
 from .product_memory import select_relevant_memory
 from .safety import SecretRedactor, wrap_untrusted_observation
@@ -259,48 +260,8 @@ def analyze_project_and_ask_questions(
 
 
 def _to_action_step(raw_step: dict[str, Any], base_url: str) -> dict[str, Any]:
-    kind = str(raw_step.get("kind", "goto")).lower()
-    allowed_kinds = {
-        "goto", "fill", "select", "click", "press", "wait_for",
-        "assert_url", "assert_text", "assert_visible", "assert_status",
-        "assert_no_http_5xx", "assert_access_denied", "assert_semantic",
-    }
-    if kind not in allowed_kinds:
-        kind = "goto"
-    step: dict[str, Any] = {
-        "kind": kind,
-        "label": str(raw_step.get("label") or f"{kind} {raw_step.get('url') or raw_step.get('selector') or raw_step.get('value') or ''}").strip(),
-    }
-    if raw_step.get("intent"):
-        step["intent"] = str(raw_step["intent"]).strip()[:200]
-    if raw_step.get("ref"):
-        step["ref"] = str(raw_step["ref"]).strip()[:32]
-    if isinstance(raw_step.get("descriptor"), dict) and raw_step["descriptor"]:
-        step["descriptor"] = {
-            k: str(v).strip()[:140]
-            for k, v in raw_step["descriptor"].items()
-            if k in ("role", "name", "label", "placeholder", "testId", "ancestorText", "cssHint") and v
-        }
-    if raw_step.get("timeoutMs") is not None:
-        try:
-            step["timeoutMs"] = max(100, min(10000, int(raw_step["timeoutMs"])))
-        except (TypeError, ValueError):
-            pass
-    if raw_step.get("url"):
-        step["url"] = urljoin(base_url, str(raw_step["url"]))
-    elif kind == "goto":
-        step["url"] = base_url
-    if raw_step.get("selector"):
-        step["selector"] = str(raw_step["selector"])
-    if raw_step.get("fallbackText"):
-        step["fallbackText"] = str(raw_step["fallbackText"])
-    if raw_step.get("value") is not None:
-        step["value"] = str(raw_step["value"])
-    if raw_step.get("checkDeadClick"):
-        step["checkDeadClick"] = bool(raw_step["checkDeadClick"])
-    if raw_step.get("allowErrorStatus"):
-        step["allowErrorStatus"] = bool(raw_step["allowErrorStatus"])
-    return step
+    """Normalize a raw action step strictly via DSL v2 without rewriting unknown kinds to ``goto``."""
+    return validate_and_normalize_step(raw_step, base_url, strict=False)
 
 
 def _deterministic_dynamic_plan(
@@ -907,6 +868,8 @@ def generate_dynamic_test_plan(
         prompt_scope=prompt_scope,
     )
     groups = _to_suite_groups(fallback_groups, base_url)
+    plan_source = "DETERMINISTIC_FALLBACK"
+    fallback_reason: str | None = "AI model chưa được cấu hình"
 
     if model.is_configured():
         redactor = SecretRedactor.from_context(auth_roles=auth_roles)
@@ -1021,7 +984,7 @@ def generate_dynamic_test_plan(
                     ),
                 },
                 schema,
-                max_tokens=3072,
+                max_tokens=8192,
                 tier="planner",
                 context_block=ctx_block,
                 redactor=redactor,
@@ -1030,7 +993,12 @@ def generate_dynamic_test_plan(
             if ai_groups:
                 groups = ai_groups
                 spec = ai_out.get("normalizedSpec") or spec
+                plan_source = "LLM"
+                fallback_reason = None
+            else:
+                fallback_reason = "LLM trả về danh sách useCases rỗng"
         except Exception as exc:
+            fallback_reason = str(exc)[:260]
             logger.warning("Dynamic plan LLM fallback triggered: %s", exc)
 
     groups, reuse_meta = filter_and_reuse_project_cases(
@@ -1042,6 +1010,8 @@ def generate_dynamic_test_plan(
     diff_summary = compute_plan_diff(previous_groups or [], groups)
     diff_summary["gateReport"] = gate_report
     diff_summary["caseReuse"] = reuse_meta
+    diff_summary["planSource"] = plan_source
+    diff_summary["fallbackReason"] = fallback_reason
     return spec, groups, diff_summary
 
 
@@ -1059,6 +1029,8 @@ def refine_test_plan(
     old_groups = copy.deepcopy(current_groups or [])
     new_groups = copy.deepcopy(current_groups or [])
     summary_msg = "Đã cập nhật kế hoạch kiểm thử theo yêu cầu của bạn."
+    plan_source = "DETERMINISTIC_FALLBACK"
+    fallback_reason: str | None = "AI model chưa được cấu hình"
 
     if model.is_configured():
         redactor = SecretRedactor.from_context(auth_roles=auth_roles)
@@ -1125,7 +1097,7 @@ def refine_test_plan(
                     "currentUseCases": current_groups,
                 },
                 schema,
-                max_tokens=3072,
+                max_tokens=8192,
                 tier="planner",
                 context_block=ctx_block,
                 redactor=redactor,
@@ -1136,8 +1108,12 @@ def refine_test_plan(
                 summary_msg = str(ai_out.get("assistantMessage") or summary_msg).strip()
                 diff = compute_plan_diff(old_groups, new_groups)
                 diff["gateReport"] = gate_report
+                diff["planSource"] = "LLM"
+                diff["fallbackReason"] = None
                 return new_groups, diff, summary_msg
+            fallback_reason = "LLM trả về danh sách useCases rỗng"
         except Exception as exc:
+            fallback_reason = str(exc)[:260]
             logger.warning("Refine plan LLM fallback triggered: %s", exc)
 
     # Deterministic fallback refinement when offline
@@ -1185,4 +1161,6 @@ def refine_test_plan(
     new_groups, gate_report = evaluate_authoring_gates(user_feedback, new_groups, exploration_notes)
     diff = compute_plan_diff(old_groups, new_groups)
     diff["gateReport"] = gate_report
+    diff["planSource"] = plan_source
+    diff["fallbackReason"] = fallback_reason
     return new_groups, diff, summary_msg

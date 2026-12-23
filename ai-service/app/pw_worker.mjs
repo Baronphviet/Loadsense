@@ -604,6 +604,9 @@ async function attachCollectors(page, allowedHosts) {
     peekExchanges() {
       return exchanges
     },
+    pushExternalExchange(ex) {
+      if (ex && exchanges.length < 240) exchanges.push(ex)
+    },
     async flush() {
       await withTimeout(Promise.allSettled(pendingBodies.splice(0, pendingBodies.length)), 2000)
       return {
@@ -656,16 +659,34 @@ async function inspectDom(page) {
       return fallback
     }
 
+    const isUniqueCss = sel => {
+      if (!sel) return false
+      try {
+        return document.querySelectorAll(sel).length === 1
+      } catch {
+        return false
+      }
+    }
     const buttons = Array.from(document.querySelectorAll('button, [role="button"], input[type="submit"], input[type="button"]'))
       .map((b, idx) => {
         const visible = isTrulyVisible(b)
         const text = (b.innerText || b.getAttribute('value') || b.getAttribute('aria-label') || '').trim().slice(0, 80)
+        const testId = b.getAttribute('data-testid') || ''
+        const tag = b.tagName.toLowerCase()
         let selector = ''
-        if (b.getAttribute('data-testid')) selector = `[data-testid="${b.getAttribute('data-testid')}"]`
-        else if (b.id && !/^:r|_r_|base-ui-/i.test(b.id)) selector = `#${CSS.escape(b.id)}`
-        else if (b.name) selector = `${b.tagName.toLowerCase()}[name="${b.name}"]`
-        else selector = `${b.tagName.toLowerCase()}:nth-of-type(${idx + 1})`
-        return { index: idx, text, type: b.getAttribute('type') || '', visible, selector }
+        if (testId && isUniqueCss(`[data-testid="${testId}"]`)) selector = `[data-testid="${testId}"]`
+        else if (b.id && !/^:r|_r_|base-ui-/i.test(b.id) && isUniqueCss(`#${CSS.escape(b.id)}`)) selector = `#${CSS.escape(b.id)}`
+        else if (b.name && isUniqueCss(`${tag}[name="${b.name.replace(/"/g, '\\"')}"]`)) selector = `${tag}[name="${b.name.replace(/"/g, '\\"')}"]`
+        else if (b.getAttribute('aria-label') && isUniqueCss(`${tag}[aria-label="${b.getAttribute('aria-label').replace(/"/g, '\\"')}"]`)) {
+          selector = `${tag}[aria-label="${b.getAttribute('aria-label').replace(/"/g, '\\"')}"]`
+        }
+        const descriptor = {
+          role: b.getAttribute('role') || 'button',
+          name: text,
+          ...(testId ? { testId } : {}),
+          ...(selector ? { cssHint: selector } : {}),
+        }
+        return { index: idx, text, type: b.getAttribute('type') || '', visible, selector, descriptor }
       })
       .filter(b => b.visible)
       .slice(0, 25)
@@ -1134,6 +1155,9 @@ async function executeCaseInBrowser(browser, casePayload, allowedHosts, roleStat
           } else {
             detail = `Phân quyền chặn truy cập trái phép đúng chuẩn (HTTP ${mainStatus})`
           }
+        } else {
+          stepStatus = 'FAILED'
+          detail = `Loại bước không được hỗ trợ: ${String(step.kind || '')}`
         }
       } catch (err) {
         stepStatus = 'FAILED'
@@ -1186,11 +1210,13 @@ async function executeCaseInBrowser(browser, casePayload, allowedHosts, roleStat
 async function bootstrapRoleSessions(browser, authProfiles, allowedHosts) {
   const roleStates = {}
   const failedRoles = []
+  const failedRoleReasons = {}
   for (const profile of authProfiles || []) {
     const roleName = String(profile?.roleName || '').trim().toLowerCase()
     if (!roleName || roleName === 'guest' || !profile.username || !profile.password) continue
     const ctx = await browser.newContext({ viewport: { width: 1280, height: 760 }, ignoreHTTPSErrors: true })
     const page = await ctx.newPage()
+    const authResponses = []
     try {
       await page.route('**/*', route => {
         const req = route.request()
@@ -1201,9 +1227,17 @@ async function bootstrapRoleSessions(browser, authProfiles, allowedHosts) {
           route.abort('blockedbyclient')
         }
       })
+      page.on('response', res => {
+        const req = res.request()
+        const rType = req.resourceType()
+        if (rType === 'xhr' || rType === 'fetch' || /login|signin|auth/i.test(res.url())) {
+          authResponses.push({ url: res.url(), method: req.method(), status: res.status() })
+        }
+      })
+      const beforeCookies = await ctx.cookies().catch(() => [])
       if (profile.loginUrl) {
         await page.goto(profile.loginUrl, { waitUntil: 'domcontentloaded', timeout: 12000 })
-        await page.waitForLoadState('networkidle', { timeout: 2000 }).catch(() => {})
+        await settleFrames(page, 600)
       }
       const userLoc = profile.usernameSelector
         ? page.locator(profile.usernameSelector).first()
@@ -1211,33 +1245,98 @@ async function bootstrapRoleSessions(browser, authProfiles, allowedHosts) {
       const passLoc = profile.passwordSelector
         ? page.locator(profile.passwordSelector).first()
         : page.locator('input[type="password"]').first()
-      if (await userLoc.count() > 0 && await passLoc.count() > 0) {
-        await userLoc.fill(String(profile.username))
-        await passLoc.fill(String(profile.password))
-        const submitLoc = profile.submitSelector
-          ? page.locator(profile.submitSelector).first()
-          : page.locator('button[type="submit"], input[type="submit"], button:has-text("Đăng nhập"), button:has-text("Login"), button:has-text("Sign in")').first()
-        if (await submitLoc.count() > 0) {
-          await submitLoc.click({ timeout: 4000 }).catch(() => {})
-        } else {
-          await passLoc.press('Enter').catch(() => {})
-        }
-        await page.waitForTimeout(1000)
-        await page.waitForLoadState('networkidle', { timeout: 2500 }).catch(() => {})
-      }
-      const stillOnLogin = /login|signin|sign-in|auth/i.test(page.url()) && (await page.locator('input[type="password"]').count()) > 0
-      if (stillOnLogin) {
+      if (await userLoc.count() <= 0 || await passLoc.count() <= 0) {
         failedRoles.push(roleName)
+        failedRoleReasons[roleName] = 'Không tìm thấy ô nhập username/password trên trang đăng nhập.'
+        continue
+      }
+      await userLoc.fill(String(profile.username))
+      await passLoc.fill(String(profile.password))
+      const submitLoc = profile.submitSelector
+        ? page.locator(profile.submitSelector).first()
+        : page.locator('button[type="submit"], input[type="submit"], button:has-text("Đăng nhập"), button:has-text("Login"), button:has-text("Sign in")').first()
+      if (await submitLoc.count() > 0) {
+        await submitLoc.click({ timeout: 4000 }).catch(() => {})
+      } else {
+        await passLoc.press('Enter').catch(() => {})
+      }
+      await page.waitForTimeout(900)
+      await settleFrames(page, 900)
+      await page.waitForLoadState('networkidle', { timeout: 2500 }).catch(() => {})
+
+      const postAuthFailed = authResponses.some(
+        r => (r.method === 'POST' || r.method === 'PUT') && (r.status === 401 || r.status === 403 || r.status >= 400),
+      )
+      if (postAuthFailed) {
+        failedRoles.push(roleName)
+        failedRoleReasons[roleName] = 'API đăng nhập trả mã lỗi HTTP 4xx/5xx.'
+        continue
+      }
+      const curUrl = page.url()
+      const stillOnLogin = /login|signin|sign-in|auth/i.test(curUrl) && (await page.locator('input[type="password"]').count()) > 0
+      const afterCookies = await ctx.cookies().catch(() => [])
+      const cookieChanged = afterCookies.length > beforeCookies.length || afterCookies.some(c => {
+        const prev = beforeCookies.find(b => b.name === c.name)
+        return !prev || prev.value !== c.value
+      })
+      const hasTokenStorage = await page.evaluate(() => {
+        try {
+          for (const k of Object.keys(localStorage)) {
+            if (/token|auth|session|jwt|user/i.test(k) && localStorage.getItem(k)) return true
+          }
+        } catch {
+          // ignore
+        }
+        return false
+      }).catch(() => false)
+
+      let explicitOk = true
+      let explicitReason = ''
+      if (profile.verifyUrlPattern) {
+        try {
+          explicitOk = new RegExp(profile.verifyUrlPattern, 'i').test(curUrl)
+          if (!explicitOk) explicitReason = `URL sau đăng nhập (${curUrl}) không khớp verifyUrlPattern.`
+        } catch {
+          explicitOk = curUrl.toLowerCase().includes(String(profile.verifyUrlPattern).toLowerCase())
+        }
+      }
+      if (explicitOk && profile.verifySelector) {
+        explicitOk = await page.locator(profile.verifySelector).first().isVisible().catch(() => false)
+        if (!explicitOk) explicitReason = `Không thấy phần tử verifySelector '${profile.verifySelector}' sau đăng nhập.`
+      }
+      if (explicitOk && profile.verifyApiPath) {
+        try {
+          const base = new URL(curUrl).origin
+          const verifyUrl = profile.verifyApiPath.startsWith('http') ? profile.verifyApiPath : `${base}${profile.verifyApiPath}`
+          const vRes = await ctx.request.get(verifyUrl, { timeout: 5000 })
+          explicitOk = vRes.status() >= 200 && vRes.status() < 400
+          if (!explicitOk) explicitReason = `verifyApiPath trả HTTP ${vRes.status()}.`
+        } catch {
+          explicitOk = false
+          explicitReason = 'Không gọi được verifyApiPath sau đăng nhập.'
+        }
+      }
+
+      if (!explicitOk) {
+        failedRoles.push(roleName)
+        failedRoleReasons[roleName] = explicitReason || 'Xác minh đăng nhập thất bại.'
+      } else if (stillOnLogin && !cookieChanged && !hasTokenStorage) {
+        failedRoles.push(roleName)
+        failedRoleReasons[roleName] = 'Vẫn ở màn hình đăng nhập và không phát hiện cookie/token mới.'
+      } else if (stillOnLogin) {
+        failedRoles.push(roleName)
+        failedRoleReasons[roleName] = 'Vẫn ở màn hình đăng nhập sau khi gửi thông tin.'
       } else {
         roleStates[roleName] = await ctx.storageState()
       }
-    } catch {
+    } catch (err) {
       failedRoles.push(roleName)
+      failedRoleReasons[roleName] = String(err?.message || err).slice(0, 180)
     } finally {
       await ctx.close().catch(() => {})
     }
   }
-  return { roleStates, failedRoles }
+  return { roleStates, failedRoles, failedRoleReasons }
 }
 
 async function runSession(cmd) {
@@ -1711,29 +1810,125 @@ async function runSession(cmd) {
   }
 }
 
+function getJsonByPath(obj, pathExpr) {
+  if (!pathExpr) return obj
+  const parts = String(pathExpr).replace(/^\$\.?/, '').split('.').filter(Boolean)
+  let cur = obj
+  for (const part of parts) {
+    if (cur === null || cur === undefined) return undefined
+    const arrMatch = part.match(/^([^\[\]]+)\[(\d+)\]$/)
+    if (arrMatch) {
+      cur = cur[arrMatch[1]]
+      if (Array.isArray(cur)) cur = cur[Number(arrMatch[2])]
+      else return undefined
+    } else if (/^\d+$/.test(part) && Array.isArray(cur)) {
+      cur = cur[Number(part)]
+    } else {
+      cur = cur[part]
+    }
+  }
+  return cur
+}
+
+function matchNumericComparison(actual, expectedSpec) {
+  const s = String(expectedSpec ?? '').trim()
+  const m = s.match(/^(>=|<=|>|<|==|=)?\s*(-?\d+(?:\.\d+)?)$/)
+  if (!m) return actual === Number(s)
+  const op = m[1] || '=='
+  const rhs = Number(m[2])
+  if (op === '>=') return actual >= rhs
+  if (op === '<=') return actual <= rhs
+  if (op === '>') return actual > rhs
+  if (op === '<') return actual < rhs
+  return actual === rhs
+}
+
+function matchStatusSpec(actualStatus, expectedSpec) {
+  const s = String(expectedSpec ?? '<400').trim()
+  if (/^(>=|<=|>|<)\s*\d+$/.test(s)) {
+    return matchNumericComparison(actualStatus, s)
+  }
+  const num = Number(s)
+  if (Number.isFinite(num)) return actualStatus === num
+  return false
+}
+
 async function executeSingleInteractiveStep(ctxEntry, step, stepNum) {
-  const { page, collector, roleKey } = ctxEntry
+  const { page, context, collector, roleKey, allowedHosts } = ctxEntry
   const sStart = Date.now()
   let stepStatus = 'PASSED'
+  let errorCode = null
   let detail = ''
   let highlightBox = null
   let grounding = { ok: true, kind: 'resolved', rung: 'none', ref: null, candidates: [] }
   let resolvedDescriptor = null
   const interactionDefects = []
   let ariaPayload = null
-  const wantsElement = ['fill', 'select', 'press', 'click', 'assert_visible'].includes(step.kind)
+  const kind = String(step.kind || '').trim().toLowerCase()
+  const wantsElement = ['fill', 'clear', 'select', 'check', 'uncheck', 'hover', 'press', 'click', 'assert_visible', 'assert_hidden', 'assert_value', 'assert_count'].includes(kind)
 
   try {
-    if (step.kind === 'goto') {
+    if (kind === 'goto') {
       const resp = await page.goto(step.url, { waitUntil: 'domcontentloaded', timeout: 14000 })
       ctxEntry.mainStatus = resp ? resp.status() : 0
       await settleFrames(page, 1000)
       await page.waitForLoadState('networkidle', { timeout: 1800 }).catch(() => {})
       detail = `HTTP ${ctxEntry.mainStatus || 'N/A'} (${page.url()})`
       if (!step.allowErrorStatus && ctxEntry.mainStatus >= 400) stepStatus = 'FAILED'
-    } else if (step.kind === 'wait_for') {
+    } else if (kind === 'reload') {
+      const resp = await page.reload({ waitUntil: 'domcontentloaded', timeout: 14000 })
+      ctxEntry.mainStatus = resp ? resp.status() : ctxEntry.mainStatus
+      await settleFrames(page, 900)
+      detail = `Đã tải lại trang (HTTP ${ctxEntry.mainStatus || 'N/A'})`
+    } else if (kind === 'wait_for') {
       await settleFrames(page, Math.min(4000, Number(step.timeoutMs || 800)))
       detail = 'Chờ trạng thái giao diện ổn định (settleFrames)'
+    } else if (kind === 'wait_for_response') {
+      const pat = String(step.urlPattern || step.value || '')
+      const timeoutMs = Math.min(15000, Number(step.timeoutMs || 6000))
+      const resp = await page.waitForResponse(
+        r => (!pat || r.url().toLowerCase().includes(pat.toLowerCase())),
+        { timeout: timeoutMs },
+      )
+      detail = `Đã nhận phản hồi HTTP ${resp.status()} từ ${resp.url()}`
+    } else if (kind === 'api_request') {
+      const targetUrl = String(step.url || '')
+      const method = String(step.method || 'GET').toUpperCase()
+      if (!isAllowedUrl(targetUrl, allowedHosts || [], 'fetch')) {
+        stepStatus = 'FAILED'
+        errorCode = 'URL_NOT_ALLOWED'
+        detail = `URL bị chặn ngoài danh sách cho phép: ${targetUrl}`
+      } else {
+        const apiResp = await context.request.fetch(targetUrl, {
+          method,
+          headers: step.headers && typeof step.headers === 'object' ? step.headers : undefined,
+          data: step.body !== undefined ? step.body : undefined,
+          timeout: Math.min(15000, Number(step.timeoutMs || 10000)),
+          failOnStatusCode: false,
+        })
+        const status = apiResp.status()
+        const bodyText = await apiResp.text().catch(() => '')
+        collector.pushExternalExchange({
+          method,
+          url: targetUrl,
+          resourceType: 'fetch',
+          status,
+          headers: apiResp.headers() || {},
+          setCookies: [],
+          bodySnippet: String(bodyText || '').slice(0, 4000),
+          requestPayload: step.body ? JSON.stringify(step.body).slice(0, 600) : null,
+          latencyMs: Date.now() - sStart,
+        })
+        if (step.expectedStatus !== undefined && !matchStatusSpec(status, step.expectedStatus)) {
+          stepStatus = 'FAILED'
+          detail = `API ${method} ${targetUrl} trả HTTP ${status}, kỳ vọng ${step.expectedStatus}`
+        } else if (step.expectedStatus === undefined && !step.allowErrorStatus && status >= 400) {
+          stepStatus = 'FAILED'
+          detail = `API ${method} ${targetUrl} trả lỗi HTTP ${status}`
+        } else {
+          detail = `API ${method} ${targetUrl} -> HTTP ${status}`
+        }
+      }
     } else if (wantsElement) {
       let cachedEls = null
       if (step.descriptor && typeof step.descriptor === 'object') {
@@ -1741,7 +1936,19 @@ async function executeSingleInteractiveStep(ctxEntry, step, stepNum) {
         cachedEls = ariaPayload.elements
       }
       grounding = await resolveTargetWithLadder(page, step, cachedEls)
-      if (!grounding.ok) {
+      if (!grounding.ok && (kind === 'assert_hidden' || kind === 'assert_count')) {
+        if (kind === 'assert_hidden') {
+          detail = `Phần tử không hiển thị (đúng kỳ vọng): ${step.selector || step.descriptor?.name || step.fallbackText}`
+        } else {
+          const wantCnt = step.expectedCount !== undefined ? step.expectedCount : step.value
+          if (matchNumericComparison(0, wantCnt)) {
+            detail = `Số lượng phần tử = 0 khớp kỳ vọng ${wantCnt}`
+          } else {
+            stepStatus = 'FAILED'
+            detail = `Số lượng phần tử thực tế 0 không khớp kỳ vọng ${wantCnt}`
+          }
+        }
+      } else if (!grounding.ok) {
         stepStatus = 'FAILED'
         detail = grounding.kind === 'AMBIGUOUS'
           ? `Tìm thấy nhiều phần tử trùng khớp (${grounding.candidates.length}) cho "${step.label || step.descriptor?.name || step.selector}" — từ chối chọn bừa`
@@ -1778,7 +1985,7 @@ async function executeSingleInteractiveStep(ctxEntry, step, stepNum) {
           else if (el.getAttribute('name')) out.cssHint = `${tag}[name="${el.getAttribute('name').replace(/"/g, '\\"')}"]`
           return Object.keys(out).length ? out : null
         }).catch(() => null)
-        if (step.kind === 'fill') {
+        if (kind === 'fill') {
           await loc.waitFor({ state: 'visible', timeout: 6000 })
           highlightBox = await getBoundingBox(loc)
           const masked = /pass|mat khau|token|secret|otp|pin|cvv/i.test(`${step.selector || ''} ${step.label || ''} ${step.descriptor?.name || ''}`)
@@ -1794,7 +2001,28 @@ async function executeSingleInteractiveStep(ctxEntry, step, stepNum) {
             const suffix = fv.recovered ? ' [phục hồi gõ phím]' : (fv.verdict === 'normalized' ? ' [đã chuẩn hóa dấu phân cách]' : '')
             detail = masked ? `Đã điền dữ liệu bảo mật [ẨN]${suffix}` : `Đã điền "${valStr.slice(0, 60)}"${suffix}`
           }
-        } else if (step.kind === 'select') {
+        } else if (kind === 'clear') {
+          await loc.waitFor({ state: 'visible', timeout: 6000 })
+          highlightBox = await getBoundingBox(loc)
+          await loc.clear({ timeout: 5000 })
+          detail = 'Đã xóa nội dung ô nhập'
+        } else if (kind === 'hover') {
+          await loc.waitFor({ state: 'visible', timeout: 6000 })
+          highlightBox = await getBoundingBox(loc)
+          await loc.hover({ timeout: 5000 })
+          await settleFrames(page, 400)
+          detail = 'Đã di chuột tới phần tử'
+        } else if (kind === 'check') {
+          await loc.waitFor({ state: 'visible', timeout: 6000 })
+          highlightBox = await getBoundingBox(loc)
+          await loc.check({ timeout: 5000 })
+          detail = 'Đã đánh dấu checkbox/radio'
+        } else if (kind === 'uncheck') {
+          await loc.waitFor({ state: 'visible', timeout: 6000 })
+          highlightBox = await getBoundingBox(loc)
+          await loc.uncheck({ timeout: 5000 })
+          detail = 'Đã bỏ đánh dấu checkbox'
+        } else if (kind === 'select') {
           await loc.waitFor({ state: 'visible', timeout: 6000 })
           highlightBox = await getBoundingBox(loc)
           await loc.selectOption(String(step.value ?? ''))
@@ -1876,7 +2104,7 @@ async function executeSingleInteractiveStep(ctxEntry, step, stepNum) {
               detail = afterUrl !== beforeUrl ? `Điều hướng tới ${afterUrl}` : 'Thao tác phản hồi hợp lệ'
             }
           }
-        } else if (step.kind === 'assert_visible') {
+        } else if (kind === 'assert_visible') {
           if (ctxEntry.priorActionFailed) {
             stepStatus = 'FAILED'
             detail = 'Không thể xác minh kết quả vì bước thao tác trước đó đã thất bại'
@@ -1890,9 +2118,41 @@ async function executeSingleInteractiveStep(ctxEntry, step, stepNum) {
               detail = 'Phần tử hiển thị đúng'
             }
           }
+        } else if (kind === 'assert_hidden') {
+          const visible = await loc.isVisible().catch(() => false)
+          if (visible) {
+            stepStatus = 'FAILED'
+            detail = `Phần tử đáng lẽ phải ẩn nhưng vẫn hiển thị: ${step.selector || step.descriptor?.name || step.fallbackText}`
+          } else {
+            detail = 'Phần tử đang ẩn đúng kỳ vọng'
+          }
+        } else if (kind === 'assert_value') {
+          const actualVal = String((await readBackFieldValue(loc)) ?? '')
+          const expectedVal = String(step.value ?? '')
+          const mode = String(step.matchMode || 'exact').toLowerCase()
+          const ok = mode === 'contains'
+            ? actualVal.toLowerCase().includes(expectedVal.toLowerCase())
+            : actualVal === expectedVal
+          if (!ok) {
+            stepStatus = 'FAILED'
+            detail = `Giá trị ô nhập thực tế "${actualVal.slice(0, 60)}" không khớp kỳ vọng "${expectedVal.slice(0, 60)}"`
+          } else {
+            highlightBox = await getBoundingBox(loc)
+            detail = `Giá trị ô nhập khớp "${expectedVal.slice(0, 60)}"`
+          }
+        } else if (kind === 'assert_count') {
+          const baseLoc = step.selector ? page.locator(step.selector) : loc
+          const actualCnt = await baseLoc.count().catch(() => 0)
+          const wantCnt = step.expectedCount !== undefined ? step.expectedCount : step.value
+          if (!matchNumericComparison(actualCnt, wantCnt)) {
+            stepStatus = 'FAILED'
+            detail = `Số lượng phần tử thực tế (${actualCnt}) không khớp kỳ vọng (${wantCnt})`
+          } else {
+            detail = `Số lượng phần tử (${actualCnt}) khớp kỳ vọng (${wantCnt})`
+          }
         }
       }
-    } else if (step.kind === 'assert_url') {
+    } else if (kind === 'assert_url') {
       const expected = String(step.value || '')
       if (ctxEntry.priorActionFailed) {
         stepStatus = 'FAILED'
@@ -1909,7 +2169,7 @@ async function executeSingleInteractiveStep(ctxEntry, step, stepNum) {
           detail = `URL hợp lệ: ${cur}`
         }
       }
-    } else if (step.kind === 'assert_text') {
+    } else if (kind === 'assert_text') {
       const expected = String(step.value || '')
       if (ctxEntry.priorActionFailed) {
         stepStatus = 'FAILED'
@@ -1923,7 +2183,53 @@ async function executeSingleInteractiveStep(ctxEntry, step, stepNum) {
           detail = `Khớp nội dung "${expected}"`
         }
       }
-    } else if (step.kind === 'assert_status') {
+    } else if (kind === 'assert_not_text') {
+      const forbidden = String(step.value || '')
+      const bodyText = await page.evaluate(() => document.body?.innerText || '').catch(() => '')
+      if (forbidden && bodyText.toLowerCase().includes(forbidden.toLowerCase())) {
+        stepStatus = 'FAILED'
+        detail = `Phát hiện nội dung không được phép xuất hiện: "${forbidden}"`
+      } else {
+        detail = `Xác nhận không chứa nội dung "${forbidden}"`
+      }
+    } else if (kind === 'assert_api_response') {
+      const pat = String(step.urlPattern || step.url || '').trim().toLowerCase()
+      const methodFilter = String(step.method || '').trim().toUpperCase()
+      const list = collector.peekExchanges().slice().reverse()
+      const matched = list.find(e => {
+        if (methodFilter && String(e.method || '').toUpperCase() !== methodFilter) return false
+        if (pat && !String(e.url || '').toLowerCase().includes(pat)) return false
+        return true
+      })
+      if (!matched) {
+        stepStatus = 'FAILED'
+        detail = `Không ghi nhận API exchange khớp ${methodFilter || '*'} '${pat || '*'}'`
+      } else if (step.expectedStatus !== undefined && !matchStatusSpec(matched.status, step.expectedStatus)) {
+        stepStatus = 'FAILED'
+        detail = `API ${matched.method} ${matched.url} trả HTTP ${matched.status}, kỳ vọng ${step.expectedStatus}`
+      } else if (step.jsonPath !== undefined) {
+        let parsedBody = null
+        try { parsedBody = JSON.parse(matched.bodySnippet || '{}') } catch { parsedBody = null }
+        if (parsedBody === null) {
+          stepStatus = 'FAILED'
+          detail = `Phản hồi API ${matched.url} không phải JSON hợp lệ để kiểm tra '${step.jsonPath}'`
+        } else {
+          const actualVal = getJsonByPath(parsedBody, step.jsonPath)
+          const expectedVal = step.expectedValue !== undefined ? step.expectedValue : step.value
+          if (expectedVal !== undefined && String(actualVal) !== String(expectedVal)) {
+            stepStatus = 'FAILED'
+            detail = `JSON '${step.jsonPath}' thực tế = ${JSON.stringify(actualVal)}, kỳ vọng = ${JSON.stringify(expectedVal)}`
+          } else if (actualVal === undefined) {
+            stepStatus = 'FAILED'
+            detail = `Không tìm thấy trường JSON '${step.jsonPath}' trong phản hồi ${matched.url}`
+          } else {
+            detail = `API ${matched.method} ${matched.url} (${matched.status}) · ${step.jsonPath}=${JSON.stringify(actualVal)}`
+          }
+        }
+      } else {
+        detail = `API ${matched.method} ${matched.url} đạt kỳ vọng HTTP ${matched.status}`
+      }
+    } else if (kind === 'assert_status') {
       const exp = String(step.value || '<400')
       const status = ctxEntry.mainStatus || 200
       const ok = exp === '<400' ? status < 400 : status === Number(exp)
@@ -1941,7 +2247,7 @@ async function executeSingleInteractiveStep(ctxEntry, step, stepNum) {
       } else {
         detail = 'Không có request HTTP 5xx'
       }
-    } else if (step.kind === 'assert_access_denied') {
+    } else if (kind === 'assert_access_denied') {
       const curUrl = page.url().toLowerCase()
       const bodyText = await page.evaluate(() => (document.body?.innerText || '').toLowerCase()).catch(() => '')
       const denied = (
@@ -1960,6 +2266,10 @@ async function executeSingleInteractiveStep(ctxEntry, step, stepNum) {
       } else {
         detail = `Phân quyền chặn truy cập trái phép đúng chuẩn (HTTP ${ctxEntry.mainStatus})`
       }
+    } else {
+      stepStatus = 'FAILED'
+      errorCode = 'UNSUPPORTED_STEP_KIND'
+      detail = `Loại bước không được hỗ trợ: ${kind || '<empty>'}`
     }
   } catch (err) {
     stepStatus = 'FAILED'
@@ -1970,8 +2280,10 @@ async function executeSingleInteractiveStep(ctxEntry, step, stepNum) {
   if (shot) ctxEntry.lastScreenshot = shot
   const stepLog = {
     stepNumber: stepNum,
-    action: step.label || `${step.kind} ${step.selector || step.url || ''}`.trim(),
+    kind,
+    action: step.label || `${kind} ${step.selector || step.url || ''}`.trim(),
     status: stepStatus,
+    ...(errorCode ? { errorCode } : {}),
     durationMs: Date.now() - sStart,
     detail,
     screenshot: shot,
@@ -2015,7 +2327,7 @@ async function startInteractiveSession(rl) {
       if (cmd.action === 'bootstrap_roles') {
         const res = await bootstrapRoleSessions(browser, cmd.authProfiles || [], cmd.allowedHosts || [])
         roleStates = res.roleStates
-        reply({ ok: true, roles: Object.keys(roleStates), failedRoles: res.failedRoles })
+        reply({ ok: true, roles: Object.keys(roleStates), failedRoles: res.failedRoles, failedRoleReasons: res.failedRoleReasons || {} })
         return
       }
       if (cmd.action === 'open_context') {
@@ -2027,13 +2339,20 @@ async function startInteractiveSession(rl) {
           ignoreHTTPSErrors: true,
           ...(storageState ? { storageState } : {}),
         })
+        const recordTrace = Boolean(cmd.recordTrace)
+        if (recordTrace) {
+          await context.tracing.start({ screenshots: true, snapshots: true, sources: false }).catch(() => {})
+        }
         const page = await context.newPage()
-        const collector = await attachCollectors(page, cmd.allowedHosts || [])
+        const allowedHosts = cmd.allowedHosts || []
+        const collector = await attachCollectors(page, allowedHosts)
         contexts.set(contextId, {
           context,
           page,
           collector,
+          allowedHosts,
           roleKey,
+          recordTrace,
           mainStatus: 0,
           priorActionFailed: false,
           lastScreenshot: '',
@@ -2091,7 +2410,7 @@ async function startInteractiveSession(rl) {
         const cid = String(cmd.contextId || '')
         const ctxEntry = contexts.get(cid)
         if (!ctxEntry) {
-          reply({ ok: true, dom: {}, exchanges: [], consoleErrors: [], pageErrors: [], failedRequests: [], requestCounts: {}, finalUrl: '' })
+          reply({ ok: true, dom: {}, exchanges: [], consoleErrors: [], pageErrors: [], failedRequests: [], requestCounts: {}, finalUrl: '', tracePath: '' })
           return
         }
         contexts.delete(cid)
@@ -2099,12 +2418,27 @@ async function startInteractiveSession(rl) {
         const dom = await withTimeout(inspectDom(ctxEntry.page).catch(() => fallbackDom), 4000, fallbackDom)
         const net = await ctxEntry.collector.flush()
         const finalUrl = dom.url || ctxEntry.page.url()
+        let savedTracePath = ''
+        if (ctxEntry.recordTrace) {
+          const tracePath = String(cmd.saveTracePath || '').trim()
+          if (tracePath) {
+            try {
+              await ctxEntry.context.tracing.stop({ path: tracePath })
+              savedTracePath = tracePath
+            } catch {
+              await ctxEntry.context.tracing.stop().catch(() => {})
+            }
+          } else {
+            await ctxEntry.context.tracing.stop().catch(() => {})
+          }
+        }
         await withTimeout(ctxEntry.context.close().catch(() => {}), 3000)
         reply({
           ok: true,
           finalUrl,
           mainStatus: ctxEntry.mainStatus || 200,
           screenshot: ctxEntry.lastScreenshot,
+          tracePath: savedTracePath,
           dom,
           ...net,
         })

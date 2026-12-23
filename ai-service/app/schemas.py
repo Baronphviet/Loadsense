@@ -146,6 +146,9 @@ class BrowserAgentRunRequest(Contract):
     gateRun: bool = False
     knowledgeItems: list[dict[str, Any]] = Field(default_factory=list, max_length=200)
     previousRunUseCases: list[dict[str, Any]] = Field(default_factory=list, max_length=50)
+    environmentType: Literal["DEVELOPMENT", "STAGING", "PRODUCTION"] = "STAGING"
+    allowMutations: bool = False
+    recordTraces: bool = False
 
 
 class DocChatMessage(Contract):
