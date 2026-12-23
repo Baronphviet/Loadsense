@@ -15,8 +15,10 @@ KEY_FILE_PATTERNS = (
     re.compile(r"^readme\.md$", re.IGNORECASE),
     re.compile(r"^(package\.json|pom\.xml|requirements\.txt|pyproject\.toml)$", re.IGNORECASE),
     re.compile(r"(openapi|swagger)\.(ya?ml|json)$", re.IGNORECASE),
-    re.compile(r"(routes?|router|app|urls|auth|rbac|middleware|security)\.(ts|tsx|js|jsx|py|java)$", re.IGNORECASE),
-    re.compile(r"Controller\.java$"),
+    re.compile(r"(routes?|router|app|urls|auth|rbac|middleware|security|permission|guard)\.(ts|tsx|js|jsx|mjs|py|java)$", re.IGNORECASE),
+    re.compile(r"(Controller|Service|Validator|Security|Config)\.java$"),
+    re.compile(r"(models?|entities?|schemas?|dtos?|validators?|services?|api|client)\.(ts|tsx|js|jsx|mjs|py)$", re.IGNORECASE),
+    re.compile(r"(pages?|views?|forms?)/.*\.(ts|tsx|js|jsx|vue)$", re.IGNORECASE),
 )
 
 ROUTE_PATH_HINT_RE = re.compile(
@@ -136,13 +138,28 @@ def fetch_github_code_summary(
             fname = path.rsplit("/", 1)[-1]
             if any(pat.search(fname) for pat in KEY_FILE_PATTERNS) or any(pat.search(path) for pat in KEY_FILE_PATTERNS[:3]):
                 candidate_files.append(path)
-        # Prioritize root readme/manifests first, up to 10 key files
-        candidate_files.sort(key=lambda p: (0 if "/" not in p else 1, len(p)))
-        selected_files = candidate_files[:10]
+        # Prioritize manifests/openapi/auth/controllers first, up to 40 key files
+        def _file_priority(path: str) -> tuple[int, int]:
+            low = path.lower()
+            if "openapi" in low or "swagger" in low:
+                return (0, len(path))
+            if "/" not in path:
+                return (1, len(path))
+            if any(k in low for k in ("auth", "rbac", "security", "permission", "guard", "controller", "route")):
+                return (2, len(path))
+            if any(k in low for k in ("service", "validator", "schema", "model", "dto")):
+                return (3, len(path))
+            return (4, len(path))
+
+        candidate_files.sort(key=_file_priority)
+        selected_files = candidate_files[:40]
 
         key_texts: dict[str, str] = {}
         api_hints: list[str] = []
         auth_indicators: list[str] = []
+        validation_hints: list[str] = []
+        rbac_guards: list[str] = []
+        frontend_api_calls: list[str] = []
 
         for fpath in selected_files:
             try:
@@ -157,15 +174,26 @@ def fetch_github_code_summary(
                 raw_b64 = cdata.get("content", "")
                 if not raw_b64:
                     continue
-                text = base64.b64decode(raw_b64).decode("utf-8", errors="ignore")[:4500]
+                text = base64.b64decode(raw_b64).decode("utf-8", errors="ignore")[:12000]
                 key_texts[fpath] = text
                 # Extract HTTP/API route literals
                 for rm in re.findall(r"""['"](/api/[A-Za-z0-9_./{}:-]+)['"]""", text):
                     if rm not in api_hints:
                         api_hints.append(rm)
+                for fm in re.findall(r"""(?:fetch|axios\.(?:get|post|put|patch|delete))\s*\(\s*['"](/[^'"\s]+)['"]""", text):
+                    if fm not in frontend_api_calls:
+                        frontend_api_calls.append(fm)
                 if re.search(r"\b(jwt|oauth|rbac|role|isAdmin|hasRole|PreAuthorize|login|session)\b", text, re.IGNORECASE):
                     if fpath not in auth_indicators:
                         auth_indicators.append(fpath)
+                for gm in re.findall(r"(@PreAuthorize\([^)]+\)|hasRole\([^)]+\)|role\s*===?\s*['\"][a-zA-Z_]+['\"])", text):
+                    item = f"{fpath}: {gm[:80]}"
+                    if item not in rbac_guards and len(rbac_guards) < 30:
+                        rbac_guards.append(item)
+                for vm in re.findall(r"(@(?:NotNull|NotBlank|Min|Max|Size|Email|Valid)\b[^\n]{0,60}|stock|quantity\s*[<>=]+|maxLength|minLength)", text):
+                    item = f"{fpath}: {vm.strip()[:80]}"
+                    if item not in validation_hints and len(validation_hints) < 30:
+                        validation_hints.append(item)
             except Exception:
                 continue
 
@@ -190,10 +218,13 @@ def fetch_github_code_summary(
             "language": meta.get("language") or "",
             "frameworks": frameworks,
             "fileCount": len(all_paths),
-            "detectedRoutes": detected_routes[:20],
-            "detectedApis": api_hints[:25],
-            "authIndicators": auth_indicators[:10],
-            "readmeExcerpt": readme_text[:1800],
+            "detectedRoutes": detected_routes[:40],
+            "detectedApis": api_hints[:50],
+            "authIndicators": auth_indicators[:20],
+            "rbacGuards": rbac_guards,
+            "validationHints": validation_hints,
+            "frontendApiCalls": frontend_api_calls[:40],
+            "readmeExcerpt": readme_text[:3000],
             "keyFilesRead": list(key_texts.keys()),
         }
     except requests.Timeout:

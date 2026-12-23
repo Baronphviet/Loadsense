@@ -13,6 +13,9 @@ import com.loadsense.core.entity.ProjectContextSource;
 import com.loadsense.core.entity.ProjectEnvironment;
 import com.loadsense.core.entity.ProjectExploration;
 import com.loadsense.core.entity.ProjectKnowledgeItem;
+import com.loadsense.core.entity.ProjectRequirement;
+import com.loadsense.core.entity.ProjectStateGraph;
+import com.loadsense.core.entity.TestPlanVersion;
 import com.loadsense.core.entity.TestProject;
 import com.loadsense.core.entity.TestSuite;
 import com.loadsense.core.repository.ActionLocatorCacheRepository;
@@ -23,6 +26,9 @@ import com.loadsense.core.repository.ProjectContextSourceRepository;
 import com.loadsense.core.repository.ProjectEnvironmentRepository;
 import com.loadsense.core.repository.ProjectExplorationRepository;
 import com.loadsense.core.repository.ProjectKnowledgeItemRepository;
+import com.loadsense.core.repository.ProjectRequirementRepository;
+import com.loadsense.core.repository.ProjectStateGraphRepository;
+import com.loadsense.core.repository.TestPlanVersionRepository;
 import com.loadsense.core.repository.TestProjectRepository;
 import com.loadsense.core.repository.TestSuiteRepository;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -62,6 +68,18 @@ public class TestProjectService {
     private ProjectExplorationRepository explorationRepo;
     private ProjectBugTicketRepository bugRepo;
     private ProjectMediaStorageService mediaStorage;
+    private ProjectRequirementRepository requirementRepo;
+    private ProjectStateGraphRepository stateGraphRepo;
+    private TestPlanVersionRepository planVersionRepo;
+
+    @Autowired(required = false)
+    public void setRequirementRepository(ProjectRequirementRepository requirementRepo) { this.requirementRepo = requirementRepo; }
+
+    @Autowired(required = false)
+    public void setStateGraphRepository(ProjectStateGraphRepository stateGraphRepo) { this.stateGraphRepo = stateGraphRepo; }
+
+    @Autowired(required = false)
+    public void setPlanVersionRepository(TestPlanVersionRepository planVersionRepo) { this.planVersionRepo = planVersionRepo; }
 
     @Autowired(required = false)
     public void setEnvironmentRepository(ProjectEnvironmentRepository envRepo) { this.envRepo = envRepo; }
@@ -445,6 +463,7 @@ public class TestProjectService {
         p.onboardingStatus = "READY";
         p.updatedAt = Instant.now();
         projects.save(p);
+        saveImmutablePlanVersion(p, selectedGroups, "USER_APPROVED");
 
         int appliedCount = countCasesInGroups(selectedGroups);
         ProjectAgentMessage msg = new ProjectAgentMessage();
@@ -552,6 +571,20 @@ public class TestProjectService {
         }
         List<AuthRoleInput> authProfiles = vault.decryptAuthRoles(p.authProfilesEnc);
         Map<String, Object> normSpec = decodeMap(p.normalizedSpecJson);
+        UUID latestPlanVersionId = null;
+        if (planVersionRepo != null) {
+            latestPlanVersionId = planVersionRepo.findFirstByProjectIdOrderByVersionNumberDesc(p.id)
+                .map(v -> v.id).orElse(null);
+        }
+        String reqSnapshot = null;
+        if (requirementRepo != null) {
+            List<ProjectRequirement> reqs = requirementRepo.findByProjectIdOrderByReqCodeAsc(p.id);
+            if (!reqs.isEmpty()) {
+                reqSnapshot = writeJsonSafe(reqs.stream().map(this::toRequirementDto).toList());
+            }
+        }
+        String envType = (p.environmentType == null || p.environmentType.isBlank()) ? "STAGING" : p.environmentType.trim().toUpperCase(Locale.ROOT);
+        boolean allowMutations = !"PRODUCTION".equals(envType);
 
         StartAutonomousSuiteRequest runReq = new StartAutonomousSuiteRequest(
             p.baseUrl,
@@ -565,7 +598,11 @@ public class TestProjectService {
             plan,
             authProfiles,
             normSpec,
-            req.gateRun()
+            req.gateRun(),
+            envType,
+            allowMutations,
+            latestPlanVersionId,
+            reqSnapshot
         );
         if (!req.gateRun()) {
             p.onboardingStatus = "READY";
@@ -1674,6 +1711,180 @@ public class TestProjectService {
             e.id, e.projectId, e.sessionId, e.environmentId, e.targetUrl,
             e.landingImagePath, decodeList(e.walkthroughStepsJson), e.aiDocMarkdown,
             decodeMap(e.structuredNotesJson), e.createdAt
+        );
+    }
+
+    // ---- Loadsense V2: Requirements, State Graphs & Immutable Plan Versions ----
+
+    @Transactional
+    public List<ProjectRequirementDto> extractRequirements(UUID owner, UUID projectId) {
+        TestProject p = owned(owner, projectId);
+        if (requirementRepo == null) throw ApiException.missing();
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("docsContext", p.docsContext == null ? "" : p.docsContext);
+        body.put("codeSummary", decodeMap(p.codeSummaryJson));
+        body.put("authRoles", vault.decryptAuthRoles(p.authProfilesEnc));
+        if (stateGraphRepo != null) {
+            stateGraphRepo.findFirstByProjectIdOrderByCreatedAtDesc(p.id)
+                .ifPresent(sg -> body.put("stateGraph", Map.of(
+                    "states", decodeList(sg.statesJson),
+                    "transitions", decodeList(sg.transitionsJson),
+                    "unreachableAreas", decodeList(sg.unreachableJson)
+                )));
+        }
+        JsonNode res = ai.call("/agent/v2/requirements/extract", body);
+        List<ProjectRequirementDto> saved = new ArrayList<>();
+        for (JsonNode rn : res.path("requirements")) {
+            String code = rn.path("reqCode").asText("").trim().toUpperCase(Locale.ROOT);
+            if (code.isBlank()) continue;
+            ProjectRequirement entity = requirementRepo.findByProjectIdAndReqCode(p.id, code)
+                .orElseGet(ProjectRequirement::new);
+            entity.projectId = p.id;
+            entity.reqCode = code;
+            entity.title = rn.path("title").asText(code);
+            entity.description = rn.path("description").asText("");
+            entity.sourceCitation = rn.path("sourceCitation").asText("PRD");
+            entity.originType = rn.path("originType").asText("SPECIFIED").toUpperCase(Locale.ROOT);
+            entity.rolesJson = writeJsonSafe(rn.path("roles"));
+            entity.businessRulesJson = writeJsonSafe(rn.path("businessRules"));
+            entity.acceptanceCriteriaJson = writeJsonSafe(rn.path("acceptanceCriteria"));
+            entity.endpointsJson = writeJsonSafe(rn.path("endpoints"));
+            entity.priority = rn.path("priority").asText("MEDIUM").toUpperCase(Locale.ROOT);
+            entity.confirmationStatus = rn.path("confirmationStatus").asText("DRAFT").toUpperCase(Locale.ROOT);
+            entity.openQuestionsJson = writeJsonSafe(rn.path("openQuestions"));
+            entity.version = (entity.createdAt == null ? 1 : entity.version + (entity.updatedAt == null ? 0 : 1));
+            entity.updatedAt = Instant.now();
+            saved.add(toRequirementDto(requirementRepo.save(entity)));
+        }
+        return saved;
+    }
+
+    public List<ProjectRequirementDto> listRequirements(UUID owner, UUID projectId) {
+        owned(owner, projectId);
+        if (requirementRepo == null) return List.of();
+        return requirementRepo.findByProjectIdOrderByReqCodeAsc(projectId).stream()
+            .map(this::toRequirementDto).toList();
+    }
+
+    @Transactional
+    public ProjectRequirementDto upsertRequirement(UUID owner, UUID projectId, String reqCode, UpsertRequirementRequest req) {
+        owned(owner, projectId);
+        if (requirementRepo == null) throw ApiException.missing();
+        String code = reqCode.trim().toUpperCase(Locale.ROOT);
+        ProjectRequirement entity = requirementRepo.findByProjectIdAndReqCode(projectId, code)
+            .orElseGet(() -> {
+                ProjectRequirement r = new ProjectRequirement();
+                r.projectId = projectId;
+                r.reqCode = code;
+                r.title = (req.title() == null || req.title().isBlank()) ? code : req.title().trim();
+                return r;
+            });
+        if (req.title() != null && !req.title().isBlank()) entity.title = req.title().trim();
+        if (req.description() != null) entity.description = req.description();
+        if (req.sourceCitation() != null) entity.sourceCitation = req.sourceCitation();
+        if (req.originType() != null && !req.originType().isBlank()) entity.originType = req.originType().toUpperCase(Locale.ROOT);
+        if (req.roles() != null) entity.rolesJson = writeJsonSafe(req.roles());
+        if (req.businessRules() != null) entity.businessRulesJson = writeJsonSafe(req.businessRules());
+        if (req.acceptanceCriteria() != null) entity.acceptanceCriteriaJson = writeJsonSafe(req.acceptanceCriteria());
+        if (req.endpoints() != null) entity.endpointsJson = writeJsonSafe(req.endpoints());
+        if (req.priority() != null && !req.priority().isBlank()) entity.priority = req.priority().toUpperCase(Locale.ROOT);
+        if (req.confirmationStatus() != null && !req.confirmationStatus().isBlank()) entity.confirmationStatus = req.confirmationStatus().toUpperCase(Locale.ROOT);
+        if (req.openQuestions() != null) entity.openQuestionsJson = writeJsonSafe(req.openQuestions());
+        entity.version += 1;
+        entity.updatedAt = Instant.now();
+        return toRequirementDto(requirementRepo.save(entity));
+    }
+
+    @Transactional
+    public ProjectStateGraphDto exploreV2(UUID owner, UUID projectId) {
+        TestProject p = owned(owner, projectId);
+        if (stateGraphRepo == null) throw ApiException.missing();
+        if (p.baseUrl == null || p.baseUrl.isBlank()) {
+            throw ApiException.invalid("Dự án chưa có URL đích để khám phá.");
+        }
+        policy.validateEndpointForProbe(p.baseUrl, "GET", Map.of(), null, owner, true);
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("baseUrl", p.baseUrl);
+        body.put("allowedHosts", new ArrayList<>(policy.allowedHosts(owner)));
+        body.put("authProfiles", vault.decryptAuthRoles(p.authProfilesEnc));
+        body.put("maxStepsPerRole", 8);
+        String envType = (p.environmentType == null || p.environmentType.isBlank()) ? "STAGING" : p.environmentType;
+        body.put("environmentType", envType);
+        body.put("allowMutations", !"PRODUCTION".equalsIgnoreCase(envType));
+
+        JsonNode res = ai.call("/agent/v2/explore", body);
+        ProjectStateGraph sg = new ProjectStateGraph();
+        sg.projectId = p.id;
+        sg.explorationMode = res.path("explorationMode").asText("DETERMINISTIC_MULTI_ROLE");
+        sg.baseUrl = p.baseUrl;
+        sg.rolesExploredJson = writeJsonSafe(res.path("rolesExplored"));
+        sg.failedRolesJson = writeJsonSafe(res.path("failedRoles"));
+        sg.statesJson = writeJsonSafe(res.path("states"));
+        sg.transitionsJson = writeJsonSafe(res.path("transitions"));
+        sg.unreachableJson = writeJsonSafe(res.path("unreachableAreas"));
+        sg.discoveredFeaturesJson = writeJsonSafe(res.path("discoveredFeatures"));
+        sg.createdAt = Instant.now();
+        return toStateGraphDto(stateGraphRepo.save(sg));
+    }
+
+    public ProjectStateGraphDto getLatestStateGraph(UUID owner, UUID projectId) {
+        owned(owner, projectId);
+        if (stateGraphRepo == null) return null;
+        return stateGraphRepo.findFirstByProjectIdOrderByCreatedAtDesc(projectId)
+            .map(this::toStateGraphDto).orElse(null);
+    }
+
+    public List<TestPlanVersionDto> listPlanVersions(UUID owner, UUID projectId) {
+        owned(owner, projectId);
+        if (planVersionRepo == null) return List.of();
+        return planVersionRepo.findByProjectIdOrderByVersionNumberDesc(projectId).stream()
+            .map(this::toPlanVersionDto).toList();
+    }
+
+    private void saveImmutablePlanVersion(TestProject p, List<Map<String, Object>> casesSnapshot, String source) {
+        if (planVersionRepo == null) return;
+        int nextVer = planVersionRepo.findFirstByProjectIdOrderByVersionNumberDesc(p.id)
+            .map(v -> v.versionNumber + 1).orElse(1);
+        TestPlanVersion ver = new TestPlanVersion();
+        ver.projectId = p.id;
+        ver.versionNumber = nextVer;
+        ver.planSource = source;
+        ver.testPlanJson = p.normalizedSpecJson;
+        if (requirementRepo != null) {
+            List<ProjectRequirementDto> reqs = requirementRepo.findByProjectIdOrderByReqCodeAsc(p.id)
+                .stream().map(this::toRequirementDto).toList();
+            ver.requirementsSnapshotJson = writeJsonSafe(reqs);
+        }
+        ver.casesSnapshotJson = writeJsonSafe(casesSnapshot == null ? List.of() : casesSnapshot);
+        ver.createdAt = Instant.now();
+        planVersionRepo.save(ver);
+    }
+
+    private ProjectRequirementDto toRequirementDto(ProjectRequirement r) {
+        return new ProjectRequirementDto(
+            r.id, r.projectId, r.reqCode, r.title, r.description, r.sourceCitation, r.originType,
+            decodeStringList(r.rolesJson), decodeStringList(r.businessRulesJson),
+            decodeStringList(r.acceptanceCriteriaJson), decodeStringList(r.endpointsJson),
+            r.priority, r.confirmationStatus, decodeStringList(r.openQuestionsJson),
+            r.version, r.createdAt, r.updatedAt
+        );
+    }
+
+    private ProjectStateGraphDto toStateGraphDto(ProjectStateGraph sg) {
+        return new ProjectStateGraphDto(
+            sg.id, sg.projectId, sg.explorationMode, sg.baseUrl,
+            decodeStringList(sg.rolesExploredJson), decodeStringList(sg.failedRolesJson),
+            decodeList(sg.statesJson), decodeList(sg.transitionsJson),
+            decodeList(sg.unreachableJson), decodeList(sg.discoveredFeaturesJson),
+            sg.createdAt
+        );
+    }
+
+    private TestPlanVersionDto toPlanVersionDto(TestPlanVersion v) {
+        return new TestPlanVersionDto(
+            v.id, v.projectId, v.versionNumber, v.appVersionTag, v.planSource,
+            decodeMap(v.testPlanJson), decodeList(v.requirementsSnapshotJson),
+            decodeList(v.casesSnapshotJson), v.createdAt
         );
     }
 

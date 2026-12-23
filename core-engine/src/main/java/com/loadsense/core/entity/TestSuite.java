@@ -33,6 +33,10 @@ public class TestSuite {
     @Column(name="is_gate_run", nullable=false) public boolean isGateRun = false;
     @Column(name="telemetry_json", columnDefinition="TEXT") public String telemetryJson;
     @Column(name="regression_diff_json", columnDefinition="TEXT") public String regressionDiffJson;
+    @Column(name="plan_version_id") public UUID planVersionId;
+    @Column(name="requirements_snapshot_json", columnDefinition="TEXT") public String requirementsSnapshotJson;
+    @Column(name="verdict_counts_json", columnDefinition="TEXT") public String verdictCountsJson;
+    @Column(name="trace_bundle_path", length=512) public String traceBundlePath;
     @Column(name="last_run_at") public Instant lastRunAt;
     @Column(name="created_at", nullable=false) public Instant createdAt = Instant.now();
     @Column(name="updated_at", nullable=false) public Instant updatedAt = Instant.now();

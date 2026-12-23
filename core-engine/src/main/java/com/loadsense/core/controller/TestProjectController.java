@@ -265,4 +265,36 @@ public class TestProjectController {
                           @PathVariable UUID bugId) {
         projects.deleteBugTicket(UUID.fromString(jwt.getSubject()), id, bugId);
     }
+
+    @PostMapping("/{id}/requirements/extract")
+    public List<ProjectRequirementDto> extractRequirements(@AuthenticationPrincipal Jwt jwt, @PathVariable UUID id) {
+        return projects.extractRequirements(UUID.fromString(jwt.getSubject()), id);
+    }
+
+    @GetMapping("/{id}/requirements")
+    public List<ProjectRequirementDto> listRequirements(@AuthenticationPrincipal Jwt jwt, @PathVariable UUID id) {
+        return projects.listRequirements(UUID.fromString(jwt.getSubject()), id);
+    }
+
+    @PutMapping("/{id}/requirements/{reqCode}")
+    public ProjectRequirementDto upsertRequirement(@AuthenticationPrincipal Jwt jwt, @PathVariable UUID id,
+                                                   @PathVariable String reqCode,
+                                                   @Valid @RequestBody UpsertRequirementRequest input) {
+        return projects.upsertRequirement(UUID.fromString(jwt.getSubject()), id, reqCode, input);
+    }
+
+    @PostMapping("/{id}/explore-v2")
+    public ProjectStateGraphDto exploreV2(@AuthenticationPrincipal Jwt jwt, @PathVariable UUID id) {
+        return projects.exploreV2(UUID.fromString(jwt.getSubject()), id);
+    }
+
+    @GetMapping("/{id}/state-graph")
+    public ProjectStateGraphDto getStateGraph(@AuthenticationPrincipal Jwt jwt, @PathVariable UUID id) {
+        return projects.getLatestStateGraph(UUID.fromString(jwt.getSubject()), id);
+    }
+
+    @GetMapping("/{id}/plan-versions")
+    public List<TestPlanVersionDto> listPlanVersions(@AuthenticationPrincipal Jwt jwt, @PathVariable UUID id) {
+        return projects.listPlanVersions(UUID.fromString(jwt.getSubject()), id);
+    }
 }

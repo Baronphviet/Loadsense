@@ -124,6 +124,14 @@ def _classify_intent_with_llm(
     has_notes = bool(project_state.get("explorationNotes"))
     has_run = bool(latest_run and (latest_run.get("totalCases", 0) > 0 or latest_run.get("findings")))
     is_draft = (project_state.get("onboardingStatus") or "DRAFT") == "DRAFT"
+    has_requirements = bool(project_state.get("requirements"))
+    lifecycle_stage = (
+        "EXECUTED" if has_run
+        else "PLAN_APPROVED" if bool(project_state.get("committedCases"))
+        else "EXPLORED" if has_notes
+        else "REQUIREMENTS_REVIEW" if has_requirements
+        else "INTAKE"
+    )
 
     schema = {
         "type": "object",
@@ -152,6 +160,8 @@ def _classify_intent_with_llm(
                 "hasNotes": has_notes,
                 "hasRun": has_run,
                 "isDraft": is_draft,
+                "lifecycleStage": lifecycle_stage,
+                "hasRequirements": has_requirements,
                 "hasBaseUrl": bool(str(project_state.get("baseUrl") or "").strip()),
             },
             schema,
@@ -222,6 +232,14 @@ def _classify_agent_action(
     has_notes = bool(project_state.get("explorationNotes"))
     has_run = bool(latest_run and (latest_run.get("totalCases", 0) > 0 or latest_run.get("findings")))
     is_draft = (project_state.get("onboardingStatus") or "DRAFT") == "DRAFT"
+    has_requirements = bool(project_state.get("requirements"))
+    lifecycle_stage = (
+        "EXECUTED" if has_run
+        else "PLAN_APPROVED" if bool(project_state.get("committedCases"))
+        else "EXPLORED" if has_notes
+        else "REQUIREMENTS_REVIEW" if has_requirements
+        else "INTAKE"
+    )
     existing_base_url = str(project_state.get("baseUrl") or "").strip()
 
     if has_new_attachments:
@@ -239,6 +257,18 @@ def _classify_agent_action(
         if is_draft:
             return "PROPOSE_SETUP"
         return "SETUP_AND_RECON"
+
+    # State-Aware LLM-First routing when model is configured (heuristics below are offline fallback only)
+    if model is not None and model.is_configured():
+        routed = _classify_intent_with_llm(
+            message=message,
+            project_state=project_state,
+            latest_run=latest_run,
+            model=model,
+            redactor=redactor,
+        )
+        if routed and routed.get("action"):
+            return str(routed["action"])
 
     if any(k in norm for k in ("chạy lại", "rerun", "run failed", "test lại case lỗi")):
         return "EXECUTE_TESTS"
@@ -262,17 +292,6 @@ def _classify_agent_action(
 
     if is_draft and not has_plan:
         return "PROPOSE_SETUP"
-
-    if model is not None and model.is_configured():
-        routed = _classify_intent_with_llm(
-            message=message,
-            project_state=project_state,
-            latest_run=latest_run,
-            model=model,
-            redactor=redactor,
-        )
-        if routed and routed.get("action"):
-            return str(routed["action"])
 
     return "PROJECT_QA_CONVERSATION"
 

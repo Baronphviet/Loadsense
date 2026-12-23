@@ -183,17 +183,32 @@ public final class ApiDtos {
         List<Map<String, Object>> plannedCases,
         List<AuthRoleInput> authProfiles,
         Map<String, Object> normalizedSpec,
-        boolean gateRun) {
+        boolean gateRun,
+        String environmentType,
+        boolean allowMutations,
+        UUID planVersionId,
+        String requirementsSnapshotJson) {
+        public StartAutonomousSuiteRequest(String targetUrl, String name, String promptScope, boolean authorizedTarget,
+            Integer maxCases, boolean enableLoadProbe, String loadProbeLevel,
+            UUID projectId, List<Map<String, Object>> plannedCases, List<AuthRoleInput> authProfiles,
+            Map<String, Object> normalizedSpec, boolean gateRun) {
+            this(targetUrl, name, promptScope, authorizedTarget, maxCases, enableLoadProbe, loadProbeLevel,
+                projectId, plannedCases, authProfiles, normalizedSpec, gateRun, "STAGING", false, null, null);
+        }
         public StartAutonomousSuiteRequest(String targetUrl, String name, String promptScope, boolean authorizedTarget,
             Integer maxCases, boolean enableLoadProbe, String loadProbeLevel) {
-            this(targetUrl, name, promptScope, authorizedTarget, maxCases, enableLoadProbe, loadProbeLevel, null, null, null, null, false);
+            this(targetUrl, name, promptScope, authorizedTarget, maxCases, enableLoadProbe, loadProbeLevel,
+                null, null, null, null, false, "STAGING", false, null, null);
         }
         public StartAutonomousSuiteRequest(String targetUrl, String name, String promptScope, boolean authorizedTarget,
             Integer maxCases, boolean enableLoadProbe, String loadProbeLevel,
             UUID projectId, List<Map<String, Object>> plannedCases, List<AuthRoleInput> authProfiles,
             Map<String, Object> normalizedSpec) {
             this(targetUrl, name, promptScope, authorizedTarget, maxCases, enableLoadProbe, loadProbeLevel,
-                projectId, plannedCases, authProfiles, normalizedSpec, false);
+                projectId, plannedCases, authProfiles, normalizedSpec, false, "STAGING", false, null, null);
+        }
+        public String resolvedEnvironmentType() {
+            return (environmentType == null || environmentType.isBlank()) ? "STAGING" : environmentType.trim().toUpperCase(java.util.Locale.ROOT);
         }
         public String resolvedLoadProbeLevel() {
             return (loadProbeLevel == null || loadProbeLevel.isBlank()) ? "STANDARD" : loadProbeLevel;
@@ -661,6 +676,38 @@ public final class ApiDtos {
         String rootCause,
         String proposedFix,
         String fixPrompt) {}
+
+    public record ProjectRequirementDto(
+        UUID id, UUID projectId, String reqCode, String title, String description,
+        String sourceCitation, String originType, List<String> roles,
+        List<String> businessRules, List<String> acceptanceCriteria, List<String> endpoints,
+        String priority, String confirmationStatus, List<String> openQuestions,
+        int version, Instant createdAt, Instant updatedAt) {}
+
+    public record UpsertRequirementRequest(
+        @Size(max=200) String title,
+        String description,
+        @Size(max=160) String sourceCitation,
+        @Pattern(regexp="SPECIFIED|OBSERVED|INFERRED") String originType,
+        List<String> roles,
+        List<String> businessRules,
+        List<String> acceptanceCriteria,
+        List<String> endpoints,
+        @Pattern(regexp="CRITICAL|HIGH|MEDIUM|LOW") String priority,
+        @Pattern(regexp="DRAFT|NEEDS_CLARIFICATION|CONFIRMED|OUT_OF_SCOPE") String confirmationStatus,
+        List<String> openQuestions) {}
+
+    public record ProjectStateGraphDto(
+        UUID id, UUID projectId, String explorationMode, String baseUrl,
+        List<String> rolesExplored, List<String> failedRoles,
+        List<Map<String, Object>> states, List<Map<String, Object>> transitions,
+        List<Map<String, Object>> unreachableAreas, List<Map<String, Object>> discoveredFeatures,
+        Instant createdAt) {}
+
+    public record TestPlanVersionDto(
+        UUID id, UUID projectId, int versionNumber, String appVersionTag, String planSource,
+        Map<String, Object> testPlan, List<Map<String, Object>> requirementsSnapshot,
+        List<Map<String, Object>> casesSnapshot, Instant createdAt) {}
 
     public record ErrorResponse(String code, String message, Map<String,String> fields) {}
 }

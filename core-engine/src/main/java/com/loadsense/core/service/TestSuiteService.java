@@ -187,6 +187,8 @@ public class TestSuiteService {
         entity.loadProbeEnabled = req.enableLoadProbe();
         entity.loadProbeLevel = probeLevel;
         entity.isGateRun = req.gateRun();
+        entity.planVersionId = req.planVersionId();
+        entity.requirementsSnapshotJson = req.requirementsSnapshotJson();
         entity.planYaml = "# Đang khởi tạo kế hoạch từ Browser Agent...\nuseCases: []\n";
         entity.casesJson = "[]";
         entity.findingsJson = "[]";
@@ -198,7 +200,7 @@ public class TestSuiteService {
         autonomousExecutor.submit(() -> executeAutonomousLifecycle(
             owner, saved.id, req.projectId(), startUri.toString(), promptScope, maxCases,
             req.enableLoadProbe(), probeLevel, req.gateRun(), req.plannedCases(),
-            req.authProfiles(), req.normalizedSpec(), cancelled
+            req.authProfiles(), req.normalizedSpec(), req.resolvedEnvironmentType(), req.allowMutations(), cancelled
         ));
         return view(saved);
     }
@@ -223,7 +225,7 @@ public class TestSuiteService {
         UUID owner, UUID suiteId, UUID projectId, String targetUrl, String promptScope,
         int maxCases, boolean enableLoadProbe, String probeLevel, boolean isGateRun,
         List<Map<String, Object>> plannedCases, List<AuthRoleInput> authProfiles,
-        Map<String, Object> normalizedSpec, AtomicBoolean cancelled
+        Map<String, Object> normalizedSpec, String environmentType, boolean allowMutations, AtomicBoolean cancelled
     ) {
         List<SuiteUseCaseGroup> currentGroups = new ArrayList<>();
         List<FindingDto> findings = new ArrayList<>();
@@ -239,6 +241,8 @@ public class TestSuiteService {
             agentBody.put("allowedHosts", allowedHosts);
             agentBody.put("concurrency", 3);
             agentBody.put("gateRun", isGateRun);
+            agentBody.put("environmentType", (environmentType == null || environmentType.isBlank()) ? "STAGING" : environmentType);
+            agentBody.put("allowMutations", allowMutations);
             if (plannedCases != null && !plannedCases.isEmpty()) {
                 agentBody.put("plannedCases", plannedCases);
             }

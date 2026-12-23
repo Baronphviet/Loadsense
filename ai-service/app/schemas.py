@@ -246,3 +246,48 @@ class InvestigateCaseRequest(Contract):
     stepLogs: list[dict[str, Any]] = Field(default_factory=list, max_length=40)
     codeSummary: dict[str, Any] = Field(default_factory=dict)
     mode: Literal["CAUSE", "FIX", "TICKET_DRAFT", "ALL"] = "ALL"
+
+
+class ExtractRequirementsRequest(Contract):
+    docsContext: str = Field(default="", max_length=200000)
+    openapiSpec: dict[str, Any] | str | None = None
+    codeSummary: dict[str, Any] = Field(default_factory=dict)
+    stateGraph: dict[str, Any] | None = None
+    clarificationQa: list[dict[str, Any]] = Field(default_factory=list)
+    authRoles: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class ExploreV2Request(Contract):
+    baseUrl: str = Field(min_length=1, max_length=2048)
+    allowedHosts: list[str] = Field(default_factory=list, max_length=32)
+    authProfiles: list[dict[str, Any]] = Field(default_factory=list, max_length=10)
+    maxStepsPerRole: int = Field(default=8, ge=2, le=16)
+    environmentType: Literal["DEVELOPMENT", "STAGING", "PRODUCTION"] = "STAGING"
+    allowMutations: bool = False
+
+
+class DesignPlanV2Request(Contract):
+    baseUrl: str = Field(min_length=1, max_length=2048)
+    requirements: list[dict[str, Any]] = Field(default_factory=list)
+    stateGraph: dict[str, Any] | None = None
+    docsContext: str = Field(default="", max_length=200000)
+    openapiSpec: dict[str, Any] | str | None = None
+    authRoles: list[dict[str, Any]] = Field(default_factory=list)
+    promptScope: str = Field(default="", max_length=4000)
+
+
+class RunAgenticCaseRequest(Contract):
+    baseUrl: str = Field(min_length=1, max_length=2048)
+    allowedHosts: list[str] = Field(default_factory=list, max_length=32)
+    caseId: str = Field(default="AGENT-001", max_length=80)
+    requirementCode: str = Field(default="", max_length=40)
+    testGoal: str = Field(min_length=1, max_length=2000)
+    role: str = Field(default="guest", max_length=40)
+    targetUrl: str = Field(default="", max_length=2048)
+    testData: dict[str, Any] = Field(default_factory=dict)
+    expectedOutcome: str = Field(default="", max_length=1000)
+    authProfiles: list[dict[str, Any]] = Field(default_factory=list, max_length=10)
+    maxSteps: int = Field(default=16, ge=2, le=25)
+    environmentType: Literal["DEVELOPMENT", "STAGING", "PRODUCTION"] = "STAGING"
+    allowMutations: bool = False
+    recordTracePath: str = Field(default="", max_length=512)

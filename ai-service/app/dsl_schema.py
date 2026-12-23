@@ -214,6 +214,8 @@ def is_strong_assertion_step(step: dict[str, Any]) -> bool:
     if kind == "assert_status":
         val = str(step.get("value") or "").strip()
         return val not in ("", "<400")
+    if kind == "api_request":
+        return step.get("expectedStatus") is not None and str(step.get("expectedStatus")).strip() not in ("", "<400")
     return False
 
 

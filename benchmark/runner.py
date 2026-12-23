@@ -226,6 +226,62 @@ def run_single_iteration(
                 summary = evt
         return {"plan": sample_plan, "summary": summary, "planSource": "DRY_RUN"}
 
+    if mode == "v2":
+        from app.context_engine import ContextIndex
+        from app.explorer_agent import explore_application
+        from app.requirement_analyst import extract_requirements
+        from app.test_designer import design_istqb_test_plan
+
+        prd_text = _load_prd()
+        openapi_text = (TARGET_APP_DIR / "openapi.json").read_text(encoding="utf-8")
+        state_graph = explore_application(
+            base_url=base_url,
+            allowed_hosts=["127.0.0.1", "localhost"],
+            auth_profiles=auth_profiles,
+            model=model,
+            max_steps_per_role=6,
+        )
+        req_res = extract_requirements(
+            docs_context=prd_text,
+            openapi_spec=openapi_text,
+            state_graph=state_graph,
+            auth_roles=auth_profiles,
+            model=model,
+        )
+        ctx_index = ContextIndex()
+        ctx_index.add_markdown(prd_text, source_name="PRD")
+        ctx_index.add_openapi(openapi_text, source_name="OpenAPI")
+        designed = design_istqb_test_plan(
+            base_url=base_url,
+            requirements=req_res["requirements"],
+            state_graph=state_graph,
+            context_index=ctx_index,
+            auth_roles=auth_profiles,
+            prompt_scope="Kiểm thử toàn bộ REQ-001 đến REQ-012 theo tài liệu PRD ShopBench",
+            model=model,
+        )
+        plan_groups = designed["useCases"]
+        summary = {"useCases": [], "findings": []}
+        for evt in stream_autonomous_browser_run(
+            target_url=base_url,
+            max_cases=max_cases,
+            allowed_hosts=["127.0.0.1", "localhost"],
+            model=model,
+            planned_cases=plan_groups,
+            auth_profiles=auth_profiles,
+            normalized_spec=designed["testPlan"],
+            concurrency=1,
+        ):
+            if evt.get("type") == "RUN_SUMMARY":
+                summary = evt
+        return {
+            "plan": plan_groups,
+            "summary": summary,
+            "planSource": designed.get("planSource", "DETERMINISTIC_ISTQB"),
+            "fallbackReason": designed.get("fallbackReason"),
+            "mode": "v2",
+        }
+
     crawl = _crawl_target(base_url, ["127.0.0.1", "localhost"], max_pages=10)
     notes = build_exploration_notes(base_url, crawl, None)
     spec, plan_groups, diff = generate_dynamic_test_plan(

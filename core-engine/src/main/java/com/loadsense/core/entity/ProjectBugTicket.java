@@ -64,6 +64,18 @@ public class ProjectBugTicket {
     @Column(length = 64)
     public String fingerprint;
 
+    @Column(name = "requirement_code", length = 40)
+    public String requirementCode;
+
+    @Column(name = "origin_type", length = 24)
+    public String originType;
+
+    @Column(name = "trace_path", length = 512)
+    public String tracePath;
+
+    @Column(name = "repro_playwright_code", columnDefinition = "TEXT")
+    public String reproPlaywrightCode;
+
     @Column(name = "created_at", nullable = false)
     public Instant createdAt = Instant.now();
 

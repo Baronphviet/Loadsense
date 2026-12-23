@@ -7,10 +7,13 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from jsonschema import validators, exceptions as schema_errors
 from pydantic import ValidationError
 from .model import NvidiaModel
+from .agentic_runner import run_agentic_test_case
 from .auth_discovery import attempt_auto_signup_and_login
 from .browser_agent import stream_autonomous_browser_run
 from .case_investigator import investigate_case
+from .context_engine import ContextIndex
 from .doc_chatbot import DocKnowledgeBase
+from .explorer_agent import explore_application
 from .github_context import fetch_github_code_summary
 from .product_memory import curate_post_run_memory
 from .project_agent import _crawl_target, handle_project_agent_chat
@@ -20,6 +23,8 @@ from .project_planner import (
     refine_test_plan,
 )
 from .report_synthesizer import synthesize_ai_run_report
+from .requirement_analyst import extract_requirements
+from .test_designer import design_istqb_test_plan
 from .schemas import (
     ParsePromptRequest, ParsePromptResponse, GenerateMockDataRequest,
     GenerateMockDataResponse, AnalyzeLogRequest, AnalyzeLogResponse,
@@ -27,6 +32,7 @@ from .schemas import (
     BrowserAgentRunRequest, DocChatRequest, ProjectAnalyzeRequest,
     ProjectGeneratePlanRequest, ProjectRefinePlanRequest, ProjectAgentChatRequest,
     SummarizeRunReportRequest, CurateMemoryRequest, AutoSignupRequest, InvestigateCaseRequest,
+    ExtractRequirementsRequest, ExploreV2Request, DesignPlanV2Request, RunAgenticCaseRequest,
 )
 
 app = FastAPI(title="LoadSense Browser Agent & AI Service", version="0.5.0")
@@ -580,6 +586,71 @@ def curate_memory(request: CurateMemoryRequest):
 @app.post("/agent/cases/investigate")
 def agent_investigate_case(request: InvestigateCaseRequest):
     return investigate_case(request.model_dump(), model=model)
+
+
+@app.post("/agent/v2/requirements/extract")
+def agent_v2_extract_requirements(request: ExtractRequirementsRequest):
+    return extract_requirements(
+        docs_context=request.docsContext,
+        openapi_spec=request.openapiSpec,
+        code_summary=request.codeSummary,
+        state_graph=request.stateGraph,
+        clarification_qa=request.clarificationQa,
+        auth_roles=request.authRoles,
+        model=model,
+    )
+
+
+@app.post("/agent/v2/explore")
+def agent_v2_explore(request: ExploreV2Request):
+    return explore_application(
+        base_url=request.baseUrl,
+        allowed_hosts=request.allowedHosts,
+        auth_profiles=request.authProfiles,
+        model=model,
+        max_steps_per_role=request.maxStepsPerRole,
+        environment_type=request.environmentType,
+        allow_mutations=request.allowMutations,
+    )
+
+
+@app.post("/agent/v2/design-plan")
+def agent_v2_design_plan(request: DesignPlanV2Request):
+    ctx_index = ContextIndex()
+    if request.docsContext:
+        ctx_index.add_markdown(request.docsContext, source_name="PRD")
+    if request.openapiSpec:
+        ctx_index.add_openapi(request.openapiSpec, source_name="OpenAPI")
+    return design_istqb_test_plan(
+        base_url=request.baseUrl,
+        requirements=request.requirements,
+        state_graph=request.stateGraph,
+        context_index=ctx_index,
+        auth_roles=request.authRoles,
+        prompt_scope=request.promptScope,
+        model=model,
+    )
+
+
+@app.post("/agent/v2/run-agentic-case")
+def agent_v2_run_agentic_case(request: RunAgenticCaseRequest):
+    return run_agentic_test_case(
+        base_url=request.baseUrl,
+        allowed_hosts=request.allowedHosts,
+        case_id=request.caseId,
+        requirement_code=request.requirementCode,
+        test_goal=request.testGoal,
+        role=request.role,
+        target_url=request.targetUrl,
+        test_data=request.testData,
+        expected_outcome=request.expectedOutcome,
+        auth_profiles=request.authProfiles,
+        model=model,
+        max_steps=request.maxSteps,
+        environment_type=request.environmentType,
+        allow_mutations=request.allowMutations,
+        record_trace_path=request.recordTracePath,
+    )
 
 
 @app.get("/docs/articles")
