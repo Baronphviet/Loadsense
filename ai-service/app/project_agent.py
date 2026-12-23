@@ -409,7 +409,7 @@ def handle_project_agent_chat(payload: dict[str, Any], model: NvidiaModel | None
             }
 
         code_summary = project_state.get("codeSummary") or {}
-        if github_repo_url and (attachments.get("githubRepoUrl") or not code_summary.get("connected")):
+        if github_repo_url and (attachments.get("githubRepoUrl") or attachments.get("githubToken") or not code_summary.get("connected")):
             code_summary = fetch_github_code_summary(github_repo_url, github_branch, github_token)
             updated_state["codeSummary"] = code_summary
 

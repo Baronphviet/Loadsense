@@ -15,6 +15,7 @@ from .context_engine import ContextIndex
 from .doc_chatbot import DocKnowledgeBase
 from .explorer_agent import explore_application
 from .github_context import fetch_github_code_summary
+from .repo_index import list_repo_tree, load_repo_snapshot, read_repo_file, search_repo_code
 from .product_memory import curate_post_run_memory
 from .project_agent import _crawl_target, handle_project_agent_chat
 from .project_planner import (
@@ -33,6 +34,7 @@ from .schemas import (
     ProjectGeneratePlanRequest, ProjectRefinePlanRequest, ProjectAgentChatRequest,
     SummarizeRunReportRequest, CurateMemoryRequest, AutoSignupRequest, InvestigateCaseRequest,
     ExtractRequirementsRequest, ExploreV2Request, DesignPlanV2Request, RunAgenticCaseRequest,
+    GitHubSyncRequest, GitHubSearchRequest, GitHubReadFileRequest,
 )
 
 app = FastAPI(title="LoadSense Browser Agent & AI Service", version="0.5.0")
@@ -484,6 +486,40 @@ def browser_agent_run(request: BrowserAgentRunRequest):
     if summary is None:
         raise HTTPException(502, detail={"code": "BROWSER_AGENT_ERROR", "message": "Browser Agent không trả về kết quả tổng hợp"})
     return {"summary": summary, "aiReport": ai_report, "eventCount": len(events)}
+
+
+@app.post("/agent/github/sync")
+def agent_github_sync(request: GitHubSyncRequest):
+    return fetch_github_code_summary(
+        request.githubRepoUrl,
+        request.githubBranch,
+        request.githubToken,
+    )
+
+
+@app.post("/agent/github/search")
+def agent_github_search(request: GitHubSearchRequest):
+    snap = load_repo_snapshot(request.repoFullName, request.ref, ignore_ttl=True)
+    if snap is None:
+        return {"ok": False, "status": "INDEX_MISSING", "hits": [], "tree": []}
+    hits = search_repo_code(snap, request.query, path_prefix=request.pathPrefix, limit=request.limit)
+    tree = list_repo_tree(snap, prefix=request.pathPrefix, limit=60)
+    return {
+        "ok": True,
+        "status": "OK",
+        "repoFullName": snap.get("repoFullName"),
+        "commitSha": snap.get("commitSha"),
+        "hits": hits,
+        "tree": tree,
+    }
+
+
+@app.post("/agent/github/read-file")
+def agent_github_read_file(request: GitHubReadFileRequest):
+    snap = load_repo_snapshot(request.repoFullName, request.ref, ignore_ttl=True)
+    if snap is None:
+        return {"ok": False, "status": "INDEX_MISSING", "error": "Chưa có chỉ mục repository. Hãy bấm Đồng bộ lại."}
+    return read_repo_file(snap, request.path, request.startLine, request.endLine)
 
 
 @app.post("/agent/projects/crawl-and-analyze")

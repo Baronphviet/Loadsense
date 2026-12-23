@@ -35,7 +35,7 @@ public class SecurityConfig {
     @Bean SecurityFilterChain security(HttpSecurity http, ApiKeyService apiKeyService) throws Exception {
         return http.csrf(c -> c.disable()).cors(c -> {})
             .sessionManagement(s -> s.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
-            .authorizeHttpRequests(a -> a.requestMatchers("/api/auth/**","/api/health","/ws","/demo/echo","/error").permitAll()
+            .authorizeHttpRequests(a -> a.requestMatchers("/api/auth/**","/api/health","/api/integrations/github/callback","/ws","/demo/echo","/error").permitAll()
                 .anyRequest().authenticated())
             .addFilterBefore(new ApiKeyAuthenticationFilter(apiKeyService), BearerTokenAuthenticationFilter.class)
             .oauth2ResourceServer(o -> o.bearerTokenResolver(apiKeyAwareBearerTokenResolver()).jwt(j -> {})).build();

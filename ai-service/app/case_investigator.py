@@ -13,6 +13,7 @@ import re
 from typing import Any
 
 from .model import NvidiaModel
+from .repo_index import load_repo_snapshot, search_repo_code
 
 logger = logging.getLogger(__name__)
 
@@ -355,6 +356,21 @@ def investigate_case(payload: dict[str, Any], model: NvidiaModel | None = None) 
         findings=findings,
     )
 
+    code_summary = payload.get("codeSummary") or {}
+    code_evidence: list[dict[str, Any]] = []
+    repo_full_name = str(code_summary.get("repoFullName") or "").strip()
+    if repo_full_name and code_summary.get("connected"):
+        ref = str(code_summary.get("commitSha") or code_summary.get("defaultBranch") or "")
+        snap = load_repo_snapshot(repo_full_name, ref, ignore_ttl=True)
+        if snap is None and code_summary.get("defaultBranch"):
+            snap = load_repo_snapshot(repo_full_name, str(code_summary["defaultBranch"]), ignore_ttl=True)
+        if snap is not None:
+            url_path = target_url.split("?")[0].rstrip("/").split("/")[-1] if target_url else ""
+            search_q = " ".join(x for x in (url_path, case_name, failure_summary[:80]) if x)
+            code_evidence = search_repo_code(snap, search_q, limit=4)
+            for hit in code_evidence[:2]:
+                evidence_points.append(f"Mã nguồn nghi ngờ: `{hit['file']}:{hit['line']}` (score {hit['score']})")
+
     ai_generated = False
     if model is not None and model.is_configured() and status != "PASSED":
         schema = {
@@ -389,7 +405,8 @@ def investigate_case(payload: dict[str, Any], model: NvidiaModel | None = None) 
                     "evidencePoints": evidence_points,
                     "stepsToReproduce": steps_to_reproduce[:10],
                     "excerpt": str(payload.get("excerpt") or "")[:400],
-                    "codeSummary": payload.get("codeSummary") or {},
+                    "codeSummary": code_summary,
+                    "codeEvidence": code_evidence[:4],
                 },
                 schema,
                 max_tokens=700,
@@ -439,5 +456,6 @@ def investigate_case(payload: dict[str, Any], model: NvidiaModel | None = None) 
         "proposedFix": proposed_fix,
         "fixPrompt": fix_prompt,
         "ticketDraft": ticket_draft,
+        "codeEvidence": code_evidence,
         "aiGenerated": ai_generated,
     }

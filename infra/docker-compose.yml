@@ -30,6 +30,10 @@ services:
       AI_SERVICE_URL: ${AI_SERVICE_URL:-http://127.0.0.1:18000}
       AI_SERVICE_TOKEN: ${AI_SERVICE_TOKEN:-loadsense-local-dev-token}
       MEDIA_STORAGE_DIR: /data/project-media
+      GITHUB_CLIENT_ID: ${GITHUB_CLIENT_ID:-}
+      GITHUB_CLIENT_SECRET: ${GITHUB_CLIENT_SECRET:-}
+      GITHUB_APP_SLUG: ${GITHUB_APP_SLUG:-}
+      GITHUB_OAUTH_REDIRECT_URI: ${GITHUB_OAUTH_REDIRECT_URI:-http://localhost:8080/api/integrations/github/callback}
     volumes:
       - project_media_data:/data/project-media
     depends_on:

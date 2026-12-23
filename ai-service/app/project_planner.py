@@ -10,6 +10,7 @@ from .authoring_gates import evaluate_authoring_gates
 from .dsl_schema import validate_and_normalize_step
 from .model import NvidiaModel
 from .product_memory import select_relevant_memory
+from .repo_index import build_compact_code_brief
 from .safety import SecretRedactor, wrap_untrusted_observation
 
 logger = logging.getLogger(__name__)
@@ -965,7 +966,10 @@ def generate_dynamic_test_plan(
                     "promptScope": prompt_scope,
                     "authRoles": role_names or ["guest"],
                     "explorationNotes": wrap_untrusted_observation(str(exploration_notes)[:6000], "exploration notes"),
-                    "codeSummary": wrap_untrusted_observation(str(code_summary or {})[:4000], "repository summary"),
+                    "codeSummary": wrap_untrusted_observation(
+                        build_compact_code_brief(code_summary, max_chars=8000) or str(code_summary or {})[:4000],
+                        "repository summary",
+                    ),
                     "docsContext": wrap_untrusted_observation((docs_context or "")[:4000], "project docs"),
                     "clarificationQA": clarification_qa,
                     "discoveredFormsAndButtons": wrap_untrusted_observation(

@@ -4,6 +4,7 @@ import useSuiteStream from '../useSuiteStream'
 import AgentActionGraph from './AgentActionGraph'
 import AiRunReportPanel from './AiRunReportPanel'
 import FindingEvidencePanel from './FindingEvidencePanel'
+import GitHubConnectCard from './GitHubConnectCard'
 import ProjectAgentChat from './ProjectAgentChat'
 import ProjectBugTicketsPanel from './ProjectBugTicketsPanel'
 import ProjectDocsPanel, { resolveDocsStage } from './ProjectDocsPanel'
@@ -1333,12 +1334,14 @@ export default function ProjectWorkspace({
                     )}
                   </section>
 
-                  {project.codeSummary?.connected && (
+                  {project.codeSummary?.connected ? (
                     <section className="surface-card">
                       <div className="card-head">
                         <div>
                           <h3>Ngữ cảnh Mã nguồn GitHub ({project.codeSummary.repoFullName})</h3>
-                          <p>Tự động phân tích framework, routes và API surface.</p>
+                          <p>
+                            {project.codeSummary.defaultBranch}{project.codeSummary.commitSha ? ` · ${project.codeSummary.commitSha.slice(0, 7)}` : ''} · {project.codeSummary.filesIndexed || 0} file đã chỉ mục
+                          </p>
                         </div>
                         <span className="mono-badge">{(project.codeSummary.frameworks || []).join(', ') || 'GitHub Connected'}</span>
                       </div>
@@ -1350,7 +1353,12 @@ export default function ProjectWorkspace({
                         </div>
                       )}
                     </section>
-                  )}
+                  ) : project.githubRepoUrl && project.codeSummary?.error ? (
+                    <section className="alert-bar error" role="alert" style={{ marginBottom: 0 }}>
+                      <span>GitHub ({project.githubRepoUrl}): {project.codeSummary.error}</span>
+                      <button type="button" className="btn btn-sm" onClick={() => focusRightTab('sources')}>Mở Sources</button>
+                    </section>
+                  ) : null}
                 </div>
               )}
 
@@ -1593,33 +1601,22 @@ export default function ProjectWorkspace({
               {/* CLOSABLE RESOURCE TAB: SOURCES (GitHub + PRD + RBAC) */}
               {activeTab === 'sources' && (
                 <div className="tab-panel-stack">
+                  <GitHubConnectCard
+                    token={token}
+                    project={project}
+                    onProjectUpdated={onProjectUpdated}
+                    onNotice={msg => setNotice(msg)}
+                  />
+
                   <section className="surface-card">
                     <div className="card-head">
                       <div>
-                        <h3>Mã nguồn &amp; Tài liệu đặc tả (Sources)</h3>
-                        <p>Kết nối GitHub và đính kèm PRD/OpenAPI.</p>
+                        <h3>Tài liệu đặc tả (PRD / OpenAPI)</h3>
+                        <p>Đính kèm yêu cầu sản phẩm để trích xuất Requirement và thiết kế Test Case.</p>
                       </div>
                     </div>
 
                     <form onSubmit={saveSetup} style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-                      <label className="field-label">
-                        GitHub Repository URL
-                        <input type="url" placeholder="https://github.com/org/repo" value={setupRepo} onChange={e => setSetupRepo(e.target.value)} />
-                      </label>
-
-                      <div className="secret-card-box">
-                        <span style={{ fontSize: 12, fontWeight: 600, display: 'flex', alignItems: 'center', gap: 6 }}>
-                          <LockIcon size={13} />
-                          GitHub PAT {project.hasGithubToken ? '(Đã lưu)' : '(tùy chọn)'}
-                        </span>
-                        <input
-                          type="password"
-                          placeholder={project.hasGithubToken ? 'Token mới…' : 'ghp_…'}
-                          value={setupPat}
-                          onChange={e => setSetupPat(e.target.value)}
-                        />
-                      </div>
-
                       <label className="field-label">
                         Tải file PRD / OpenAPI
                         <input type="file" accept=".md,.txt,.json,.yaml,.yml" onChange={handleDocsFileUpload} />
@@ -1632,7 +1629,7 @@ export default function ProjectWorkspace({
 
                       <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
                         <button type="submit" className="btn btn-primary btn-sm" disabled={busy}>
-                          {busy ? 'Đang lưu…' : 'Lưu Sources'}
+                          {busy ? 'Đang lưu…' : 'Lưu PRD'}
                         </button>
                       </div>
                     </form>

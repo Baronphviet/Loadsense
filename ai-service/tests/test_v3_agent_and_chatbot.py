@@ -54,22 +54,31 @@ class V3AgentAndChatbotTest(unittest.TestCase):
         self.assertEqual((owner, repo, br), ("TestSprite", "testsprite-cli", "main"))
 
         with patch("app.github_context.requests.get") as mock_get:
-            meta = unittest.mock.Mock(status_code=200)
+            import io
+            import tarfile
+            meta = unittest.mock.Mock(status_code=200, headers={"X-RateLimit-Remaining": "4999"})
             meta.json.return_value = {"default_branch": "main", "private": True, "description": "App", "language": "TypeScript"}
-            tree = unittest.mock.Mock(status_code=200)
-            tree.json.return_value = {"tree": [{"type": "blob", "path": "package.json"}, {"type": "blob", "path": "src/routes/auth.ts"}]}
-            pkg = unittest.mock.Mock(status_code=200)
-            import base64
-            pkg.json.return_value = {"content": base64.b64encode(b'{"dependencies":{"react":"18.0.0"}}').decode()}
-            auth_f = unittest.mock.Mock(status_code=200)
-            auth_f.json.return_value = {"content": base64.b64encode(b"app.post('/api/admin/users', hasRole('ADMIN'))").decode()}
-            mock_get.side_effect = [meta, tree, pkg, auth_f]
+            commit = unittest.mock.Mock(status_code=200, headers={"X-RateLimit-Remaining": "4998"})
+            commit.json.return_value = {"sha": "abc1234567890", "commit": {"message": "feat: add auth"}}
+            buf = io.BytesIO()
+            with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+                for rel, content in [
+                    ("package.json", b'{"dependencies":{"react":"18.0.0"}}'),
+                    ("src/routes/auth.ts", b"app.post('/api/admin/users', hasRole('ADMIN'))"),
+                ]:
+                    ti = tarfile.TarInfo(name=f"org-private-app-abc123/{rel}")
+                    ti.size = len(content)
+                    tf.addfile(ti, io.BytesIO(content))
+            tar_resp = unittest.mock.Mock(status_code=200, headers={"X-RateLimit-Remaining": "4997"})
+            tar_resp.iter_content.return_value = [buf.getvalue()]
+            tar_resp.close = unittest.mock.Mock()
+            mock_get.side_effect = [meta, commit, tar_resp]
 
             secret_pat = "ghp_superSecretPat1234567890"
             summary = fetch_github_code_summary("https://github.com/org/private-app", github_token=secret_pat)
             self.assertTrue(summary["connected"])
             self.assertIn("React", summary["frameworks"])
-            self.assertIn("/api/admin/users", summary["detectedApis"])
+            self.assertTrue(any("/api/admin/users" in a for a in summary["detectedApis"]))
             self.assertNotIn(secret_pat, json.dumps(summary))
 
     def test_dynamic_plan_and_chat_refinement_diff(self):

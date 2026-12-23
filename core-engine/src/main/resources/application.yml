@@ -31,3 +31,8 @@ loadsense:
   ai-service-token: ${AI_SERVICE_TOKEN:loadsense-local-dev-token}
   ai-rate-limit-per-minute: ${AI_RATE_LIMIT_PER_MINUTE:10}
   media-storage-dir: ${MEDIA_STORAGE_DIR:/tmp/loadsense-media}
+  github:
+    client-id: ${GITHUB_CLIENT_ID:}
+    client-secret: ${GITHUB_CLIENT_SECRET:}
+    app-slug: ${GITHUB_APP_SLUG:}
+    redirect-uri: ${GITHUB_OAUTH_REDIRECT_URI:http://localhost:8080/api/integrations/github/callback}
