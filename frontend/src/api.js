@@ -1,6 +1,6 @@
 const BASE = import.meta.env.VITE_API_BASE_URL || ''
 
-export async function api(path, { token, method = 'GET', body, raw = false, signal } = {}) {
+export async function api(path, { token, method = 'GET', body, raw = false, blob = false, signal } = {}) {
   const response = await fetch(`${BASE}/api${path}`, {
     method,
     signal,
@@ -17,6 +17,7 @@ export async function api(path, { token, method = 'GET', body, raw = false, sign
     throw new Error(details || problem.message || `Dịch vụ trả về lỗi ${response.status}`)
   }
   if (response.status === 204) return null
+  if (blob) return response.blob()
   return raw ? response.text() : response.json()
 }
 

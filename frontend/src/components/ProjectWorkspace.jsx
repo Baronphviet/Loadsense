@@ -7,6 +7,7 @@ import FindingEvidencePanel from './FindingEvidencePanel'
 import GitHubConnectCard from './GitHubConnectCard'
 import ProjectAgentChat from './ProjectAgentChat'
 import ProjectBugTicketsPanel from './ProjectBugTicketsPanel'
+import ProjectBrowserChecks from './ProjectBrowserChecks'
 import ProjectDocsPanel, { resolveDocsStage } from './ProjectDocsPanel'
 import {
   AlertTriangleIcon,
@@ -50,6 +51,7 @@ const RESOURCE_TAB_META = {
   sources: { label: 'Sources', Icon: LayersIcon },
   cases: { label: 'Test Cases', Icon: FileTextIcon },
   runs: { label: 'Test Runs', Icon: PlayIcon },
+  'browser-checks': { label: 'Kiểm thử trình duyệt', Icon: PlayIcon },
   bugs: { label: 'Bug Tickets', Icon: BugIcon },
   insights: { label: 'Insights', Icon: GaugeIcon },
   knowledge: { label: 'Bộ nhớ AI', Icon: BookOpenIcon },
@@ -2135,6 +2137,8 @@ export default function ProjectWorkspace({
               )}
 
               {/* CLOSABLE RESOURCE TAB: PROJECT BUG TICKETS */}
+              {activeTab === 'browser-checks' && <ProjectBrowserChecks project={project} token={token} />}
+
               {activeTab === 'bugs' && (
                 <ProjectBugTicketsPanel
                   project={project}

@@ -50,6 +50,7 @@ const PROJECT_RESOURCE_ITEMS = [
   ['sources', 'Nguồn ngữ cảnh', LayersIcon],
   ['cases', 'Test Cases', FileTextIcon],
   ['runs', 'Test Runs', PlayIcon],
+  ['browser-checks', 'Kiểm thử trình duyệt', PlayIcon],
   ['bugs', 'Bug Tickets', BugIcon],
   ['insights', 'Insights', GaugeIcon],
   ['knowledge', 'Bộ nhớ AI', BookOpenIcon],
@@ -64,6 +65,7 @@ const TAB_LABELS = {
   sources: 'Sources',
   cases: 'Test Cases',
   runs: 'Test Runs',
+  'browser-checks': 'Kiểm thử trình duyệt',
   bugs: 'Bug Tickets',
   insights: 'Insights',
   knowledge: 'Bộ nhớ AI',
@@ -166,9 +168,8 @@ export default function App() {
       const proj = await api(`/projects/${projectId}`, { token: session.token })
       setActiveProject(proj)
       setActiveSuiteId(runId || proj.runs?.[0]?.id || null)
-      const isResourceTab = t => ['requirements', 'sources', 'cases', 'runs', 'bugs', 'insights', 'knowledge'].includes(t)
       if (targetTab) {
-        setOpenProjectPages(isResourceTab(targetTab) ? [targetTab] : [])
+        setOpenProjectPages(PROJECT_RESOURCE_ITEMS.some(([key]) => key === targetTab) ? [targetTab] : [])
         setProjectTab(targetTab)
       } else if (proj.onboardingStatus === 'DRAFT' && !proj.baseUrl) {
         setOpenProjectPages([])
@@ -196,7 +197,7 @@ export default function App() {
   }, [session])
 
   const openProjectResourcePage = useCallback(tabId => {
-    if (['requirements', 'sources', 'cases', 'runs', 'bugs', 'insights', 'knowledge'].includes(tabId)) {
+    if (PROJECT_RESOURCE_ITEMS.some(([key]) => key === tabId)) {
       setOpenProjectPages(prev => (prev.includes(tabId) ? prev : [...prev, tabId]))
     }
     setProjectTab(tabId)

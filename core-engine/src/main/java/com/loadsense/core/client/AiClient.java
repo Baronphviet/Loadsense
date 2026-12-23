@@ -63,9 +63,12 @@ public class AiClient {
         catch (Exception e) { throw new ApiException(HttpStatus.SERVICE_UNAVAILABLE,"AI_UNAVAILABLE","Không thể kết nối Browser & AI Service"); }
     }
     public JsonNode call(String path, Object body) {
+        return call(path, body, Duration.ofSeconds(180));
+    }
+    public JsonNode call(String path, Object body, Duration timeout) {
         if (!configured()) throw new ApiException(HttpStatus.SERVICE_UNAVAILABLE,"AI_UNAVAILABLE","AI Service chưa được cấu hình");
         try {
-            var request=HttpRequest.newBuilder(URI.create(url+path)).timeout(Duration.ofSeconds(180))
+            var request=HttpRequest.newBuilder(URI.create(url+path)).timeout(timeout)
                 .header("Content-Type","application/json").header("X-AI-Service-Token",token)
                 .POST(HttpRequest.BodyPublishers.ofString(json.writeValueAsString(body))).build();
             var response=client.send(request,HttpResponse.BodyHandlers.ofString());

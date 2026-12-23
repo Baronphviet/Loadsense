@@ -11,6 +11,7 @@ from .model import NvidiaModel
 from .agentic_runner import run_agentic_test_case
 from .auth_discovery import attempt_auto_signup_and_login
 from .browser_agent import stream_autonomous_browser_run
+from .browser_check import BrowserCheckRequest, capture_browser_check
 from .case_investigator import investigate_case
 from .context_engine import ContextIndex
 from .doc_chatbot import DocKnowledgeBase
@@ -424,6 +425,11 @@ def explain_suite_case(request: ExplainSuiteCaseRequest):
     )
     result.analysisMode = "model"
     return result
+
+
+@app.post("/browser-checks/capture")
+def browser_check(request: BrowserCheckRequest):
+    return capture_browser_check(request)
 
 
 @app.post("/browser-agent/run-stream")
