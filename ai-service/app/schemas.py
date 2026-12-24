@@ -315,6 +315,7 @@ class GitHubSearchRequest(Contract):
     query: str = Field(min_length=1, max_length=300)
     pathPrefix: str = Field(default="", max_length=256)
     limit: int = Field(default=8, ge=1, le=20)
+    githubToken: str | None = Field(default=None, max_length=512)
 
 
 class GitHubReadFileRequest(Contract):
@@ -323,6 +324,7 @@ class GitHubReadFileRequest(Contract):
     path: str = Field(min_length=1, max_length=512)
     startLine: int = Field(default=1, ge=1)
     endLine: int = Field(default=160, ge=1)
+    githubToken: str | None = Field(default=None, max_length=512)
 
 
 class ExtractDocBase64Request(Contract):

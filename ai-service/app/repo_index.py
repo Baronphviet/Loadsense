@@ -16,6 +16,7 @@ from .code_analyzer import is_excluded_path
 DEFAULT_CACHE_DIR = Path(os.getenv("REPO_CACHE_DIR", "/tmp/loadsense-repo-cache"))
 CACHE_TTL_SECONDS = int(os.getenv("REPO_CACHE_TTL_SECONDS", "1800"))
 MAX_CACHED_REPOS = 20
+MAX_CACHED_PATHS = int(os.getenv("GITHUB_CONTEXT_MAX_PATHS", "100000"))
 
 _TOKEN_RE = re.compile(r"[A-Za-z0-9_./:-]{2,}")
 _REDACT_PATTERNS = (
@@ -24,6 +25,8 @@ _REDACT_PATTERNS = (
     re.compile(r"(AKIA[0-9A-Z]{16})"),
     re.compile(r"(sk-[A-Za-z0-9_-]{20,})"),
     re.compile(r"(AIza[0-9A-Za-z_-]{30,})"),
+    re.compile(r"(?i)(\b(?:api[_-]?key|client[_-]?secret|access[_-]?token|password)\b\s*[:=]\s*[\"']?)[^\s\"',;}]{8,}"),
+    re.compile(r"eyJ[A-Za-z0-9_-]{15,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"),
 )
 
 
@@ -74,7 +77,7 @@ def save_repo_snapshot(
         "branch": branch,
         "commitSha": commit_sha,
         "savedAt": time.time(),
-        "allPaths": all_paths[:1500],
+        "allPaths": all_paths[:MAX_CACHED_PATHS],
         "files": {k: _redact_secrets(v) for k, v in file_texts.items() if not is_excluded_path(k)},
         "summary": summary,
     }

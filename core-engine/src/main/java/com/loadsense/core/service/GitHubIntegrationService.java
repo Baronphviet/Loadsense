@@ -679,6 +679,16 @@ public class GitHubIntegrationService {
         reqBody.put("query", query == null ? "" : query.trim());
         reqBody.put("pathPrefix", pathPrefix == null ? "" : pathPrefix.trim());
         reqBody.put("limit", 10);
+        String pat = vault.decryptString(p.githubTokenEnc);
+        if (!hasText(pat)) {
+            GitHubProjectBinding binding = bindings.findByProjectId(projectId).orElse(null);
+            if (binding != null && binding.connectionId != null) {
+                pat = connections.findByIdAndOwnerId(binding.connectionId, ownerId)
+                    .map(this::validAccessToken)
+                    .orElse(null);
+            }
+        }
+        if (hasText(pat)) reqBody.put("githubToken", pat);
         JsonNode res = ai.call("/agent/github/search", reqBody);
         return decodeMap(res.toString());
     }

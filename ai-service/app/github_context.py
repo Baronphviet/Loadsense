@@ -1,10 +1,9 @@
-"""Read-only GitHub Repository Context Engine (1-request Tarball snapshot + Multi-language Analyzer + BM25 Index)."""
+"""Read-only GitHub Repository Context Engine (Tree API path index + bounded on-demand reads)."""
 from __future__ import annotations
 
-import io
 import logging
+import os
 import re
-import tarfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -20,10 +19,11 @@ logger = logging.getLogger(__name__)
 
 GITHUB_HOST = "github.com"
 GITHUB_API_BASE = "https://api.github.com"
-MAX_TARBALL_BYTES = 25 * 1024 * 1024  # 25 MB archive hard cap
-MAX_FILE_BYTES = 128 * 1024           # 128 KB per indexed text file
-MAX_INDEXED_FILES = 600
-MAX_ALL_PATHS = 1500
+MAX_FILE_BYTES = int(os.getenv("GITHUB_CONTEXT_MAX_FILE_BYTES", str(128 * 1024)))
+MAX_INDEXED_FILES = int(os.getenv("GITHUB_CONTEXT_MAX_FILES", "600"))
+MAX_ALL_PATHS = int(os.getenv("GITHUB_CONTEXT_MAX_PATHS", "100000"))
+MAX_READ_BYTES = int(os.getenv("GITHUB_CONTEXT_MAX_READ_BYTES", "300000"))
+_REPO_TOKENS: dict[str, str] = {}
 
 _OWNER_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 _URL_PATH_RE = re.compile(r"^/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:\.git)?(?:/(tree|blob)/(.+))?/?$")
@@ -111,49 +111,6 @@ def _parse_rate_limit(headers: Any) -> tuple[int | None, int | None]:
     return rem, retry_after
 
 
-def _extract_tarball_safely(
-    raw_bytes: bytes,
-) -> tuple[list[str], dict[str, str], str]:
-    """Safely extract text source files from a GitHub tar.gz archive in RAM (zip-slip & secret safe)."""
-    all_paths: list[str] = []
-    file_texts: dict[str, str] = {}
-    skipped_reason = ""
-
-    with tarfile.open(fileobj=io.BytesIO(raw_bytes), mode="r:gz") as tf:
-        members = tf.getmembers()
-        # Strip GitHub's single top-level "<owner>-<repo>-<sha>/" prefix
-        for member in members:
-            if not member.isfile():
-                continue  # Refuse symlinks, hardlinks, devices, FIFOs
-            raw_name = member.name.replace("\\", "/").lstrip("/")
-            if "/" not in raw_name:
-                continue
-            rel_path = raw_name.split("/", 1)[1].strip("/")
-            if not rel_path or is_excluded_path(rel_path):
-                continue
-            if len(all_paths) < MAX_ALL_PATHS:
-                all_paths.append(rel_path)
-            if not is_text_indexable(rel_path):
-                continue
-            if member.size > MAX_FILE_BYTES:
-                continue
-            if len(file_texts) >= MAX_INDEXED_FILES:
-                skipped_reason = f"Đạt giới hạn {MAX_INDEXED_FILES} file chỉ mục."
-                continue
-            extracted = tf.extractfile(member)
-            if extracted is None:
-                continue
-            chunk = extracted.read(MAX_FILE_BYTES + 1)
-            if len(chunk) > MAX_FILE_BYTES or b"\x00" in chunk[:1024]:
-                continue  # Skip oversized or binary files
-            try:
-                file_texts[rel_path] = chunk.decode("utf-8", errors="ignore")
-            except Exception:
-                continue
-
-    return all_paths, file_texts, skipped_reason
-
-
 def _fetch_commit_info(
     base_api: str,
     branch: str,
@@ -174,32 +131,145 @@ def _fetch_commit_info(
     return "", ""
 
 
-def _download_tarball_bytes(
-    base_api: str,
-    ref: str,
-    headers: dict[str, str],
-    timeout_s: tuple[float, float],
-) -> tuple[bytes | None, int, Any, str]:
-    """Download GitHub repository tarball in a single streaming request with strict size cap."""
-    ref_enc = quote(ref, safe="")
-    url = f"{base_api}/tarball/{ref_enc}"
-    resp = requests.get(url, headers=headers, timeout=timeout_s, stream=True, allow_redirects=True)
-    status = resp.status_code
-    resp_headers = resp.headers
-    if status != 200:
-        resp.close()
-        return None, status, resp_headers, ""
-    buf = bytearray()
+def _fetch_commit_tree_sha(base_api: str, commit_sha: str, headers: dict[str, str], timeout_s: float) -> str:
+    response = requests.get(f"{base_api}/git/commits/{quote(commit_sha, safe='')}", headers=headers, timeout=(8.0, timeout_s))
+    response.raise_for_status()
+    return str((response.json().get("tree") or {}).get("sha") or "")
+
+
+def _safe_tree_blob(path: str, size: int) -> bool:
+    return bool(path and not is_excluded_path(path) and is_text_indexable(path) and 0 <= size <= MAX_FILE_BYTES)
+
+
+def _fetch_tree_without_truncation(base_api: str, root_tree_sha: str, headers: dict[str, str], timeout_s: float) -> tuple[list[str], bool]:
+    """Walk direct tree entries by SHA, avoiding GitHub's recursive tree truncation."""
+    pending = [(root_tree_sha, "")]
+    paths: list[str] = []
+    capped = False
+    while pending:
+        tree_sha, prefix = pending.pop()
+        response = requests.get(f"{base_api}/git/trees/{quote(tree_sha, safe='')}", headers=headers, timeout=(8.0, timeout_s))
+        response.raise_for_status()
+        data = response.json()
+        if data.get("truncated"):
+            raise RuntimeError("GitHub truncated a non-recursive directory tree; refusing to report an incomplete path index.")
+        for item in data.get("tree", []):
+            name = str(item.get("path") or "")
+            path = f"{prefix}/{name}".strip("/")
+            if item.get("type") == "tree":
+                pending.append((str(item.get("sha") or ""), path))
+            elif item.get("type") == "blob":
+                try:
+                    size = int(item.get("size") or 0)
+                except (TypeError, ValueError):
+                    continue
+                if _safe_tree_blob(path, size):
+                    if len(paths) >= MAX_ALL_PATHS:
+                        capped = True
+                        pending.clear()
+                        break
+                    paths.append(path)
+    return paths, capped
+
+
+def _bounded_response_bytes(url: str, headers: dict[str, str], max_bytes: int) -> tuple[bytes | None, int]:
+    response = requests.get(url, headers=headers, timeout=(8.0, 15.0), stream=True)
     try:
-        for chunk in resp.iter_content(chunk_size=65536):
-            if not chunk:
-                continue
-            buf.extend(chunk)
-            if len(buf) > MAX_TARBALL_BYTES:
-                return None, 413, resp_headers, "ARCHIVE_TOO_LARGE"
+        if response.status_code != 200:
+            return None, response.status_code
+        body = bytearray()
+        for chunk in response.iter_content(chunk_size=16384):
+            if chunk:
+                body.extend(chunk)
+                if len(body) > max_bytes:
+                    return None, 413
+        return bytes(body), 200
     finally:
-        resp.close()
-    return bytes(buf), 200, resp_headers, ""
+        response.close()
+
+
+def retrieve_github_code(
+    repo_full_name: str,
+    ref: str,
+    query: str,
+    limit: int = 5,
+    total_bytes: int = MAX_READ_BYTES,
+    cache_dir: Path | None = None,
+    github_token: str | None = None,
+) -> dict[str, Any]:
+    """Rank the saved path tree, then read a small set of relevant files from GitHub."""
+    from .repo_index import _redact_secrets, load_repo_snapshot
+    snapshot = load_repo_snapshot(repo_full_name, ref, cache_dir=cache_dir, ignore_ttl=True)
+    if not snapshot:
+        return {"ok": False, "error": "Chưa có danh sách file repository; hãy đồng bộ lại GitHub."}
+    paths = snapshot.get("allPaths") or []
+    terms = {term.lower() for term in re.findall(r"[A-Za-z0-9_./:-]{2,}", query or "")}
+    ranked = sorted(paths, key=lambda path: (-sum(term in path.lower() for term in terms), path.lower()))
+    selected = [path for path in ranked if any(term in path.lower() for term in terms)][:max(1, min(10, limit))]
+    if not selected and paths:
+        selected = paths[:max(1, min(3, limit))]
+    token = (github_token or "").strip() or _REPO_TOKENS.get(f"{repo_full_name.lower()}@{snapshot.get('commitSha') or ref}", "")
+    owner, repo = repo_full_name.split("/", 1)
+    headers = {"Accept": "application/vnd.github.raw", "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "LoadSense-CodeContext/5.0"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    chunks: list[str] = []
+    issues: list[str] = []
+    bytes_read = 0
+    for path in selected:
+        remaining = total_bytes - bytes_read
+        if remaining <= 0:
+            issues.append(f"Đạt giới hạn tổng dung lượng đọc {total_bytes} byte.")
+            break
+        url = f"{GITHUB_API_BASE}/repos/{owner}/{repo}/contents/{quote(path, safe='/')}?ref={quote(str(snapshot.get('commitSha') or ref), safe='')}"
+        try:
+            raw, status = _bounded_response_bytes(url, headers, min(MAX_FILE_BYTES, remaining))
+            if status != 200 or raw is None:
+                issues.append(f"{path}: " + (f"vượt giới hạn {MAX_FILE_BYTES} byte" if status == 413 else f"GitHub HTTP {status}"))
+                continue
+            if b"\x00" in raw[:1024]:
+                issues.append(f"{path}: file nhị phân, đã bỏ qua")
+                continue
+            bytes_read += len(raw)
+            content = _redact_secrets(raw.decode("utf-8", errors="replace"))
+            chunks.append(f"---\nSource: {repo_full_name}@{snapshot.get('commitSha')}:{path}\n{content}")
+        except requests.RequestException:
+            issues.append(f"{path}: lỗi mạng khi đọc file")
+    return {"ok": bool(chunks), "context": "\n\n".join(chunks), "paths": [chunk.splitlines()[1].rsplit(":", 1)[-1] for chunk in chunks], "bytesRead": bytes_read, "issues": issues, "treeSize": len(paths)}
+
+
+def read_github_file(
+    repo_full_name: str,
+    ref: str,
+    path: str,
+    start_line: int = 1,
+    end_line: int = 160,
+    cache_dir: Path | None = None,
+    github_token: str | None = None,
+) -> dict[str, Any]:
+    from .repo_index import _redact_secrets, load_repo_snapshot
+    snapshot = load_repo_snapshot(repo_full_name, ref, cache_dir=cache_dir, ignore_ttl=True)
+    clean = (path or "").replace("\\", "/").lstrip("/")
+    if not snapshot or clean not in (snapshot.get("allPaths") or []) or is_excluded_path(clean):
+        return {"ok": False, "error": "File không nằm trong danh sách repository đã lọc."}
+    owner, repo = repo_full_name.split("/", 1)
+    headers = {"Accept": "application/vnd.github.raw", "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "LoadSense-CodeContext/5.0"}
+    token = (github_token or "").strip() or _REPO_TOKENS.get(f"{repo_full_name.lower()}@{snapshot.get('commitSha') or ref}", "")
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    url = f"{GITHUB_API_BASE}/repos/{owner}/{repo}/contents/{quote(clean, safe='/')}?ref={quote(str(snapshot.get('commitSha') or ref), safe='')}"
+    try:
+        raw, status = _bounded_response_bytes(url, headers, MAX_FILE_BYTES)
+        if status != 200 or raw is None:
+            return {"ok": False, "error": f"GitHub không đọc được file (HTTP {status})."}
+        if b"\x00" in raw[:1024]:
+            return {"ok": False, "error": f"File vượt giới hạn {MAX_FILE_BYTES} byte hoặc là file nhị phân."}
+        lines = _redact_secrets(raw.decode("utf-8", errors="replace")).splitlines()
+        start = max(1, int(start_line or 1))
+        end = min(len(lines), max(start, min(int(end_line or start + 159), start + 240)))
+        return {"ok": True, "path": clean, "startLine": start, "endLine": end, "totalLines": len(lines), "content": "\n".join(f"{index}: {lines[index - 1]}" for index in range(start, end + 1))}
+    except requests.RequestException:
+        return {"ok": False, "error": "Lỗi mạng khi đọc file từ GitHub."}
 
 
 def fetch_github_code_summary(
@@ -209,7 +279,7 @@ def fetch_github_code_summary(
     timeout_s: float = 15.0,
     cache_dir: Path | None = None,
 ) -> dict[str, Any]:
-    """Sync, extract, analyze, and index a GitHub repository in 1 tarball request."""
+    """Index safe repository paths via Git Trees API; fetch file contents only on demand."""
     parsed = parse_github_repo_url(repo_url, branch)
     if not parsed:
         return _empty_result(
@@ -266,54 +336,54 @@ def fetch_github_code_summary(
         target_branch = req_branch or meta.get("default_branch") or "main"
 
         commit_sha, commit_msg = _fetch_commit_info(base_api, target_branch, headers, timeout_s)
-        tar_bytes, tar_status, tar_headers, tar_err = _download_tarball_bytes(
-            base_api,
-            commit_sha or target_branch,
-            headers,
-            (8.0, max(20.0, timeout_s)),
-        )
-        t_rem, t_retry = _parse_rate_limit(tar_headers)
-        if t_rem is not None:
-            rem = t_rem
-        if tar_err == "ARCHIVE_TOO_LARGE" or tar_status == 413:
+        tree_ref = commit_sha or target_branch
+        tree_resp = requests.get(f"{base_api}/git/trees/{quote(tree_ref, safe='')}", params={"recursive": "1"}, headers=headers, timeout=(8.0, timeout_s))
+        rem, retry_after = _parse_rate_limit(tree_resp.headers)
+        if tree_resp.status_code == 401:
+            return _empty_result(status="AUTH_REQUIRED", repo_full_name=repo_full_name, error="GitHub Token không hợp lệ hoặc đã hết hạn. Kiểm tra quyền Contents: Read.", rate_limit_remaining=rem)
+        if tree_resp.status_code in (403, 429):
+            return _empty_result(status="RATE_LIMITED", repo_full_name=repo_full_name, error="GitHub API đã hết hạn mức hoặc từ chối quyền đọc repository.", retry_after=retry_after, rate_limit_remaining=rem)
+        if tree_resp.status_code == 404:
+            return _empty_result(status="NOT_FOUND", repo_full_name=repo_full_name, error=f"Không tìm thấy branch '{target_branch}' hoặc repository không được cấp quyền.", rate_limit_remaining=rem)
+        tree_resp.raise_for_status()
+        tree_data = tree_resp.json()
+        tree_truncated = bool(tree_data.get("truncated"))
+        raw_entries = tree_data.get("tree", [])
+        eligible_paths: list[str] = []
+        skipped_count = 0
+        path_index_capped = False
+        if tree_truncated:
+            tree_sha = _fetch_commit_tree_sha(base_api, commit_sha, headers, timeout_s)
+            if not tree_sha:
+                raise RuntimeError("GitHub commit response did not include a tree SHA.")
+            eligible_paths, path_index_capped = _fetch_tree_without_truncation(base_api, tree_sha, headers, timeout_s)
+        else:
+            for item in raw_entries:
+                if item.get("type") != "blob":
+                    continue
+                path = str(item.get("path") or "")
+                try:
+                    size = int(item.get("size") or 0)
+                except (TypeError, ValueError):
+                    size = MAX_FILE_BYTES + 1
+                if _safe_tree_blob(path, size):
+                    eligible_paths.append(path)
+                elif path:
+                    skipped_count += 1
+        selected_paths = sorted(set(eligible_paths))[:MAX_ALL_PATHS]
+        path_index_capped = path_index_capped or len(set(eligible_paths)) > MAX_ALL_PATHS
+        if not selected_paths:
             return _empty_result(
-                status="ARCHIVE_TOO_LARGE",
+                status="NO_FILES",
                 repo_full_name=repo_full_name,
-                error="Repository vượt quá giới hạn snapshot 25 MB.",
+                error=(f"GitHub trả về {len(raw_entries)} tree entry nhưng không có file source/tài liệu phù hợp "
+                       f"sau khi loại secret, binary, dependency, file build và file lớn hơn {MAX_FILE_BYTES} byte."),
                 rate_limit_remaining=rem,
-            )
-        if tar_status == 401:
-            return _empty_result(
-                status="AUTH_REQUIRED",
-                repo_full_name=repo_full_name,
-                error="Token không có quyền tải mã nguồn repo này (401).",
-                rate_limit_remaining=rem,
-            )
-        if tar_status == 403 or tar_status == 429:
-            return _empty_result(
-                status="RATE_LIMITED" if (t_rem == 0 or tar_status == 429) else "FORBIDDEN",
-                repo_full_name=repo_full_name,
-                error="Không thể tải tarball từ GitHub (rate limit hoặc thiếu quyền Contents: Read).",
-                retry_after=t_retry,
-                rate_limit_remaining=rem,
-            )
-        if tar_status == 404:
-            return _empty_result(
-                status="NOT_FOUND",
-                repo_full_name=repo_full_name,
-                error=f"Không tìm thấy branch '{target_branch}' trên repository {repo_full_name}.",
-                rate_limit_remaining=rem,
-            )
-        if tar_bytes is None or tar_status != 200:
-            return _empty_result(
-                status="ERROR",
-                repo_full_name=repo_full_name,
-                error=f"GitHub trả mã lỗi {tar_status} khi tải tarball.",
-                rate_limit_remaining=rem,
-            )
+            ) | {"defaultBranch": target_branch, "commitSha": commit_sha, "treeTruncated": tree_truncated, "treeEntries": len(raw_entries), "filesScanned": 0, "filesIndexed": 0, "fileCount": 0}
 
-        all_paths, file_texts, skipped_reason = _extract_tarball_safely(tar_bytes)
-        analysis = analyze_repository(file_texts, all_paths)
+        # Save paths only; source contents are fetched in bounded reads when the Agent needs them.
+        file_texts: dict[str, str] = {}
+        analysis = analyze_repository(file_texts, selected_paths)
 
         summary: dict[str, Any] = {
             "connected": True,
@@ -325,13 +395,18 @@ def fetch_github_code_summary(
             "private": bool(meta.get("private", False)),
             "description": meta.get("description") or "",
             "language": meta.get("language") or "",
-            "fileCount": len(all_paths),
-            "filesScanned": len(all_paths),
-            "filesIndexed": len(file_texts),
-            "skippedReason": skipped_reason,
+            "fileCount": len(selected_paths),
+            "filesScanned": len(selected_paths),
+            "filesIndexed": 0,
+            "sourceMode": "on-demand",
+            "treeEntries": len(raw_entries),
+            "filteredFiles": skipped_count,
+            "skippedReason": (f"{skipped_count} file bị loại theo bộ lọc source/secret/binary/size." if skipped_count else "") + (f" Danh sách giới hạn ở {MAX_ALL_PATHS} đường dẫn." if path_index_capped else ""),
+            "treeTruncated": tree_truncated,
+            "treeTraversalComplete": not path_index_capped,
             "rateLimitRemaining": rem,
             "indexedAt": datetime.now(timezone.utc).isoformat(),
-            "keyFilesRead": sorted(file_texts.keys())[:80],
+            "keyFilesRead": [],
             **analysis,
         }
         cache_key = save_repo_snapshot(
@@ -339,24 +414,37 @@ def fetch_github_code_summary(
             branch=target_branch,
             commit_sha=commit_sha,
             file_texts=file_texts,
-            all_paths=all_paths,
+            all_paths=selected_paths,
             summary=summary,
             cache_dir=cache_dir,
         )
         summary["indexKey"] = cache_key
+        _REPO_TOKENS[f"{repo_full_name.lower()}@{commit_sha}"] = tok
+        logger.info(
+            "GitHub tree indexed repo=%s branch=%s commit=%s entries=%d eligible_paths=%d truncated=%s traversal_complete=%s filtered=%d",
+            repo_full_name,
+            target_branch,
+            commit_sha[:12],
+            len(raw_entries),
+            len(selected_paths),
+            tree_truncated,
+            not path_index_capped,
+            skipped_count,
+        )
         return summary
     except requests.Timeout:
         return _empty_result(
             status="TIMEOUT",
             repo_full_name=repo_full_name,
-            error="Hết thời gian kết nối GitHub API khi tải snapshot repository.",
+            error="Hết thời gian kết nối GitHub API khi lấy danh sách file repository.",
         )
-    except tarfile.TarError:
-        return _empty_result(
-            status="ERROR",
-            repo_full_name=repo_full_name,
-            error="Archive tải từ GitHub không hợp lệ hoặc bị hỏng.",
-        )
+    except requests.ConnectionError:
+        return _empty_result(status="NETWORK_ERROR", repo_full_name=repo_full_name, error="Không thể kết nối tới GitHub API. Hãy thử đồng bộ lại sau.")
+    except requests.HTTPError as exc:
+        code = getattr(getattr(exc, "response", None), "status_code", 0)
+        status = "AUTH_REQUIRED" if code == 401 else "RATE_LIMITED" if code in (403, 429) else "NOT_FOUND" if code == 404 else "ERROR"
+        message = "GitHub Token không hợp lệ hoặc đã hết hạn." if code == 401 else "GitHub từ chối quyền hoặc đã chạm rate limit." if code in (403, 429) else f"Không tìm thấy repository/branch (HTTP {code})." if code == 404 else "GitHub API trả lỗi khi lập danh sách file."
+        return _empty_result(status=status, repo_full_name=repo_full_name, error=message)
     except Exception as exc:
         logger.warning("GitHub context fetch error for %s: %s", repo_full_name, type(exc).__name__)
         return _empty_result(

@@ -25,6 +25,8 @@ import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.when;
+import static org.mockito.Mockito.verify;
+import org.mockito.ArgumentCaptor;
 
 @SpringBootTest
 @ActiveProfiles("test")
@@ -108,6 +110,28 @@ class GitHubIntegrationTest {
         assertEquals(1, list.size());
         assertFalse(list.get(0).containsKey("accessTokenEnc"));
         assertFalse(json.writeValueAsString(list).contains("ghp_shouldNotLeak987654321"));
+    }
+
+    @Test
+    void sourceSearchForwardsDecryptedRepoTokenToAiOnDemandRead() throws Exception {
+        UUID ownerId = UUID.randomUUID();
+        TestProject p = new TestProject();
+        p.userId = ownerId;
+        p.name = "Private GH";
+        p.baseUrl = "http://localhost:3000";
+        p.githubRepoUrl = "https://github.com/acme/private-shop";
+        p.githubTokenEnc = vault.encryptString("ghp_privateReadToken123456");
+        p.codeSummaryJson = "{\"repoFullName\":\"acme/private-shop\",\"commitSha\":\"sha123\"}";
+        p = projectRepo.save(p);
+        when(ai.call(eq("/agent/github/search"), any())).thenReturn(json.readTree("{\"ok\":true,\"hits\":[]}"));
+
+        github.searchProjectCode(ownerId, p.id, "auth login", "backend");
+
+        @SuppressWarnings("unchecked")
+        ArgumentCaptor<Map<String, Object>> request = ArgumentCaptor.forClass(Map.class);
+        verify(ai).call(eq("/agent/github/search"), request.capture());
+        assertEquals("sha123", request.getValue().get("ref"));
+        assertEquals("ghp_privateReadToken123456", request.getValue().get("githubToken"));
     }
 
     @Test

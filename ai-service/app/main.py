@@ -18,7 +18,7 @@ from .case_investigator import investigate_case
 from .context_engine import ContextIndex
 from .doc_chatbot import DocKnowledgeBase
 from .explorer_agent import explore_application
-from .github_context import fetch_github_code_summary
+from .github_context import fetch_github_code_summary, read_github_file, retrieve_github_code
 from .pdf_extractor import MAX_DOC_BYTES, extract_document_text
 from .repo_index import list_repo_tree, load_repo_snapshot, read_repo_file, search_repo_code
 from .product_memory import curate_post_run_memory
@@ -556,6 +556,9 @@ def agent_github_search(request: GitHubSearchRequest):
     if snap is None:
         return {"ok": False, "status": "INDEX_MISSING", "hits": [], "tree": []}
     hits = search_repo_code(snap, request.query, path_prefix=request.pathPrefix, limit=request.limit)
+    if not hits:
+        retrieved = retrieve_github_code(request.repoFullName, request.ref, request.query, limit=request.limit, github_token=request.githubToken)
+        hits = [{"file": path, "line": 1, "snippet": retrieved.get("context", "")} for path in retrieved.get("paths", [])]
     tree = list_repo_tree(snap, prefix=request.pathPrefix, limit=60)
     return {
         "ok": True,
@@ -572,7 +575,8 @@ def agent_github_read_file(request: GitHubReadFileRequest):
     snap = load_repo_snapshot(request.repoFullName, request.ref, ignore_ttl=True)
     if snap is None:
         return {"ok": False, "status": "INDEX_MISSING", "error": "Chưa có chỉ mục repository. Hãy bấm Đồng bộ lại."}
-    return read_repo_file(snap, request.path, request.startLine, request.endLine)
+    local = read_repo_file(snap, request.path, request.startLine, request.endLine)
+    return local if local.get("ok") else read_github_file(request.repoFullName, request.ref, request.path, request.startLine, request.endLine, github_token=request.githubToken)
 
 
 @app.post("/agent/projects/crawl-and-analyze")

@@ -18,6 +18,7 @@ const STATUS_BADGE = {
   RATE_LIMITED: { cls: 'blocked', label: 'Hết lượt API' },
   NOT_FOUND: { cls: 'failed', label: 'Không tìm thấy (404)' },
   INVALID_URL: { cls: 'failed', label: 'URL sai định dạng' },
+  NO_FILES: { cls: 'blocked', label: 'Không tìm thấy file phù hợp' },
   ARCHIVE_TOO_LARGE: { cls: 'blocked', label: 'Quá 25 MB' },
   TIMEOUT: { cls: 'blocked', label: 'Timeout' },
   ERROR: { cls: 'failed', label: 'Lỗi đồng bộ' },
@@ -159,7 +160,9 @@ export default function GitHubConnectCard({
       onProjectUpdated?.(updatedProj)
       await loadBinding()
       if (res?.connected) {
-        onNotice?.(`Đã đồng bộ ${selectedRepo} (${res?.codeSummary?.filesIndexed || 0} file).`)
+        const count = Number(res?.codeSummary?.filesScanned ?? res?.codeSummary?.fileCount ?? 0)
+        if (count > 0) onNotice?.(`Đã lập danh sách ${count} file của ${selectedRepo}; Agent sẽ đọc code liên quan khi cần.`)
+        else setError(res?.syncError || res?.codeSummary?.error || 'Kết nối được repository nhưng không tìm thấy file source phù hợp.')
       } else {
         setError(res?.syncError || 'Đồng bộ repository thất bại.')
       }
@@ -186,7 +189,9 @@ export default function GitHubConnectCard({
       onProjectUpdated?.(updatedProj)
       await loadBinding()
       if (res?.connected) {
-        onNotice?.(`Đã đồng bộ mã nguồn (${res?.codeSummary?.filesIndexed || 0} file).`)
+        const count = Number(res?.codeSummary?.filesScanned ?? res?.codeSummary?.fileCount ?? 0)
+        if (count > 0) onNotice?.(`Đã lập danh sách ${count} file; Agent sẽ đọc code liên quan khi cần.`)
+        else setError(res?.syncError || res?.codeSummary?.error || 'Kết nối được repository nhưng không tìm thấy file source phù hợp.')
       } else {
         setError(res?.syncError || 'Không thể đọc repository GitHub.')
       }
@@ -207,7 +212,9 @@ export default function GitHubConnectCard({
       onProjectUpdated?.(updatedProj)
       await loadBinding()
       if (res?.connected) {
-        onNotice?.(`Đã đồng bộ ${res?.codeSummary?.repoFullName || ''} (${res?.codeSummary?.filesIndexed || 0} file).`)
+        const count = Number(res?.codeSummary?.filesScanned ?? res?.codeSummary?.fileCount ?? 0)
+        if (count > 0) onNotice?.(`Đã lập danh sách ${count} file của ${res?.codeSummary?.repoFullName || ''}; Agent sẽ đọc code liên quan khi cần.`)
+        else setError(res?.syncError || res?.codeSummary?.error || 'Kết nối được repository nhưng không tìm thấy file source phù hợp.')
       } else {
         setError(res?.syncError || 'Đồng bộ GitHub thất bại.')
       }
@@ -257,8 +264,8 @@ export default function GitHubConnectCard({
           </div>
           <p>
             {cs.connected
-              ? `${cs.repoFullName} · ${cs.defaultBranch}${cs.commitSha ? ` · ${cs.commitSha.slice(0, 7)}` : ''} · ${cs.filesIndexed || 0}/${cs.filesScanned || cs.fileCount || 0} file`
-              : 'Chọn repository từ tài khoản GitHub đã kết nối trong Cài đặt.'}
+              ? `${cs.repoFullName} · ${cs.defaultBranch}${cs.commitSha ? ` · ${cs.commitSha.slice(0, 7)}` : ''} · ${cs.filesScanned || cs.fileCount || 0} đường dẫn · đọc code khi Agent cần`
+              : 'Chọn repository để Agent lập danh sách file và đọc code liên quan khi cần.'}
           </p>
         </div>
         <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
@@ -278,7 +285,9 @@ export default function GitHubConnectCard({
         <div className="alert-bar error" role="alert" style={{ marginBottom: 0 }}>
           <span style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
             <AlertTriangleIcon size={14} />
-            {error || cs.error}
+            {error || (cs.status === 'ARCHIVE_TOO_LARGE'
+              ? 'Repository đang lưu trạng thái đồng bộ cũ. Hãy đồng bộ lại để LoadSense lập danh sách file theo branch.'
+              : cs.error)}
           </span>
           {error && <button type="button" className="btn btn-sm" onClick={() => setError('')}>Đóng</button>}
         </div>
@@ -372,7 +381,7 @@ export default function GitHubConnectCard({
               disabled={busy || !selectedRepo}
               onClick={() => void handleBindAndSync()}
             >
-              <CheckCircleIcon size={13} /> Gắn &amp; Đồng bộ
+              <CheckCircleIcon size={13} /> Kết nối theo yêu cầu
             </button>
           </div>
         </div>
@@ -410,6 +419,12 @@ export default function GitHubConnectCard({
           </form>
         )}
       </div>
+
+      {selectedRepo && !cs.connected && (
+        <p style={{ fontSize: 12, color: 'var(--fg-secondary)', margin: 0 }}>
+          LoadSense lấy danh sách file của branch đã chọn. Agent sẽ tìm và đọc từng nhóm file phù hợp trong giới hạn; không tải toàn bộ repository.
+        </p>
+      )}
 
       {/* Structured Code Map & On-Demand Search */}
       {cs.connected && (

@@ -7,7 +7,7 @@ from typing import Any
 from urllib.parse import urlparse
 from .auth_discovery import attempt_auto_signup_and_login, build_exploration_markdown
 from .browser_agent import _run_pw_command
-from .github_context import fetch_github_code_summary
+from .github_context import fetch_github_code_summary, retrieve_github_code
 from .model import NvidiaModel
 from .product_memory import select_relevant_memory
 from .project_planner import (
@@ -311,6 +311,7 @@ def handle_project_agent_chat(payload: dict[str, Any], model: NvidiaModel | None
     github_branch = attachments.get("githubBranch") or project_state.get("githubBranch")
     github_token = attachments.get("githubToken")
     docs_context = str(attachments.get("docsContext") or project_state.get("docsContext") or "").strip()
+    agent_docs_context = docs_context
     auth_roles = attachments.get("authRoles") if attachments.get("authRoles") is not None else (project_state.get("authRoles") or [])
     knowledge_items = project_state.get("knowledgeItems") or []
 
@@ -412,6 +413,18 @@ def handle_project_agent_chat(payload: dict[str, Any], model: NvidiaModel | None
         if github_repo_url and (attachments.get("githubRepoUrl") or attachments.get("githubToken") or not code_summary.get("connected")):
             code_summary = fetch_github_code_summary(github_repo_url, github_branch, github_token)
             updated_state["codeSummary"] = code_summary
+        if github_repo_url and code_summary.get("connected"):
+            retrieval = retrieve_github_code(
+                str(code_summary.get("repoFullName") or ""),
+                str(code_summary.get("commitSha") or github_branch or ""),
+                message,
+                limit=5,
+                github_token=github_token,
+            )
+            if retrieval.get("context"):
+                agent_docs_context += ("\n\n" if agent_docs_context else "") + "GitHub code context (retrieved for this request):\n" + retrieval["context"]
+            if retrieval.get("issues"):
+                agent_docs_context += "\nGitHub read limitations: " + "; ".join(retrieval["issues"])
 
         crawl_data = _crawl_target(base_url, allowed_hosts, max_pages=10)
         if not crawl_data.get("ok"):
@@ -428,7 +441,7 @@ def handle_project_agent_chat(payload: dict[str, Any], model: NvidiaModel | None
             base_url=base_url,
             crawl_data=crawl_data,
             code_summary=code_summary,
-            docs_context=docs_context,
+            docs_context=agent_docs_context,
             model=model,
         )
         notes = recon["explorationNotes"]
@@ -555,6 +568,19 @@ def handle_project_agent_chat(payload: dict[str, Any], model: NvidiaModel | None
         if github_repo_url and not code_summary.get("connected"):
             code_summary = fetch_github_code_summary(github_repo_url, github_branch, github_token)
             updated_state["codeSummary"] = code_summary
+        if github_repo_url and code_summary.get("connected"):
+            retrieval_query = message or str((card_action or {}).get("promptScope") or "test case")
+            retrieval = retrieve_github_code(
+                str(code_summary.get("repoFullName") or ""),
+                str(code_summary.get("commitSha") or github_branch or ""),
+                retrieval_query,
+                limit=5,
+                github_token=github_token,
+            )
+            if retrieval.get("context"):
+                agent_docs_context += ("\n\n" if agent_docs_context else "") + "GitHub code context (retrieved for this request):\n" + retrieval["context"]
+            if retrieval.get("issues"):
+                agent_docs_context += "\nGitHub read limitations: " + "; ".join(retrieval["issues"])
 
         crawl_data = _crawl_target(base_url, allowed_hosts, max_pages=10)
         if not crawl_data.get("ok"):
@@ -605,7 +631,7 @@ def handle_project_agent_chat(payload: dict[str, Any], model: NvidiaModel | None
                 base_url=base_url,
                 crawl_data=crawl_data,
                 code_summary=code_summary,
-                docs_context=docs_context,
+                docs_context=agent_docs_context,
                 model=model,
             )
             questions = recon["clarificationQuestions"]
@@ -649,7 +675,7 @@ def handle_project_agent_chat(payload: dict[str, Any], model: NvidiaModel | None
             crawl_data=crawl_data,
             exploration_notes=notes,
             code_summary=code_summary,
-            docs_context=docs_context,
+            docs_context=agent_docs_context,
             clarification_qa=qa_answers,
             auth_roles=auth_roles,
             prompt_scope=prompt_scope,
@@ -696,6 +722,20 @@ def handle_project_agent_chat(payload: dict[str, Any], model: NvidiaModel | None
                 "updatedState": updated_state,
                 "triggerRun": None,
             }
+        plan_code_summary = project_state.get("codeSummary") or {}
+        if github_repo_url and plan_code_summary.get("connected"):
+            retrieval_query = message or str((card_action or {}).get("promptScope") or "test case")
+            retrieval = retrieve_github_code(
+                str(plan_code_summary.get("repoFullName") or ""),
+                str(plan_code_summary.get("commitSha") or github_branch or ""),
+                retrieval_query,
+                limit=5,
+                github_token=github_token,
+            )
+            if retrieval.get("context"):
+                agent_docs_context += ("\n\n" if agent_docs_context else "") + "GitHub code context (retrieved for this request):\n" + retrieval["context"]
+            if retrieval.get("issues"):
+                agent_docs_context += "\nGitHub read limitations: " + "; ".join(retrieval["issues"])
         crawl_data = _crawl_target(base_url, allowed_hosts, max_pages=12)
         notes = project_state.get("explorationNotes") or {}
         if crawl_data.get("ok"):
@@ -722,7 +762,7 @@ def handle_project_agent_chat(payload: dict[str, Any], model: NvidiaModel | None
             crawl_data=crawl_data,
             exploration_notes=notes,
             code_summary=project_state.get("codeSummary"),
-            docs_context=docs_context,
+            docs_context=agent_docs_context,
             clarification_qa=qa_answers,
             auth_roles=auth_roles,
             prompt_scope=prompt_scope,

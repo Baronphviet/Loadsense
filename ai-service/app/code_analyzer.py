@@ -134,6 +134,10 @@ def is_text_indexable(path: str) -> bool:
     """Return True for supported source/config/doc text files."""
     norm = (path or "").replace("\\", "/").lower()
     fname = norm.rsplit("/", 1)[-1]
+    if fname in {"package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml", "bun.lockb", "poetry.lock", "pipfile.lock", "cargo.lock", "composer.lock", "gemfile.lock", "gradle.lockfile"}:
+        return False
+    if fname.endswith((".min.js", ".min.css", ".map")) or ".generated." in fname or fname.endswith(("_generated.py", ".pb.go", ".pb.ts")):
+        return False
     if fname in ("dockerfile", "makefile", "procfile", "readme", "license"):
         return True
     dot = fname.rfind(".")
