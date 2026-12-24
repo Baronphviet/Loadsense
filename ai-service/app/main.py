@@ -51,7 +51,9 @@ doc_kb = DocKnowledgeBase()
 async def authenticate(request: Request, call_next):
     if request.url.path != "/health":
         token = os.getenv("AI_SERVICE_TOKEN", "")
-        if not token or not secrets.compare_digest(request.headers.get("X-AI-Service-Token", ""), token):
+        if not token.strip():
+            return JSONResponse(status_code=503, content={"detail": {"code": "AI_AUTH_MISCONFIGURED", "message": "AI Service thiếu AI_SERVICE_TOKEN trong cấu hình deployment; cấu hình service rồi khởi động lại."}})
+        if not secrets.compare_digest(request.headers.get("X-AI-Service-Token", ""), token):
             return JSONResponse(status_code=401, content={"detail": {"code": "AI_UNAUTHORIZED", "message": "AI Service không được phép truy cập"}})
     return await call_next(request)
 
@@ -78,6 +80,11 @@ def health():
         "browserAgentEnabled": True,
         "docsEnabled": True,
     }
+
+
+@app.get("/health/authenticated")
+def authenticated_health():
+    return health()
 
 
 @app.post("/parse-prompt", response_model=ParsePromptResponse)

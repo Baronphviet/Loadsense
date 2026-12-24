@@ -27,6 +27,8 @@ class V3AgentAndChatbotTest(unittest.TestCase):
         }, model=NvidiaModel())
         self.assertEqual(mock_crawl.call_args.kwargs["auth_roles"], credentials)
         self.assertEqual(result["actionType"], "AUTH_REQUIRED_CHOICE")
+        self.assertIn("Không thể truy cập trình duyệt tới `http://localhost:3000/`", result["assistantMessage"])
+        self.assertIn("Không tìm thấy ô nhập username/password", result["assistantMessage"])
         self.assertIsNone(result["triggerRun"])
         self.assertNotIn("SecretForTest!", json.dumps(result))
 

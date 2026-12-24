@@ -9,8 +9,12 @@ setTimeout(() => {
     ? '<label for="account">Email</label><input id="account" type="email" name="email" autocomplete="email">'
     : mode === 'labels'
       ? '<label>Work email<input type="text" placeholder="Work email"></label>'
+      : mode === 'actual'
+        ? '<label for="login">Email hoặc tên đăng nhập</label><input id="login" name="login" placeholder="Nhập email hoặc tên đăng nhập">'
       : '<label for="account">Account</label><input id="account" name="account" placeholder="Work email" autocomplete="username">'
-  document.querySelector('#app').innerHTML = `<form id="auth">${account}<label for="password">Password</label><input id="password" type="password" placeholder="Password"><button type="submit">Sign in</button><p id="error"></p></form>${second}`
+  const submit = mode === 'labels' || mode === 'actual' ? '<button>Tiếp tục</button>' : '<button type="submit">Sign in</button>'
+  const gate = mode === 'mfa' ? '<div class="captcha-placeholder">Verification required</div><input autocomplete="one-time-code">' : ''
+  document.querySelector('#app').innerHTML = `<form id="auth">${account}<label for="password">Password</label><input id="password" type="password" placeholder="Password">${gate}${submit}<p id="error"></p></form>${second}`
   document.querySelectorAll('form').forEach(form => form.addEventListener('submit', async event => {
     event.preventDefault()
     const response = await fetch('/fixture-auth', { method: 'POST', headers: {'content-type':'application/json'}, body: JSON.stringify({ account: form.querySelector('input:not([type=password])')?.value, password: form.querySelector('input[type=password]')?.value }) })

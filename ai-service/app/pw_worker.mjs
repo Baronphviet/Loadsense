@@ -1320,7 +1320,7 @@ async function bootstrapRoleSessions(browser, authProfiles, allowedHosts, baseUr
       }
       const submitLoc = profile.submitSelector
         ? loginForm.locator(profile.submitSelector)
-        : loginForm.locator('button[type="submit"], input[type="submit"], button:not([type]):has-text("Log in"), button:not([type]):has-text("Login"), button:not([type]):has-text("Sign in"), button:not([type]):has-text("Đăng nhập")')
+        : loginForm.locator('button[type="submit"], input[type="submit"], button:not([type]):has-text("Log in"), button:not([type]):has-text("Login"), button:not([type]):has-text("Sign in"), button:not([type]):has-text("Đăng nhập"), button:not([type]):has-text("Tiếp tục")')
       if (await submitLoc.count() !== 1) {
         failedRoles.push(roleName); failedRoleReasons[roleName] = 'Không tìm thấy đúng một nút submit trong form đăng nhập.'; continue
       }
@@ -1335,12 +1335,17 @@ async function bootstrapRoleSessions(browser, authProfiles, allowedHosts, baseUr
       await settleFrames(page, 900)
       await page.waitForLoadState('networkidle', { timeout: 2500 }).catch(() => {})
 
-      const postAuthFailed = authResponses.some(
+      const rejectedAuthResponse = authResponses.find(
+        r => (r.method === 'POST' || r.method === 'PUT') && (r.status === 401 || r.status === 403) && /login|signin|sign-in|auth|session/i.test(r.url),
+      )
+      const postAuthFailed = Boolean(rejectedAuthResponse) || authResponses.some(
         r => (r.method === 'POST' || r.method === 'PUT') && (r.status === 401 || r.status === 403 || r.status >= 400),
       )
       if (postAuthFailed) {
         failedRoles.push(roleName)
-        failedRoleReasons[roleName] = 'API đăng nhập trả mã lỗi HTTP 4xx/5xx.'
+        failedRoleReasons[roleName] = rejectedAuthResponse
+          ? `Đã submit form nhưng endpoint xác thực từ chối credential (HTTP ${rejectedAuthResponse.status}).`
+          : 'API sau khi submit form trả mã lỗi HTTP 4xx/5xx.'
         continue
       }
       const curUrl = page.url()
@@ -1352,8 +1357,10 @@ async function bootstrapRoleSessions(browser, authProfiles, allowedHosts, baseUr
       })
       const hasTokenStorage = await page.evaluate(() => {
         try {
-          for (const k of Object.keys(localStorage)) {
-            if (/token|auth|session|jwt|user/i.test(k) && localStorage.getItem(k)) return true
+          for (const storage of [localStorage, sessionStorage]) {
+            for (const k of Object.keys(storage)) {
+              if (/token|auth|session|jwt|user/i.test(k) && storage.getItem(k)) return true
+            }
           }
         } catch {
           // ignore

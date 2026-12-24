@@ -198,16 +198,18 @@ test('pw_worker V2 interactive engine: DSL v2, strict fail-fast, login verify, n
     baseUrl: FIXTURE_BASE,
     allowedHosts: ['127.0.0.1'],
     authProfiles: [
-      ...['slow', 'email', 'labels'].map(mode => ({ roleName: `fixture-${mode}`, loginUrl: `${FIXTURE_BASE}/${mode}`, username: 'fixture@example.test', password: 'fixture-pass', formTimeoutMs: 1800 })),
+      ...['slow', 'email', 'labels', 'actual'].map(mode => ({ roleName: `fixture-${mode}`, loginUrl: `${FIXTURE_BASE}/${mode}`, username: 'fixture@example.test', password: 'fixture-pass', formTimeoutMs: 1800 })),
       { roleName: 'fixture-absent', loginUrl: `${FIXTURE_BASE}/absent`, username: 'fixture@example.test', password: 'fixture-pass', formTimeoutMs: 1200 },
       { roleName: 'fixture-many', loginUrl: `${FIXTURE_BASE}/many`, username: 'fixture@example.test', password: 'fixture-pass', formTimeoutMs: 1800 },
       { roleName: 'fixture-bad', loginUrl: `${FIXTURE_BASE}/labels`, username: 'fixture@example.test', password: 'wrong-fixture-pass', formTimeoutMs: 1800 },
+      { roleName: 'fixture-mfa', loginUrl: `${FIXTURE_BASE}/mfa`, username: 'fixture@example.test', password: 'fixture-pass', formTimeoutMs: 1800 },
     ],
   })
-  assert.deepEqual(fixtureBoot.roles.sort(), ['fixture-email', 'fixture-labels', 'fixture-slow'], JSON.stringify(fixtureBoot.failedRoleReasons))
+  assert.deepEqual(fixtureBoot.roles.sort(), ['fixture-actual', 'fixture-email', 'fixture-labels', 'fixture-slow'], JSON.stringify(fixtureBoot.failedRoleReasons))
   assert.equal(fixtureBoot.failedRoleReasons['fixture-absent'], 'Không tìm thấy form đăng nhập có trường tài khoản và mật khẩu đang hiển thị, khả dụng.')
   assert.equal(fixtureBoot.failedRoleReasons['fixture-many'], 'Có nhiều form đăng nhập phù hợp; đã dừng để tránh điền nhầm form.')
-  assert.match(fixtureBoot.failedRoleReasons['fixture-bad'], /HTTP 4xx\/5xx|dấu hiệu xác nhận/)
+  assert.match(fixtureBoot.failedRoleReasons['fixture-bad'], /từ chối credential/)
+  assert.match(fixtureBoot.failedRoleReasons['fixture-mfa'], /CAPTCHA hoặc MFA/)
   assert.ok(!JSON.stringify(boot).includes('BuyerPass!123'))
   assert.ok(!JSON.stringify(boot).includes('WrongPassword!'))
 })

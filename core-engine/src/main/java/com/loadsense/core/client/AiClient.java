@@ -34,7 +34,8 @@ public class AiClient {
     public boolean serviceReachable() {
         if (!configured()) return false;
         try {
-            var request=HttpRequest.newBuilder(URI.create(url+"/health")).timeout(Duration.ofSeconds(2)).GET().build();
+            var request=HttpRequest.newBuilder(URI.create(url+"/health/authenticated")).timeout(Duration.ofSeconds(2))
+                .header("X-AI-Service-Token",token).GET().build();
             var response=client.send(request,HttpResponse.BodyHandlers.ofString());
             return response.statusCode()==200;
         } catch (InterruptedException e) { Thread.currentThread().interrupt(); return false; }
@@ -43,20 +44,27 @@ public class AiClient {
     public boolean available() {
         if (!configured()) return false;
         try {
-            var request=HttpRequest.newBuilder(URI.create(url+"/health")).timeout(Duration.ofSeconds(2)).GET().build();
+            var request=HttpRequest.newBuilder(URI.create(url+"/health/authenticated")).timeout(Duration.ofSeconds(2))
+                .header("X-AI-Service-Token",token).GET().build();
             var response=client.send(request,HttpResponse.BodyHandlers.ofString());
             return response.statusCode()==200 && json.readTree(response.body()).path("aiEnabled").asBoolean(false);
         } catch (InterruptedException e) { Thread.currentThread().interrupt(); return false; }
         catch (Exception e) { return false; }
     }
+    private static ApiException configurationError() {
+        return new ApiException(HttpStatus.SERVICE_UNAVAILABLE,"AI_UNAVAILABLE","Core thiếu AI_SERVICE_URL hoặc AI_SERVICE_TOKEN. Cấu hình Core và AI Service từ cùng deployment, rồi khởi động lại cả hai service.");
+    }
+    private static ApiException authenticationError() {
+        return new ApiException(HttpStatus.SERVICE_UNAVAILABLE,"AI_AUTH_ERROR","AI Service từ chối xác thực yêu cầu từ Core. Kiểm tra AI_SERVICE_TOKEN của hai service có cùng cấu hình deployment rồi recreate cả Core và AI Service.");
+    }
     public JsonNode get(String path) {
-        if (!configured()) throw new ApiException(HttpStatus.SERVICE_UNAVAILABLE,"AI_UNAVAILABLE","Browser & AI Service chưa được cấu hình");
+        if (!configured()) throw configurationError();
         try {
             var request=HttpRequest.newBuilder(URI.create(url+path)).timeout(Duration.ofSeconds(30))
                 .header("X-AI-Service-Token",token).GET().build();
             var response=client.send(request,HttpResponse.BodyHandlers.ofString());
             if (response.statusCode()==401 || response.statusCode()==403) {
-                throw new ApiException(HttpStatus.SERVICE_UNAVAILABLE,"AI_AUTH_ERROR","AI Service authentication failed");
+                throw authenticationError();
             }
             var result=json.readTree(response.body());
             if (response.statusCode()>=400) {
@@ -73,19 +81,14 @@ public class AiClient {
         return call(path, body, Duration.ofSeconds(180));
     }
     public JsonNode call(String path, Object body, Duration timeout) {
-        if (!configured()) throw new ApiException(HttpStatus.SERVICE_UNAVAILABLE,"AI_UNAVAILABLE","AI Service chưa được cấu hình");
+        if (!configured()) throw configurationError();
         try {
             var request=HttpRequest.newBuilder(URI.create(url+path)).timeout(timeout)
                 .header("Content-Type","application/json").header("X-AI-Service-Token",token)
                 .POST(HttpRequest.BodyPublishers.ofString(json.writeValueAsString(body))).build();
             var response=client.send(request,HttpResponse.BodyHandlers.ofString());
             if (response.statusCode()==401 || response.statusCode()==403) {
-                String msg="AI Service authentication failed";
-                try {
-                    var detail=json.readTree(response.body()).path("detail");
-                    msg=detail.path("message").asText(msg);
-                } catch (Exception ignored) {}
-                throw new ApiException(HttpStatus.SERVICE_UNAVAILABLE,"AI_AUTH_ERROR",msg);
+                throw authenticationError();
             }
             var result=json.readTree(response.body());
             if (response.statusCode()>=400) {
@@ -100,7 +103,7 @@ public class AiClient {
     }
     public void streamNdjson(String path, Object body, Consumer<JsonNode> onLine, CompletableFuture<Void> cancelled) {
         if (cancelled.isDone()) return;
-        if (!configured()) throw new ApiException(HttpStatus.SERVICE_UNAVAILABLE,"AI_UNAVAILABLE","Browser & AI Service chưa được cấu hình");
+        if (!configured()) throw configurationError();
         try {
             var request=HttpRequest.newBuilder(URI.create(url+path)).timeout(Duration.ofSeconds(300))
                 .header("Content-Type","application/json").header("X-AI-Service-Token",token)
@@ -116,7 +119,7 @@ public class AiClient {
                 });
                 if (cancelled.isDone()) return;
                 if (response.statusCode()==401 || response.statusCode()==403) {
-                    throw new ApiException(HttpStatus.SERVICE_UNAVAILABLE,"AI_AUTH_ERROR","AI Service authentication failed");
+                    throw authenticationError();
                 }
                 if (response.statusCode()>=400) {
                     throw new ApiException(HttpStatus.BAD_GATEWAY,"AI_ERROR","Browser Agent trả về lỗi HTTP "+response.statusCode());

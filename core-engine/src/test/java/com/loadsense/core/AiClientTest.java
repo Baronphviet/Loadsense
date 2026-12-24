@@ -14,6 +14,26 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class AiClientTest {
+    @Test void healthChecksAuthenticateToDetectCoreAiTokenMismatch() throws Exception {
+        var server=HttpServer.create(new InetSocketAddress("127.0.0.1",0),0);
+        var token=new AtomicReference<String>();
+        server.createContext("/health/authenticated", exchange -> {
+            token.set(exchange.getRequestHeaders().getFirst("X-AI-Service-Token"));
+            var response="{\"aiEnabled\":true}".getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders("health-test-token".equals(token.get())?200:401,response.length);
+            try(var out=exchange.getResponseBody()) { out.write(response); }
+        });
+        server.start();
+        try {
+            var client=new AiClient("http://127.0.0.1:"+server.getAddress().getPort(),"health-test-token",new ObjectMapper());
+            assertThat(client.serviceReachable()).isTrue();
+            assertThat(client.available()).isTrue();
+            assertThat(token.get()).isEqualTo("health-test-token");
+            var mismatched=new AiClient("http://127.0.0.1:"+server.getAddress().getPort(),"wrong-test-token",new ObjectMapper());
+            assertThat(mismatched.serviceReachable()).isFalse();
+            assertThat(mismatched.available()).isFalse();
+        } finally { server.stop(0); }
+    }
     @Test void sendsAuthenticatedHttp11RequestWithoutH2cUpgrade() throws Exception {
         var server=HttpServer.create(new InetSocketAddress("127.0.0.1",0),0);
         var upgrade=new AtomicReference<String>(); var token=new AtomicReference<String>();
@@ -50,6 +70,7 @@ class AiClientTest {
                     var api=(ApiException)ex;
                     assertThat(api.status).isEqualTo(HttpStatus.SERVICE_UNAVAILABLE);
                     assertThat(api.code).isEqualTo("AI_AUTH_ERROR");
+                    assertThat(api.getMessage()).contains("AI_SERVICE_TOKEN", "Core", "AI Service");
                 });
             assertThatThrownBy(() -> client.call("/forbidden",Map.of()))
                 .isInstanceOf(ApiException.class)
@@ -59,5 +80,16 @@ class AiClientTest {
                     assertThat(api.code).isEqualTo("AI_AUTH_ERROR");
                 });
         } finally { server.stop(0); }
+    }
+    @Test void missingCoreServiceConfigurationReturnsActionableAiUnavailableError() {
+        var client=new AiClient("http://127.0.0.1:18000", "", new ObjectMapper());
+        assertThatThrownBy(() -> client.call("/parse-prompt", Map.of("prompt", "test")))
+            .isInstanceOf(ApiException.class)
+            .satisfies(ex -> {
+                var api=(ApiException)ex;
+                assertThat(api.status).isEqualTo(HttpStatus.SERVICE_UNAVAILABLE);
+                assertThat(api.code).isEqualTo("AI_UNAVAILABLE");
+                assertThat(api.getMessage()).contains("AI_SERVICE_URL", "AI_SERVICE_TOKEN");
+            });
     }
 }
