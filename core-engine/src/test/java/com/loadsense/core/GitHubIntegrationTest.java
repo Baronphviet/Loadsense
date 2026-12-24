@@ -3,6 +3,7 @@ package com.loadsense.core;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.loadsense.core.client.AiClient;
 import com.loadsense.core.entity.GitHubConnection;
+import com.loadsense.core.entity.GitHubProjectBinding;
 import com.loadsense.core.entity.TestProject;
 import com.loadsense.core.repository.GitHubConnectionRepository;
 import com.loadsense.core.repository.GitHubProjectBindingRepository;
@@ -135,10 +136,47 @@ class GitHubIntegrationTest {
     }
 
     @Test
+    void appBindingUsesCurrentConnectionTokenInsteadOfStaleProjectCopy() throws Exception {
+        UUID ownerId = UUID.randomUUID();
+        TestProject p = new TestProject();
+        p.userId = ownerId;
+        p.name = "App GH";
+        p.baseUrl = "http://localhost:3000";
+        p.githubRepoUrl = "https://github.com/acme/private-shop";
+        p.githubTokenEnc = vault.encryptString("stale-app-token");
+        p.codeSummaryJson = "{\"repoFullName\":\"acme/private-shop\",\"commitSha\":\"sha123\"}";
+        p = projectRepo.save(p);
+
+        GitHubConnection conn = new GitHubConnection();
+        conn.ownerId = ownerId;
+        conn.provider = "GITHUB_APP";
+        conn.githubLogin = "octocat";
+        conn.installationId = 123L;
+        conn.accessTokenEnc = vault.encryptString("current-app-token");
+        conn = connRepo.save(conn);
+        GitHubProjectBinding binding = new GitHubProjectBinding();
+        binding.projectId = p.id;
+        binding.connectionId = conn.id;
+        binding.repoFullName = "acme/private-shop";
+        bindingRepo.save(binding);
+        when(ai.call(eq("/agent/github/search"), any())).thenReturn(json.readTree("{\"ok\":true,\"hits\":[]}"));
+
+        github.searchProjectCode(ownerId, p.id, "auth login", "backend");
+
+        @SuppressWarnings("unchecked")
+        ArgumentCaptor<Map<String, Object>> request = ArgumentCaptor.forClass(Map.class);
+        verify(ai).call(eq("/agent/github/search"), request.capture());
+        assertEquals("current-app-token", request.getValue().get("githubToken"));
+    }
+
+    @Test
     void githubAppModeUsesInstallUrlWithoutBroadRepoScopeAndExposesManageUrl() {
         ReflectionTestUtils.setField(github, "clientId", "Iv1.testclientid");
         ReflectionTestUtils.setField(github, "clientSecret", "test-secret");
         ReflectionTestUtils.setField(github, "appSlug", "loadsenseqa");
+        Map<String, Object> configured = github.publicConfig();
+        assertEquals(true, configured.get("oauthEnabled"));
+        assertEquals("https://github.com/apps/loadsenseqa/installations/new", configured.get("appInstallUrl"));
 
         UUID ownerId = UUID.randomUUID();
         Map<String, Object> auth = github.createAuthorizeUrl(ownerId);

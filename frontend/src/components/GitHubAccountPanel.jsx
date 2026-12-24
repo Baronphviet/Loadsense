@@ -10,18 +10,20 @@ export default function GitHubAccountPanel({ token, onConnectionsChanged }) {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
+  const hasAppConnection = connections.some(c => c.provider === 'GITHUB_APP')
 
   const load = useCallback(async () => {
     if (!token) return
     try {
       const [cfg, conns] = await Promise.all([
-        api('/integrations/github/config', { token }).catch(() => ({ oauthEnabled: false })),
-        api('/integrations/github/connections', { token }).catch(() => []),
+        api('/integrations/github/config', { token }),
+        api('/integrations/github/connections', { token }),
       ])
       setConfig(cfg || { oauthEnabled: false })
       setConnections(Array.isArray(conns) ? conns : [])
-    } catch {
-      setConnections([])
+      setError('')
+    } catch (err) {
+      setError(`Không tải được trạng thái GitHub: ${err.message}`)
     }
   }, [token])
 
@@ -59,7 +61,6 @@ export default function GitHubAccountPanel({ token, onConnectionsChanged }) {
       window.open(res.authorizeUrl, 'loadsense-github-oauth', `width=${w},height=${h},left=${left},top=${top},resizable=yes,scrollbars=yes`)
     } catch (e) {
       setError(e.message)
-      setShowPat(true)
     }
   }
 
@@ -126,6 +127,8 @@ export default function GitHubAccountPanel({ token, onConnectionsChanged }) {
                 + PAT
               </button>
             </>
+          ) : hasAppConnection ? (
+            <button type="button" className="btn btn-sm" onClick={() => setShowPat(v => !v)}>+ PAT</button>
           ) : (
             <button type="button" className="btn btn-primary btn-sm" onClick={() => setShowPat(v => !v)}>
               <LockIcon size={13} /> Kết nối bằng PAT
@@ -139,6 +142,11 @@ export default function GitHubAccountPanel({ token, onConnectionsChanged }) {
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
             <AlertTriangleIcon size={13} /> {error}
           </span>
+        </div>
+      )}
+      {hasAppConnection && !config.oauthEnabled && (
+        <div className="alert-bar error" role="alert">
+          GitHub App đã lưu nhưng máy chủ chưa có cấu hình App. Cần khôi phục GITHUB_CLIENT_ID, GITHUB_CLIENT_SECRET và GITHUB_APP_SLUG để tiếp tục ủy quyền.
         </div>
       )}
       {notice && (
@@ -186,7 +194,9 @@ export default function GitHubAccountPanel({ token, onConnectionsChanged }) {
               <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                 <strong>@{c.githubLogin}</strong>
                 <span className="mono-badge subtle">{c.provider}</span>
-                <span className="status-pill passed">Hoạt động</span>
+                <span className={`status-pill ${c.provider === 'GITHUB_APP' && !config.oauthEnabled ? 'blocked' : 'passed'}`}>
+                  {c.provider === 'GITHUB_APP' && !config.oauthEnabled ? 'Cần cấu hình App' : (c.status === 'ACTIVE' ? 'Đã kết nối' : (c.status || 'Chưa rõ trạng thái'))}
+                </span>
               </div>
               <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
                 {(c.manageReposUrl || (c.provider === 'GITHUB_APP' && config.appInstallUrl)) && (

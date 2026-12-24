@@ -207,6 +207,16 @@ public class GitHubIntegrationService {
             .toList();
     }
 
+    public String tokenForProject(UUID ownerId, TestProject project) {
+        GitHubProjectBinding binding = bindings.findByProjectId(project.id).orElse(null);
+        if (binding != null && binding.connectionId != null) {
+            GitHubConnection conn = connections.findByIdAndOwnerId(binding.connectionId, ownerId)
+                .orElseThrow(() -> ApiException.invalid("Tài khoản GitHub đã bị ngắt kết nối. Hãy kết nối lại GitHub App hoặc PAT."));
+            return validAccessToken(conn);
+        }
+        return vault.decryptString(project.githubTokenEnc);
+    }
+
     @Transactional
     public void deleteConnection(UUID ownerId, UUID connectionId) {
         GitHubConnection conn = connections.findByIdAndOwnerId(connectionId, ownerId)
@@ -308,10 +318,10 @@ public class GitHubIntegrationService {
             throw ApiException.invalid("Token kết nối GitHub đã bị thu hồi hoặc không đọc được.");
         }
         if (conn.tokenExpiresAt != null
-            && conn.tokenExpiresAt.isBefore(Instant.now().plusSeconds(60))
-            && hasText(conn.refreshTokenEnc)
-            && hasText(clientId)
-            && hasText(clientSecret)) {
+            && conn.tokenExpiresAt.isBefore(Instant.now().plusSeconds(60))) {
+            if (!hasText(conn.refreshTokenEnc) || !hasText(clientId) || !hasText(clientSecret)) {
+                throw ApiException.invalid("Phiên GitHub App đã hết hạn hoặc máy chủ thiếu cấu hình App. Hãy kết nối lại GitHub App.");
+            }
             String refresh = vault.decryptString(conn.refreshTokenEnc);
             if (hasText(refresh)) {
                 JsonNode tokJson = exchangeOAuthToken(Map.of(
@@ -331,6 +341,7 @@ public class GitHubIntegrationService {
                     connections.save(conn);
                     return newAccess;
                 }
+                throw ApiException.invalid("Không thể gia hạn phiên GitHub App. Hãy kết nối lại tài khoản GitHub.");
             }
         }
         return token;
@@ -565,7 +576,7 @@ public class GitHubIntegrationService {
         if (connectionId != null) {
             GitHubConnection conn = connections.findByIdAndOwnerId(connectionId, ownerId)
                 .orElseThrow(ApiException::missing);
-            token = vault.decryptString(conn.accessTokenEnc);
+            token = validAccessToken(conn);
         }
         String cleanBranch = hasText(branch) ? branch.trim() : "main";
         p.githubRepoUrl = "https://github.com/" + repoFullName.trim();
@@ -615,13 +626,8 @@ public class GitHubIntegrationService {
         if (!hasText(p.githubRepoUrl)) {
             throw ApiException.invalid("Dự án chưa gắn URL repository GitHub.");
         }
-        String pat = vault.decryptString(p.githubTokenEnc);
         GitHubProjectBinding binding = bindings.findByProjectId(projectId).orElse(null);
-        if (!hasText(pat) && binding != null && binding.connectionId != null) {
-            pat = connections.findByIdAndOwnerId(binding.connectionId, ownerId)
-                .map(this::validAccessToken)
-                .orElse(null);
-        }
+        String pat = tokenForProject(ownerId, p);
 
         Map<String, Object> reqBody = new LinkedHashMap<>();
         reqBody.put("githubRepoUrl", p.githubRepoUrl.trim());
@@ -679,15 +685,7 @@ public class GitHubIntegrationService {
         reqBody.put("query", query == null ? "" : query.trim());
         reqBody.put("pathPrefix", pathPrefix == null ? "" : pathPrefix.trim());
         reqBody.put("limit", 10);
-        String pat = vault.decryptString(p.githubTokenEnc);
-        if (!hasText(pat)) {
-            GitHubProjectBinding binding = bindings.findByProjectId(projectId).orElse(null);
-            if (binding != null && binding.connectionId != null) {
-                pat = connections.findByIdAndOwnerId(binding.connectionId, ownerId)
-                    .map(this::validAccessToken)
-                    .orElse(null);
-            }
-        }
+        String pat = tokenForProject(ownerId, p);
         if (hasText(pat)) reqBody.put("githubToken", pat);
         JsonNode res = ai.call("/agent/github/search", reqBody);
         return decodeMap(res.toString());

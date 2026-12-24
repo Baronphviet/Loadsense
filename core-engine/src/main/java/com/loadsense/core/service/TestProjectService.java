@@ -68,6 +68,10 @@ public class TestProjectService {
     private ProjectExplorationRepository explorationRepo;
     private ProjectBugTicketRepository bugRepo;
     private ProjectMediaStorageService mediaStorage;
+    private GitHubIntegrationService githubIntegration;
+
+    @Autowired(required = false)
+    public void setGitHubIntegration(GitHubIntegrationService githubIntegration) { this.githubIntegration = githubIntegration; }
     private ProjectRequirementRepository requirementRepo;
     private ProjectStateGraphRepository stateGraphRepo;
     private TestPlanVersionRepository planVersionRepo;
@@ -706,6 +710,11 @@ public class TestProjectService {
         } else {
             String existingPat = vault.decryptString(p.githubTokenEnc);
             if (existingPat != null) agentAttachments.put("githubToken", existingPat);
+        }
+
+        if (githubIntegration != null && p.githubRepoUrl != null && !p.githubRepoUrl.isBlank()) {
+            String currentToken = githubIntegration.tokenForProject(owner, p);
+            if (currentToken != null && !currentToken.isBlank()) agentAttachments.put("githubToken", currentToken);
         }
 
         // Handle secret authRoles embedded inside cardAction (e.g. from ClarificationCard submission)
