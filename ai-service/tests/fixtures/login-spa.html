@@ -1,0 +1,21 @@
+<!doctype html><meta charset="utf-8"><title>Local login fixture</title>
+<main id="app">Loading…</main>
+<script>
+const mode = location.pathname.slice(1)
+setTimeout(() => {
+  if (mode === 'absent' || !mode) { document.querySelector('#app').textContent = 'No login form'; return }
+  const second = mode === 'many' ? `<form><label>Other email<input type="email" name="other"></label><label>Password<input type="password" name="otherPassword"></label><button type="submit">Go</button></form>` : ''
+  const account = mode === 'email'
+    ? '<label for="account">Email</label><input id="account" type="email" name="email" autocomplete="email">'
+    : mode === 'labels'
+      ? '<label>Work email<input type="text" placeholder="Work email"></label>'
+      : '<label for="account">Account</label><input id="account" name="account" placeholder="Work email" autocomplete="username">'
+  document.querySelector('#app').innerHTML = `<form id="auth">${account}<label for="password">Password</label><input id="password" type="password" placeholder="Password"><button type="submit">Sign in</button><p id="error"></p></form>${second}`
+  document.querySelectorAll('form').forEach(form => form.addEventListener('submit', async event => {
+    event.preventDefault()
+    const response = await fetch('/fixture-auth', { method: 'POST', headers: {'content-type':'application/json'}, body: JSON.stringify({ account: form.querySelector('input:not([type=password])')?.value, password: form.querySelector('input[type=password]')?.value }) })
+    if (response.ok) { document.cookie = 'fixture_session=ok; path=/'; document.querySelector('#app').innerHTML = '<h1>Signed in</h1>' }
+    else document.querySelector('#error').textContent = 'Invalid credentials'
+  }))
+}, mode === 'slow' ? 1100 : 25)
+</script>

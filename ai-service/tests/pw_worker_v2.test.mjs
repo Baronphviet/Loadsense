@@ -2,7 +2,8 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import readline from 'node:readline'
 import { spawn } from 'node:child_process'
-import { existsSync, mkdtempSync, statSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, statSync, rmSync, readFileSync } from 'node:fs'
+import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { resolve, dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -13,6 +14,8 @@ const SERVER_PATH = resolve(ROOT, 'benchmark/target-app/server.mjs')
 const WORKER_PATH = resolve(ROOT, 'ai-service/app/pw_worker.mjs')
 const PORT = 4231
 const BASE = `http://127.0.0.1:${PORT}`
+const FIXTURE_PORT = 4232
+const FIXTURE_BASE = `http://127.0.0.1:${FIXTURE_PORT}`
 
 async function waitForServer(url, timeoutMs = 5000) {
   const deadline = Date.now() + timeoutMs
@@ -57,7 +60,7 @@ function createWorkerClient() {
     const timer = setTimeout(() => {
       pending.delete(reqId)
       rejectFn(new Error(`Timeout waiting for ${action}`))
-    }, 30000)
+    }, 120000)
     pending.set(reqId, msg => {
       clearTimeout(timer)
       resolveFn(msg)
@@ -86,6 +89,22 @@ test('pw_worker V2 interactive engine: DSL v2, strict fail-fast, login verify, n
   const worker = createWorkerClient()
   t.after(() => worker.close())
 
+  const fixtureHtml = readFileSync(resolve(__dirname, 'fixtures/login-spa.html'))
+  const fixtureServer = createServer((req, res) => {
+    if (req.url === '/fixture-auth' && req.method === 'POST') {
+      let body = ''
+      req.on('data', chunk => { body += chunk })
+      req.on('end', () => {
+        const ok = JSON.parse(body || '{}').account === 'fixture@example.test' && JSON.parse(body || '{}').password === 'fixture-pass'
+        res.writeHead(ok ? 200 : 401, { 'content-type': 'application/json' }); res.end(ok ? '{"ok":true}' : '{"ok":false}')
+      })
+      return
+    }
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }); res.end(fixtureHtml)
+  })
+  await new Promise(resolveFn => fixtureServer.listen(FIXTURE_PORT, '127.0.0.1', resolveFn))
+  t.after(() => fixtureServer.close())
+
   const ack = await worker.call('interactive_session')
   assert.equal(ack.ok, true)
 
@@ -102,8 +121,6 @@ test('pw_worker V2 interactive engine: DSL v2, strict fail-fast, login verify, n
   assert.ok(boot.roles.includes('user'))
   assert.ok(boot.failedRoles.includes('badrole'))
   assert.ok(boot.failedRoleReasons.badrole)
-  assert.ok(!JSON.stringify(boot).includes('BuyerPass!123'))
-  assert.ok(!JSON.stringify(boot).includes('WrongPassword!'))
 
   // 2. Execute DSL v2 steps + trace recording
   const tracePath = join(tmpTraceDir, 'case1.zip')
@@ -175,4 +192,22 @@ test('pw_worker V2 interactive engine: DSL v2, strict fail-fast, login verify, n
   for (const b of buttons) {
     assert.ok(!String(b.selector || '').includes('button:nth-of-type('), `Found broken selector: ${b.selector}`)
   }
+
+  // Fixture coverage: delayed SPA, email type, label/placeholder hints, no form, ambiguity, and bad credentials.
+  const fixtureBoot = await worker.call('bootstrap_roles', {
+    baseUrl: FIXTURE_BASE,
+    allowedHosts: ['127.0.0.1'],
+    authProfiles: [
+      ...['slow', 'email', 'labels'].map(mode => ({ roleName: `fixture-${mode}`, loginUrl: `${FIXTURE_BASE}/${mode}`, username: 'fixture@example.test', password: 'fixture-pass', formTimeoutMs: 1800 })),
+      { roleName: 'fixture-absent', loginUrl: `${FIXTURE_BASE}/absent`, username: 'fixture@example.test', password: 'fixture-pass', formTimeoutMs: 1200 },
+      { roleName: 'fixture-many', loginUrl: `${FIXTURE_BASE}/many`, username: 'fixture@example.test', password: 'fixture-pass', formTimeoutMs: 1800 },
+      { roleName: 'fixture-bad', loginUrl: `${FIXTURE_BASE}/labels`, username: 'fixture@example.test', password: 'wrong-fixture-pass', formTimeoutMs: 1800 },
+    ],
+  })
+  assert.deepEqual(fixtureBoot.roles.sort(), ['fixture-email', 'fixture-labels', 'fixture-slow'], JSON.stringify(fixtureBoot.failedRoleReasons))
+  assert.equal(fixtureBoot.failedRoleReasons['fixture-absent'], 'Không tìm thấy form đăng nhập có trường tài khoản và mật khẩu đang hiển thị, khả dụng.')
+  assert.equal(fixtureBoot.failedRoleReasons['fixture-many'], 'Có nhiều form đăng nhập phù hợp; đã dừng để tránh điền nhầm form.')
+  assert.match(fixtureBoot.failedRoleReasons['fixture-bad'], /HTTP 4xx\/5xx|dấu hiệu xác nhận/)
+  assert.ok(!JSON.stringify(boot).includes('BuyerPass!123'))
+  assert.ok(!JSON.stringify(boot).includes('WrongPassword!'))
 })

@@ -1227,6 +1227,7 @@ async function bootstrapRoleSessions(browser, authProfiles, allowedHosts, baseUr
     const ctx = await browser.newContext({ viewport: { width: 1280, height: 760 }, ignoreHTTPSErrors: true })
     const page = await ctx.newPage()
     const authResponses = []
+    let loginStage = 'navigation'
     try {
       await page.route('**/*', route => {
         const req = route.request()
@@ -1248,9 +1249,10 @@ async function bootstrapRoleSessions(browser, authProfiles, allowedHosts, baseUr
         }
       })
       const beforeCookies = await ctx.cookies().catch(() => [])
-      await page.goto(baseUrl, { waitUntil: 'domcontentloaded', timeout: 12000 })
-      await settleFrames(page, 600)
-      if (await page.locator('input[type="password"]').count() === 0) {
+      const initialLoginUrl = profile.loginUrl ? new URL(profile.loginUrl, baseUrl) : new URL(baseUrl)
+      if (initialLoginUrl.origin !== appOrigin || initialLoginUrl.username || initialLoginUrl.password) throw new Error('login URL origin is not allowed')
+      await page.goto(initialLoginUrl.href, { waitUntil: 'domcontentloaded', timeout: 12000 })
+      if (await page.locator('input[type="password"]:visible').count() === 0) {
         const loginLinks = page.locator('a[href*="login" i], a[href*="signin" i], a[href*="sign-in" i]')
           .or(page.locator('a[href]').filter({ hasText: /login|sign in|đăng nhập|dang nhap/i }))
         const candidate = loginLinks.first()
@@ -1259,44 +1261,76 @@ async function bootstrapRoleSessions(browser, authProfiles, allowedHosts, baseUr
           const dest = new URL(href, page.url())
           if (dest.origin === appOrigin) {
             await page.goto(dest.href, { waitUntil: 'domcontentloaded', timeout: 12000 })
-            await settleFrames(page, 600)
+            await page.waitForLoadState('domcontentloaded').catch(() => {})
           }
         }
       }
       if (await page.locator('input[type="password"]').count() === 0 && profile.loginUrl) {
         const legacy = new URL(profile.loginUrl, baseUrl)
-        if (legacy.origin === appOrigin) {
+        if (legacy.origin === appOrigin && legacy.href !== page.url()) {
           await page.goto(legacy.href, { waitUntil: 'domcontentloaded', timeout: 12000 })
-          await settleFrames(page, 600)
         }
       }
+      loginStage = 'waiting for form'
+      try {
+        await page.waitForFunction(() => {
+          const visible = el => { const s = getComputedStyle(el), r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0 && s.display !== 'none' && s.visibility !== 'hidden' && !el.disabled && !el.readOnly }
+          const hint = el => [el.name, el.id, el.autocomplete, el.getAttribute('aria-label'), el.placeholder, ...Array.from(el.labels || []).map(l => l.innerText)].filter(Boolean).join(' ').toLowerCase()
+          return Array.from(document.querySelectorAll('form')).some(f => {
+            const inputs = Array.from(f.querySelectorAll('input')).filter(visible)
+            return inputs.some(i => i.type === 'password') && inputs.some(i => i.type === 'email' || (i.type !== 'password' && /email|user|login|account|identifier|e-mail/.test(hint(i))))
+          })
+        }, { timeout: Math.min(12000, Math.max(500, Number(profile.formTimeoutMs || 8000))) })
+      } catch {}
       if (await page.locator('iframe[src*="captcha" i], [class*="captcha" i], input[autocomplete="one-time-code"]').count() > 0) {
         failedRoles.push(roleName)
         failedRoleReasons[roleName] = 'Trang đăng nhập yêu cầu CAPTCHA hoặc MFA. Cần người dùng xử lý bước này.'
         continue
       }
-      const passLoc = profile.passwordSelector
-        ? page.locator(profile.passwordSelector).first()
-        : page.locator('input[type="password"]').first()
-      const loginForm = passLoc.locator('xpath=ancestor::form[1]')
-      const userLoc = profile.usernameSelector
-        ? page.locator(profile.usernameSelector).first()
-        : (await loginForm.count() > 0 ? loginForm : page).locator('input[type="email"], input[name*="email" i], input[name*="user" i], input[type="text"]').first()
-      if (await userLoc.count() <= 0 || await passLoc.count() <= 0) {
+      loginStage = 'detecting form'
+      const matches = await page.evaluate(() => {
+        const visible = el => { const s = getComputedStyle(el), r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0 && s.display !== 'none' && s.visibility !== 'hidden' && !el.disabled && !el.readOnly && !el.closest('[aria-hidden="true"]') }
+        const hint = el => [el.name, el.id, el.autocomplete, el.getAttribute('aria-label'), el.placeholder, ...Array.from(el.labels || []).map(l => l.innerText)].filter(Boolean).join(' ').toLowerCase()
+        return Array.from(document.querySelectorAll('form')).map((form, index) => {
+          const allInputs = Array.from(form.querySelectorAll('input'))
+          const inputs = allInputs.filter(visible)
+          const pw = inputs.filter(i => i.type === 'password')
+          const acct = inputs.filter(i => i.type !== 'password' && (i.type === 'email' || /email|user|login|account|identifier|e-mail/.test(hint(i))))
+          return { index, passwordIndexes: pw.map(i => allInputs.indexOf(i)), accountIndexes: acct.map(i => allInputs.indexOf(i)) }
+        }).filter(f => f.passwordIndexes.length && f.accountIndexes.length)
+      })
+      if (matches.length !== 1) {
         failedRoles.push(roleName)
-        failedRoleReasons[roleName] = 'Không tìm thấy ô nhập username/password trên trang đăng nhập.'
+        failedRoleReasons[roleName] = matches.length ? 'Có nhiều form đăng nhập phù hợp; đã dừng để tránh điền nhầm form.' : 'Không tìm thấy form đăng nhập có trường tài khoản và mật khẩu đang hiển thị, khả dụng.'
         continue
+      }
+      const loginForm = page.locator('form').nth(matches[0].index)
+      loginStage = 'filling fields'
+      if (matches[0].passwordIndexes.length !== 1 || matches[0].accountIndexes.length !== 1) {
+        failedRoles.push(roleName); failedRoleReasons[roleName] = 'Form đăng nhập có nhiều trường tài khoản hoặc mật khẩu phù hợp.'; continue
+      }
+      const passLoc = profile.passwordSelector ? loginForm.locator(profile.passwordSelector) : loginForm.locator('input').nth(matches[0].passwordIndexes[0])
+      const userLoc = profile.usernameSelector ? loginForm.locator(profile.usernameSelector) : loginForm.locator('input').nth(matches[0].accountIndexes[0])
+      if (await passLoc.count() !== 1 || await userLoc.count() !== 1) {
+        failedRoles.push(roleName); failedRoleReasons[roleName] = 'Selector đăng nhập không xác định duy nhất trường tài khoản và mật khẩu.'; continue
+      }
+      if (!(await userLoc.isVisible()) || !(await userLoc.isEnabled()) || !(await userLoc.isEditable())
+        || !(await passLoc.isVisible()) || !(await passLoc.isEnabled()) || !(await passLoc.isEditable())) {
+        failedRoles.push(roleName); failedRoleReasons[roleName] = 'Trường tài khoản hoặc mật khẩu không hiển thị hay không khả dụng.'; continue
+      }
+      const submitLoc = profile.submitSelector
+        ? loginForm.locator(profile.submitSelector)
+        : loginForm.locator('button[type="submit"], input[type="submit"], button:not([type]):has-text("Log in"), button:not([type]):has-text("Login"), button:not([type]):has-text("Sign in"), button:not([type]):has-text("Đăng nhập")')
+      if (await submitLoc.count() !== 1) {
+        failedRoles.push(roleName); failedRoleReasons[roleName] = 'Không tìm thấy đúng một nút submit trong form đăng nhập.'; continue
+      }
+      if (!(await submitLoc.isVisible()) || !(await submitLoc.isEnabled())) {
+        failedRoles.push(roleName); failedRoleReasons[roleName] = 'Nút submit của form đăng nhập không hiển thị hoặc không khả dụng.'; continue
       }
       await userLoc.fill(String(profile.username))
       await passLoc.fill(String(profile.password))
-      const submitLoc = profile.submitSelector
-        ? page.locator(profile.submitSelector).first()
-        : (await loginForm.count() > 0 ? loginForm : page).locator('button[type="submit"], input[type="submit"], button:has-text("Đăng nhập"), button:has-text("Login"), button:has-text("Sign in")').first()
-      if (await submitLoc.count() > 0) {
-        await submitLoc.click({ timeout: 4000 }).catch(() => {})
-      } else {
-        await passLoc.press('Enter').catch(() => {})
-      }
+      loginStage = 'submitting form'
+      await submitLoc.click({ timeout: 4000 })
       await page.waitForTimeout(900)
       await settleFrames(page, 900)
       await page.waitForLoadState('networkidle', { timeout: 2500 }).catch(() => {})
@@ -1362,13 +1396,13 @@ async function bootstrapRoleSessions(browser, authProfiles, allowedHosts, baseUr
         failedRoleReasons[roleName] = 'Vẫn ở màn hình đăng nhập và không phát hiện cookie/token mới.'
       } else if (stillOnLogin || (!cookieChanged && !hasTokenStorage && curUrl === baseUrl)) {
         failedRoles.push(roleName)
-        failedRoleReasons[roleName] = 'Vẫn ở màn hình đăng nhập sau khi gửi thông tin.'
+        failedRoleReasons[roleName] = 'Đã gửi form nhưng không quan sát được dấu hiệu xác nhận đăng nhập thành công.'
       } else {
         roleStates[roleName] = await ctx.storageState()
       }
     } catch (err) {
       failedRoles.push(roleName)
-      failedRoleReasons[roleName] = 'Không thể mở hoặc gửi form đăng nhập trong ứng dụng.'
+      failedRoleReasons[roleName] = `Không thể xử lý form đăng nhập ở giai đoạn ${loginStage}.`
     } finally {
       await ctx.close().catch(() => {})
     }
