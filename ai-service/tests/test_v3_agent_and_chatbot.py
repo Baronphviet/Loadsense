@@ -17,6 +17,19 @@ from app.schemas import ExplainSuiteCaseRequest
 
 
 class V3AgentAndChatbotTest(unittest.TestCase):
+    @patch("app.project_agent._crawl_target")
+    def test_project_credentials_reach_browser_and_block_plan_on_login_failure(self, mock_crawl):
+        credentials = [{"roleName": "account-one", "username": "tester@example.test", "password": "SecretForTest!"}]
+        mock_crawl.return_value = {"ok": False, "error": "Không tìm thấy ô nhập username/password trên trang đăng nhập."}
+        result = handle_project_agent_chat({
+            "cardAction": {"type": "CONFIRM_SETUP_AND_EXPLORE", "generatePlanNow": True},
+            "projectState": {"baseUrl": "http://localhost:3000/", "onboardingStatus": "DRAFT", "authRoles": credentials},
+        }, model=NvidiaModel())
+        self.assertEqual(mock_crawl.call_args.kwargs["auth_roles"], credentials)
+        self.assertEqual(result["actionType"], "AUTH_REQUIRED_CHOICE")
+        self.assertIsNone(result["triggerRun"])
+        self.assertNotIn("SecretForTest!", json.dumps(result))
+
     def test_extract_json_payload_handles_fences_and_think_tags(self):
         raw = "<think>reasoning here</think>\nHere is JSON:\n```json\n{\"answer\": \"Xin chào\", \"citedArticleIds\": []}\n```"
         parsed = _extract_json_payload(raw)

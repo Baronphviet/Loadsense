@@ -450,7 +450,7 @@ def explore_application(
         bridge.start()
         roles_to_run = ["guest"]
         if auth_profiles:
-            boot = bridge.call("bootstrap_roles", {"authProfiles": auth_profiles, "allowedHosts": host_list}, timeout_s=60.0)
+            boot = bridge.call("bootstrap_roles", {"authProfiles": auth_profiles, "allowedHosts": host_list, "baseUrl": base_url}, timeout_s=60.0)
             for r in boot.get("roles") or []:
                 rl = str(r).strip().lower()
                 if rl and rl not in roles_to_run:

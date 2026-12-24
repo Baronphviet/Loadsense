@@ -91,16 +91,19 @@ test('pw_worker V2 interactive engine: DSL v2, strict fail-fast, login verify, n
 
   // 1. bootstrap_roles verifies real login and rejects bad password
   const boot = await worker.call('bootstrap_roles', {
+    baseUrl: BASE,
     allowedHosts: ['127.0.0.1'],
     authProfiles: [
-      { roleName: 'user', loginUrl: `${BASE}/login`, username: 'buyer@demo.local', password: 'BuyerPass!123', verifyApiPath: '/api/auth/me' },
-      { roleName: 'badrole', loginUrl: `${BASE}/login`, username: 'buyer@demo.local', password: 'WrongPassword!' },
+      { roleName: 'user', username: 'buyer@demo.local', password: 'BuyerPass!123', verifyApiPath: '/api/auth/me' },
+      { roleName: 'badrole', username: 'buyer@demo.local', password: 'WrongPassword!' },
     ],
   })
   assert.equal(boot.ok, true)
   assert.ok(boot.roles.includes('user'))
   assert.ok(boot.failedRoles.includes('badrole'))
   assert.ok(boot.failedRoleReasons.badrole)
+  assert.ok(!JSON.stringify(boot).includes('BuyerPass!123'))
+  assert.ok(!JSON.stringify(boot).includes('WrongPassword!'))
 
   // 2. Execute DSL v2 steps + trace recording
   const tracePath = join(tmpTraceDir, 'case1.zip')
@@ -108,6 +111,12 @@ test('pw_worker V2 interactive engine: DSL v2, strict fail-fast, login verify, n
 
   const sGoto = await worker.call('execute_step', { contextId: 'ctx-1', stepNumber: 1, step: { kind: 'goto', url: `${BASE}/` } })
   assert.equal(sGoto.stepLog.status, 'PASSED')
+
+  const sAuthenticated = await worker.call('execute_step', {
+    contextId: 'ctx-1', stepNumber: 2,
+    step: { kind: 'api_request', method: 'GET', url: `${BASE}/api/auth/me`, expectedStatus: 200 },
+  })
+  assert.equal(sAuthenticated.stepLog.status, 'PASSED')
 
   const sNotText = await worker.call('execute_step', { contextId: 'ctx-1', stepNumber: 2, step: { kind: 'assert_not_text', value: 'FATAL_CRASH_XYZ' } })
   assert.equal(sNotText.stepLog.status, 'PASSED')

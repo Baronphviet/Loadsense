@@ -58,6 +58,12 @@ public class TestProjectController {
         projects.delete(UUID.fromString(jwt.getSubject()), id);
     }
 
+    @DeleteMapping("/{id}/auth-roles/{roleName}")
+    public TestProjectDetail deleteAuthRole(@AuthenticationPrincipal Jwt jwt, @PathVariable UUID id,
+                                            @PathVariable String roleName) {
+        return projects.deleteAuthRole(UUID.fromString(jwt.getSubject()), id, roleName);
+    }
+
     @GetMapping("/{id}/messages")
     public List<ProjectAgentMessageView> messages(@AuthenticationPrincipal Jwt jwt, @PathVariable UUID id) {
         return projects.getMessages(UUID.fromString(jwt.getSubject()), id);

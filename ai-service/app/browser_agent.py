@@ -764,11 +764,13 @@ def stream_autonomous_browser_run(
         max_workers = max(1, min(4, int(concurrency or 3), max(1, len(batch_cases))))
         bridge = PlaywrightSessionBridge()
         failed_roles: set[str] = set()
+        failed_role_reasons: dict[str, str] = {}
         try:
             bridge.start()
             if auth_profiles:
-                boot = bridge.call("bootstrap_roles", {"authProfiles": auth_profiles, "allowedHosts": hosts}, timeout_s=60.0)
+                boot = bridge.call("bootstrap_roles", {"authProfiles": auth_profiles, "allowedHosts": hosts, "baseUrl": target_url}, timeout_s=60.0)
                 failed_roles = {str(r).lower() for r in (boot.get("failedRoles") or [])}
+                failed_role_reasons = dict(boot.get("failedRoleReasons") or {})
 
             def _is_eligible_for_flake_retry(attempt: dict[str, Any]) -> bool:
                 if not retry_flaky:
@@ -801,6 +803,16 @@ def stream_autonomous_browser_run(
                 last_shot = ""
                 case_ok = True
                 mutation_blocked = False
+                if str(role or "guest").lower() in failed_roles:
+                    reason = failed_role_reasons.get(str(role).lower()) or "Đăng nhập thất bại."
+                    return {
+                        "ok": False, "status": 0, "latencyMs": 0, "finalUrl": last_url,
+                        "screenshot": "", "stepLogs": [{"stepNumber": 1, "action": "Đăng nhập", "status": "BLOCKED", "detail": reason}],
+                        "interactionDefects": [], "dom": {}, "exchanges": [], "consoleErrors": [],
+                        "pageErrors": [], "failedRequests": [], "requestCounts": {},
+                        "authBootstrapFailed": True, "mutationBlocked": False,
+                        "flakyConfirmed": False, "retryAttempted": False,
+                    }
                 trace_path_for_case = (
                     str(Path(trace_dir) / f"{cid}.zip")
                     if (record_traces and trace_dir)
@@ -1164,7 +1176,7 @@ def stream_autonomous_browser_run(
         elif ev_type == "case_done" and cid in case_lookup:
             _, tc = case_lookup[cid]
             done_payload = evt.get("result") or {"ok": False, "status": 0, "latencyMs": 0, "dom": {}}
-            step_events = done_payload.get("stepLogs") if done_payload.get("flakyConfirmed") else steps_by_case.get(cid, [])
+            step_events = done_payload.get("stepLogs") if (done_payload.get("flakyConfirmed") or done_payload.get("authBootstrapFailed")) else steps_by_case.get(cid, [])
             repro_steps = [f"{s['stepNumber']}. {s['action']}" for s in step_events] or [f"1. Mở {tc['targetUrl']}"]
             case_findings: list[dict[str, Any]] = []
 

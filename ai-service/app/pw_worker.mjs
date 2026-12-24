@@ -1207,13 +1207,23 @@ async function executeCaseInBrowser(browser, casePayload, allowedHosts, roleStat
   }
 }
 
-async function bootstrapRoleSessions(browser, authProfiles, allowedHosts) {
+async function bootstrapRoleSessions(browser, authProfiles, allowedHosts, baseUrl) {
   const roleStates = {}
   const failedRoles = []
   const failedRoleReasons = {}
   for (const profile of authProfiles || []) {
     const roleName = String(profile?.roleName || '').trim().toLowerCase()
     if (!roleName || roleName === 'guest' || !profile.username || !profile.password) continue
+    let appOrigin
+    try {
+      const target = new URL(baseUrl)
+      if (!['http:', 'https:'].includes(target.protocol) || target.username || target.password) throw new Error('invalid target')
+      appOrigin = target.origin
+    } catch {
+      failedRoles.push(roleName)
+      failedRoleReasons[roleName] = 'URL ứng dụng chưa hợp lệ để đăng nhập.'
+      continue
+    }
     const ctx = await browser.newContext({ viewport: { width: 1280, height: 760 }, ignoreHTTPSErrors: true })
     const page = await ctx.newPage()
     const authResponses = []
@@ -1221,7 +1231,10 @@ async function bootstrapRoleSessions(browser, authProfiles, allowedHosts) {
       await page.route('**/*', route => {
         const req = route.request()
         const reqUrl = req.url()
-        if (reqUrl.startsWith('data:') || reqUrl.startsWith('blob:') || isAllowedUrl(reqUrl, allowedHosts, req.resourceType())) {
+        const sameOrigin = (() => { try { return new URL(reqUrl).origin === appOrigin } catch { return false } })()
+        if ((req.isNavigationRequest() || !['GET', 'HEAD'].includes(req.method())) && !sameOrigin) {
+          route.abort('blockedbyclient')
+        } else if (reqUrl.startsWith('data:') || reqUrl.startsWith('blob:') || (sameOrigin && isAllowedUrl(reqUrl, allowedHosts, req.resourceType()))) {
           route.continue()
         } else {
           route.abort('blockedbyclient')
@@ -1235,16 +1248,40 @@ async function bootstrapRoleSessions(browser, authProfiles, allowedHosts) {
         }
       })
       const beforeCookies = await ctx.cookies().catch(() => [])
-      if (profile.loginUrl) {
-        await page.goto(profile.loginUrl, { waitUntil: 'domcontentloaded', timeout: 12000 })
-        await settleFrames(page, 600)
+      await page.goto(baseUrl, { waitUntil: 'domcontentloaded', timeout: 12000 })
+      await settleFrames(page, 600)
+      if (await page.locator('input[type="password"]').count() === 0) {
+        const loginLinks = page.locator('a[href*="login" i], a[href*="signin" i], a[href*="sign-in" i]')
+          .or(page.locator('a[href]').filter({ hasText: /login|sign in|đăng nhập|dang nhap/i }))
+        const candidate = loginLinks.first()
+        if (await candidate.count() > 0) {
+          const href = await candidate.getAttribute('href')
+          const dest = new URL(href, page.url())
+          if (dest.origin === appOrigin) {
+            await page.goto(dest.href, { waitUntil: 'domcontentloaded', timeout: 12000 })
+            await settleFrames(page, 600)
+          }
+        }
       }
-      const userLoc = profile.usernameSelector
-        ? page.locator(profile.usernameSelector).first()
-        : page.locator('input[type="email"], input[name*="email" i], input[name*="user" i], input[type="text"]').first()
+      if (await page.locator('input[type="password"]').count() === 0 && profile.loginUrl) {
+        const legacy = new URL(profile.loginUrl, baseUrl)
+        if (legacy.origin === appOrigin) {
+          await page.goto(legacy.href, { waitUntil: 'domcontentloaded', timeout: 12000 })
+          await settleFrames(page, 600)
+        }
+      }
+      if (await page.locator('iframe[src*="captcha" i], [class*="captcha" i], input[autocomplete="one-time-code"]').count() > 0) {
+        failedRoles.push(roleName)
+        failedRoleReasons[roleName] = 'Trang đăng nhập yêu cầu CAPTCHA hoặc MFA. Cần người dùng xử lý bước này.'
+        continue
+      }
       const passLoc = profile.passwordSelector
         ? page.locator(profile.passwordSelector).first()
         : page.locator('input[type="password"]').first()
+      const loginForm = passLoc.locator('xpath=ancestor::form[1]')
+      const userLoc = profile.usernameSelector
+        ? page.locator(profile.usernameSelector).first()
+        : (await loginForm.count() > 0 ? loginForm : page).locator('input[type="email"], input[name*="email" i], input[name*="user" i], input[type="text"]').first()
       if (await userLoc.count() <= 0 || await passLoc.count() <= 0) {
         failedRoles.push(roleName)
         failedRoleReasons[roleName] = 'Không tìm thấy ô nhập username/password trên trang đăng nhập.'
@@ -1254,7 +1291,7 @@ async function bootstrapRoleSessions(browser, authProfiles, allowedHosts) {
       await passLoc.fill(String(profile.password))
       const submitLoc = profile.submitSelector
         ? page.locator(profile.submitSelector).first()
-        : page.locator('button[type="submit"], input[type="submit"], button:has-text("Đăng nhập"), button:has-text("Login"), button:has-text("Sign in")').first()
+        : (await loginForm.count() > 0 ? loginForm : page).locator('button[type="submit"], input[type="submit"], button:has-text("Đăng nhập"), button:has-text("Login"), button:has-text("Sign in")').first()
       if (await submitLoc.count() > 0) {
         await submitLoc.click({ timeout: 4000 }).catch(() => {})
       } else {
@@ -1273,7 +1310,7 @@ async function bootstrapRoleSessions(browser, authProfiles, allowedHosts) {
         continue
       }
       const curUrl = page.url()
-      const stillOnLogin = /login|signin|sign-in|auth/i.test(curUrl) && (await page.locator('input[type="password"]').count()) > 0
+      const stillOnLogin = (await page.locator('input[type="password"]').count()) > 0
       const afterCookies = await ctx.cookies().catch(() => [])
       const cookieChanged = afterCookies.length > beforeCookies.length || afterCookies.some(c => {
         const prev = beforeCookies.find(b => b.name === c.name)
@@ -1295,7 +1332,7 @@ async function bootstrapRoleSessions(browser, authProfiles, allowedHosts) {
       if (profile.verifyUrlPattern) {
         try {
           explicitOk = new RegExp(profile.verifyUrlPattern, 'i').test(curUrl)
-          if (!explicitOk) explicitReason = `URL sau đăng nhập (${curUrl}) không khớp verifyUrlPattern.`
+          if (!explicitOk) explicitReason = 'Đường dẫn sau đăng nhập không khớp quy tắc xác minh.'
         } catch {
           explicitOk = curUrl.toLowerCase().includes(String(profile.verifyUrlPattern).toLowerCase())
         }
@@ -1323,7 +1360,7 @@ async function bootstrapRoleSessions(browser, authProfiles, allowedHosts) {
       } else if (stillOnLogin && !cookieChanged && !hasTokenStorage) {
         failedRoles.push(roleName)
         failedRoleReasons[roleName] = 'Vẫn ở màn hình đăng nhập và không phát hiện cookie/token mới.'
-      } else if (stillOnLogin) {
+      } else if (stillOnLogin || (!cookieChanged && !hasTokenStorage && curUrl === baseUrl)) {
         failedRoles.push(roleName)
         failedRoleReasons[roleName] = 'Vẫn ở màn hình đăng nhập sau khi gửi thông tin.'
       } else {
@@ -1331,7 +1368,7 @@ async function bootstrapRoleSessions(browser, authProfiles, allowedHosts) {
       }
     } catch (err) {
       failedRoles.push(roleName)
-      failedRoleReasons[roleName] = String(err?.message || err).slice(0, 180)
+      failedRoleReasons[roleName] = 'Không thể mở hoặc gửi form đăng nhập trong ứng dụng.'
     } finally {
       await ctx.close().catch(() => {})
     }
@@ -1448,7 +1485,16 @@ async function runSession(cmd) {
 
     if (cmd.action === 'exploratory_walkthrough') {
       const maxPages = Math.max(1, Math.min(12, Number(cmd.maxPages || 8)))
-      const context = await browser.newContext({ viewport: { width: 1280, height: 760 }, ignoreHTTPSErrors: true })
+      const profiles = cmd.authProfiles || []
+      const login = profiles.length
+        ? await bootstrapRoleSessions(browser, profiles, cmd.allowedHosts || [], cmd.url)
+        : { roleStates: {}, failedRoleReasons: {} }
+      if (profiles.length && Object.keys(login.roleStates).length === 0) {
+        emit({ ok: false, error: Object.values(login.failedRoleReasons)[0] || 'Đăng nhập thất bại.' })
+        return
+      }
+      const storageState = Object.values(login.roleStates)[0]
+      const context = await browser.newContext({ viewport: { width: 1280, height: 760 }, ignoreHTTPSErrors: true, ...(storageState ? { storageState } : {}) })
       const page = await context.newPage()
       const collector = await attachCollectors(page, cmd.allowedHosts || [])
       const rootOrigin = new URL(cmd.url).origin
@@ -1821,7 +1867,7 @@ async function runSession(cmd) {
     if (cmd.action === 'run_batch') {
       const cases = cmd.cases || []
       const concurrency = Math.max(1, Math.min(4, Number(cmd.concurrency || 3)))
-      const { roleStates } = await bootstrapRoleSessions(browser, cmd.authProfiles || [], cmd.allowedHosts || [])
+      const { roleStates } = await bootstrapRoleSessions(browser, cmd.authProfiles || [], cmd.allowedHosts || [], cmd.url)
       let cursor = 0
 
       async function worker() {
@@ -2392,7 +2438,7 @@ async function startInteractiveSession(rl) {
     const reply = obj => emit({ reqId, ...obj })
     try {
       if (cmd.action === 'bootstrap_roles') {
-        const res = await bootstrapRoleSessions(browser, cmd.authProfiles || [], cmd.allowedHosts || [])
+        const res = await bootstrapRoleSessions(browser, cmd.authProfiles || [], cmd.allowedHosts || [], cmd.baseUrl)
         roleStates = res.roleStates
         reply({ ok: true, roles: Object.keys(roleStates), failedRoles: res.failedRoles, failedRoleReasons: res.failedRoleReasons || {} })
         return

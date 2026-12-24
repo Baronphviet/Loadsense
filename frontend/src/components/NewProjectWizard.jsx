@@ -68,7 +68,7 @@ export default function NewProjectWizard({ token, githubAccountsVersion = 0, onO
   }
 
   function addRoleRow() {
-    setAuthRoles(prev => [...prev, { roleName: prev.length ? 'member' : 'admin', loginUrl: '', username: '', password: '' }])
+    setAuthRoles(prev => [...prev, { roleName: `account-${crypto.randomUUID().slice(0, 8)}`, username: '', password: '' }])
   }
 
   function updateRole(idx, field, val) {
@@ -85,7 +85,7 @@ export default function NewProjectWizard({ token, githubAccountsVersion = 0, onO
     setBusy(true)
     setError('')
     try {
-      const validRoles = authRoles.filter(r => r.roleName.trim() && r.username.trim())
+      const validRoles = authRoles.filter(r => r.username.trim() && r.password)
       const created = await api('/projects/conversational', {
         token,
         method: 'POST',
@@ -120,7 +120,7 @@ export default function NewProjectWizard({ token, githubAccountsVersion = 0, onO
     }
   }
 
-  const validRolesCount = authRoles.filter(r => r.roleName.trim() && r.username.trim()).length
+  const validRolesCount = authRoles.filter(r => r.username.trim() && r.password).length
   const showSlashFromInput = slashOpen || (prompt.startsWith('/') && !prompt.includes(' '))
 
   return (
@@ -279,12 +279,10 @@ export default function NewProjectWizard({ token, githubAccountsVersion = 0, onO
                   <div className="secret-card-box">
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                       <span style={{ fontSize: 12, fontWeight: 600 }}>Tài khoản RBAC</span>
-                      <button type="button" className="btn btn-sm" onClick={addRoleRow}>+ Thêm vai trò</button>
+                      <button type="button" className="btn btn-sm" onClick={addRoleRow}>+ Thêm tài khoản</button>
                     </div>
                     {authRoles.map((r, idx) => (
-                      <div key={idx} style={{ display: 'grid', gridTemplateColumns: '0.8fr 1.2fr 1fr 1fr auto', gap: 6, alignItems: 'center' }}>
-                        <input placeholder="Vai trò" value={r.roleName} onChange={e => updateRole(idx, 'roleName', e.target.value)} />
-                        <input placeholder="URL đăng nhập" value={r.loginUrl} onChange={e => updateRole(idx, 'loginUrl', e.target.value)} />
+                      <div key={idx} style={{ display: 'grid', gridTemplateColumns: '1fr 1fr auto', gap: 6, alignItems: 'center' }}>
                         <input placeholder="Tài khoản" value={r.username} onChange={e => updateRole(idx, 'username', e.target.value)} />
                         <input type="password" placeholder="Mật khẩu" value={r.password} onChange={e => updateRole(idx, 'password', e.target.value)} />
                         <button type="button" className="btn btn-sm btn-danger" onClick={() => removeRole(idx)}>×</button>

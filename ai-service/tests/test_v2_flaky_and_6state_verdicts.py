@@ -128,6 +128,7 @@ class TestSixStateVerdictsAndFlaky(unittest.TestCase):
         )
         self.assertEqual(blocked["status"], "BLOCKED")
         self.assertEqual(blocked["verdictType"], "BLOCKED")
+        self.assertEqual(blocked["reason"], "redirected")
 
         inconclusive = classify_case_verdict(
             test_case=tc, case_ok=True, main_status=200, final_url=tc["targetUrl"],

@@ -22,7 +22,7 @@ from .safety import SecretRedactor, wrap_untrusted_observation
 logger = logging.getLogger(__name__)
 
 
-def _crawl_target(url: str, allowed_hosts: list[str], max_pages: int = 8) -> dict[str, Any]:
+def _crawl_target(url: str, allowed_hosts: list[str], max_pages: int = 8, auth_roles: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     parsed = urlparse(url)
     hosts = list(dict.fromkeys([*(allowed_hosts or []), *([parsed.hostname] if parsed.hostname else [])]))
     results = list(_run_pw_command({
@@ -30,6 +30,7 @@ def _crawl_target(url: str, allowed_hosts: list[str], max_pages: int = 8) -> dic
         "url": url,
         "maxPages": max_pages,
         "allowedHosts": hosts,
+        "authProfiles": auth_roles or [],
     }))
     if not results:
         return {"ok": False, "error": "Không nhận được phản hồi từ trình duyệt Chromium"}
@@ -426,11 +427,11 @@ def handle_project_agent_chat(payload: dict[str, Any], model: NvidiaModel | None
             if retrieval.get("issues"):
                 agent_docs_context += "\nGitHub read limitations: " + "; ".join(retrieval["issues"])
 
-        crawl_data = _crawl_target(base_url, allowed_hosts, max_pages=10)
+        crawl_data = _crawl_target(base_url, allowed_hosts, max_pages=10, auth_roles=auth_roles)
         if not crawl_data.get("ok"):
             return {
                 "assistantMessage": f"Không thể truy cập trình duyệt tới `{base_url}`: {crawl_data.get('error', 'Lỗi kết nối')}. Hãy kiểm tra lại URL hoặc danh sách Allowed Hosts.",
-                "actionType": "SETUP_AND_RECON",
+                "actionType": "AUTH_REQUIRED_CHOICE" if auth_roles else "SETUP_AND_RECON",
                 "cardType": None,
                 "cardPayload": None,
                 "updatedState": updated_state,
@@ -582,11 +583,11 @@ def handle_project_agent_chat(payload: dict[str, Any], model: NvidiaModel | None
             if retrieval.get("issues"):
                 agent_docs_context += "\nGitHub read limitations: " + "; ".join(retrieval["issues"])
 
-        crawl_data = _crawl_target(base_url, allowed_hosts, max_pages=10)
+        crawl_data = _crawl_target(base_url, allowed_hosts, max_pages=10, auth_roles=auth_roles)
         if not crawl_data.get("ok"):
             return {
                 "assistantMessage": f"Không thể truy cập trình duyệt tới `{base_url}`: {crawl_data.get('error', 'Lỗi kết nối')}. Hãy kiểm tra lại URL hoặc danh sách Allowed Hosts.",
-                "actionType": "SETUP_AND_RECON",
+                "actionType": "AUTH_REQUIRED_CHOICE" if auth_roles else "SETUP_AND_RECON",
                 "cardType": None,
                 "cardPayload": None,
                 "updatedState": updated_state,
@@ -736,7 +737,16 @@ def handle_project_agent_chat(payload: dict[str, Any], model: NvidiaModel | None
                 agent_docs_context += ("\n\n" if agent_docs_context else "") + "GitHub code context (retrieved for this request):\n" + retrieval["context"]
             if retrieval.get("issues"):
                 agent_docs_context += "\nGitHub read limitations: " + "; ".join(retrieval["issues"])
-        crawl_data = _crawl_target(base_url, allowed_hosts, max_pages=12)
+        crawl_data = _crawl_target(base_url, allowed_hosts, max_pages=12, auth_roles=auth_roles)
+        if auth_roles and not crawl_data.get("ok"):
+            return {
+                "assistantMessage": f"Chưa thể đăng nhập để lập test case: {crawl_data.get('error', 'Đăng nhập thất bại.')} Hãy kiểm tra tài khoản hoặc xử lý CAPTCHA/MFA nếu có.",
+                "actionType": "AUTH_REQUIRED_CHOICE",
+                "cardType": None,
+                "cardPayload": None,
+                "updatedState": updated_state,
+                "triggerRun": None,
+            }
         notes = project_state.get("explorationNotes") or {}
         if crawl_data.get("ok"):
             fresh_notes = build_exploration_notes(base_url, crawl_data, project_state.get("codeSummary"))

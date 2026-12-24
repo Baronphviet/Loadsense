@@ -107,7 +107,8 @@ export default function ProjectWorkspace({
   const [setupRepo, setSetupRepo] = useState(project?.githubRepoUrl || '')
   const [setupPat, setSetupPat] = useState('')
   const [setupDocs, setSetupDocs] = useState(project?.docsContext || '')
-  const [newRole, setNewRole] = useState({ roleName: 'admin', loginUrl: '', username: '', password: '' })
+  const [newRole, setNewRole] = useState({ roleName: `account-${crypto.randomUUID().slice(0, 8)}`, username: '', password: '' })
+  const [replacingRole, setReplacingRole] = useState(false)
   const [showAddRole, setShowAddRole] = useState(false)
 
   // Plan Diff selection state
@@ -319,19 +320,34 @@ export default function ProjectWorkspace({
 
   async function addSecretRbacRole(e) {
     e.preventDefault()
-    if (!newRole.roleName.trim() || !newRole.username.trim()) return
+    if (!newRole.username.trim() || !newRole.password) return
     setBusy(true)
     setError('')
     try {
       const updated = await api(`/projects/${project.id}`, {
         token,
         method: 'PUT',
-        body: { authRoles: [{ ...newRole, loginUrl: newRole.loginUrl.trim() || setupUrl.trim() }] },
+        body: { authRoles: [newRole] },
       })
-      setNewRole({ roleName: 'member', loginUrl: '', username: '', password: '' })
+      setNewRole({ roleName: `account-${crypto.randomUUID().slice(0, 8)}`, username: '', password: '' })
+      setReplacingRole(false)
       setShowAddRole(false)
       onProjectUpdated?.(updated)
       setNotice('Đã mã hóa AES-256-GCM và lưu tài khoản RBAC.')
+    } catch (err) {
+      setError(err.message)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function removeSecretRbacRole(roleName) {
+    setBusy(true)
+    setError('')
+    try {
+      const updated = await api(`/projects/${project.id}/auth-roles/${encodeURIComponent(roleName)}`, { token, method: 'DELETE' })
+      onProjectUpdated?.(updated)
+      setNotice('Đã xóa tài khoản đăng nhập.')
     } catch (err) {
       setError(err.message)
     } finally {
@@ -1671,11 +1687,11 @@ export default function ProjectWorkspace({
                     <div className="card-head">
                       <div>
                         <h3>Tài khoản RBAC</h3>
-                        <p>Mật khẩu được mã hóa AES-256-GCM trên server.</p>
+                        <p>Credential được mã hóa trên server và chỉ dùng cho browser agent của project này. Agent tự tìm trang đăng nhập từ URL ứng dụng.</p>
                       </div>
                       <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
-                        <span className="mono-badge subtle">{project.authRoles?.length || 0} Role</span>
-                        <button type="button" className="btn btn-sm" onClick={() => setShowAddRole(v => !v)}>
+                        <span className="mono-badge subtle">{project.authRoles?.length || 0} tài khoản</span>
+                        <button type="button" className="btn btn-sm" onClick={() => { setReplacingRole(false); setNewRole({ roleName: `account-${crypto.randomUUID().slice(0, 8)}`, username: '', password: '' }); setShowAddRole(v => !v) }}>
                           {showAddRole ? 'Đóng' : '+ Thêm tài khoản'}
                         </button>
                       </div>
@@ -1685,15 +1701,17 @@ export default function ProjectWorkspace({
                       <div className="table-scroll" style={{ marginBottom: showAddRole ? 12 : 0 }}>
                         <table className="mono-table">
                           <thead>
-                            <tr><th>Vai trò</th><th>Login URL</th><th>Tài khoản</th><th>Mật khẩu</th></tr>
+                            <tr><th>Tài khoản</th><th>Mật khẩu</th><th></th></tr>
                           </thead>
                           <tbody>
                             {project.authRoles.map(r => (
                               <tr key={r.roleName}>
-                                <td><span className="mono-badge">{r.roleName}</span></td>
-                                <td><code>{r.loginUrl || project.baseUrl}</code></td>
                                 <td><code>{r.usernameHint}</code></td>
                                 <td>{r.hasPassword ? '••••••••' : 'Chưa đặt'}</td>
+                                <td>
+                                  <button type="button" className="btn btn-sm" disabled={busy} onClick={() => { setReplacingRole(true); setNewRole({ roleName: r.roleName, username: '', password: '' }); setShowAddRole(true) }}>Thay</button>
+                                  <button type="button" className="btn btn-sm btn-danger" disabled={busy} onClick={() => void removeSecretRbacRole(r.roleName)}>Xóa</button>
+                                </td>
                               </tr>
                             ))}
                           </tbody>
@@ -1702,12 +1720,10 @@ export default function ProjectWorkspace({
                     )}
 
                     {showAddRole && (
-                      <form onSubmit={addSecretRbacRole} style={{ display: 'grid', gridTemplateColumns: '0.8fr 1.3fr 1fr 1fr auto', gap: 8, alignItems: 'end' }}>
-                        <label className="field-label">Vai trò<input value={newRole.roleName} onChange={e => setNewRole(p => ({ ...p, roleName: e.target.value }))} placeholder="admin" required /></label>
-                        <label className="field-label">Login URL<input value={newRole.loginUrl} onChange={e => setNewRole(p => ({ ...p, loginUrl: e.target.value }))} placeholder="URL đăng nhập" /></label>
+                      <form onSubmit={addSecretRbacRole} style={{ display: 'grid', gridTemplateColumns: '1fr 1fr auto', gap: 8, alignItems: 'end' }}>
                         <label className="field-label">Tài khoản<input value={newRole.username} onChange={e => setNewRole(p => ({ ...p, username: e.target.value }))} placeholder="user@example.com" required /></label>
-                        <label className="field-label">Mật khẩu<input type="password" value={newRole.password} onChange={e => setNewRole(p => ({ ...p, password: e.target.value }))} placeholder="••••••" /></label>
-                        <button type="submit" className="btn btn-sm btn-primary" disabled={busy}>Lưu</button>
+                        <label className="field-label">Mật khẩu<input type="password" value={newRole.password} onChange={e => setNewRole(p => ({ ...p, password: e.target.value }))} placeholder="••••••" required /></label>
+                        <button type="submit" className="btn btn-sm btn-primary" disabled={busy}>{replacingRole ? 'Thay tài khoản' : 'Lưu'}</button>
                       </form>
                     )}
                   </section>

@@ -919,6 +919,25 @@ public class TestProjectService {
         return new ArrayList<>(map.values());
     }
 
+    @Transactional
+    public TestProjectDetail deleteAuthRole(UUID owner, UUID projectId, String roleName) {
+        TestProject p = owned(owner, projectId);
+        List<AuthRoleInput> remaining = vault.decryptAuthRoles(p.authProfilesEnc).stream()
+            .filter(r -> !r.roleName().equalsIgnoreCase(roleName))
+            .toList();
+        p.authProfilesEnc = vault.encryptAuthRoles(remaining);
+        p.updatedAt = Instant.now();
+        TestProject saved = projects.save(p);
+        if (envRepo != null) {
+            envRepo.findFirstByProjectIdAndIsDefaultTrue(p.id).ifPresent(env -> {
+                env.authAccountsEnc = p.authProfilesEnc;
+                envRepo.save(env);
+            });
+        }
+        syncDefaultEnvironment(saved);
+        return detail(saved, owner);
+    }
+
     // ---- Milestone 2: Product Knowledge Memory (Memidex) & Heal Proposal Review ----
     public List<KnowledgeItemDto> listKnowledge(UUID owner, UUID projectId) {
         owned(owner, projectId);

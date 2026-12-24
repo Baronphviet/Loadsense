@@ -165,7 +165,7 @@ export default function ProjectAgentChat({
   const [attUrl, setAttUrl] = useState('')
   const [attDocs, setAttDocs] = useState('')
   const [uploadingDoc, setUploadingDoc] = useState(false)
-  const [attRoles, setAttRoles] = useState([{ roleName: 'admin', loginUrl: '', username: '', password: '' }])
+  const [attRoles, setAttRoles] = useState([{ roleName: `account-${crypto.randomUUID().slice(0, 8)}`, username: '', password: '' }])
 
   // Interactive card state
   const [clarifyAnswers, setClarifyAnswers] = useState({})
@@ -265,7 +265,7 @@ export default function ProjectAgentChat({
       }
       setInput('')
       setAttachOpen(false)
-      setAttRoles([{ roleName: 'admin', loginUrl: project?.baseUrl || '', username: '', password: '' }])
+      setAttRoles([{ roleName: `account-${crypto.randomUUID().slice(0, 8)}`, username: '', password: '' }])
     } catch (e) {
       if (cancelledByUserRef.current || e?.name === 'AbortError' || String(e?.message || '').includes('Đã ngắt')) {
         setInfoNotice('Đã ngắt lượt xử lý hiện tại.')
@@ -337,7 +337,7 @@ export default function ProjectAgentChat({
     if (attachMode === 'url' && attUrl.trim()) payload.targetUrl = attUrl.trim()
     if (attachMode === 'docs' && attDocs.trim()) payload.docsContext = attDocs.trim()
     if (attachMode === 'rbac') {
-      const valid = attRoles.filter(r => r.roleName.trim() && r.username.trim())
+      const valid = attRoles.filter(r => r.username.trim() && r.password)
       if (valid.length) payload.authRoles = valid
     }
     if (Object.keys(payload).length === 0) {
@@ -1070,25 +1070,23 @@ export default function ProjectAgentChat({
                 <span style={{ fontSize: 11.5, fontWeight: 600, display: 'flex', alignItems: 'center', gap: 6 }}>
                   <LockIcon size={12} /> Tài khoản RBAC
                 </span>
+                <small>Credential được mã hóa trên server và chỉ dùng trong browser agent của project này. Mật khẩu không hiển thị lại.</small>
                 {attRoles.map((role, rIdx) => (
                   <div key={rIdx} style={{ display: 'flex', flexDirection: 'column', gap: 6, paddingTop: rIdx ? 6 : 0, borderTop: rIdx ? '1px solid var(--border-hairline)' : 0 }}>
-                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 1.4fr', gap: 6 }}>
-                      <input placeholder="Vai trò" value={role.roleName} onChange={e => setAttRoles(prev => prev.map((x, i) => i === rIdx ? { ...x, roleName: e.target.value } : x))} />
-                      <input placeholder="URL đăng nhập" value={role.loginUrl} onChange={e => setAttRoles(prev => prev.map((x, i) => i === rIdx ? { ...x, loginUrl: e.target.value } : x))} />
-                    </div>
                     <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6 }}>
                       <input placeholder="Tài khoản" value={role.username} onChange={e => setAttRoles(prev => prev.map((x, i) => i === rIdx ? { ...x, username: e.target.value } : x))} />
                       <input type="password" placeholder="Mật khẩu" value={role.password} onChange={e => setAttRoles(prev => prev.map((x, i) => i === rIdx ? { ...x, password: e.target.value } : x))} />
                     </div>
+                    {attRoles.length > 1 && <button type="button" className="btn btn-sm" onClick={() => setAttRoles(prev => prev.filter((_, i) => i !== rIdx))}>Bỏ tài khoản</button>}
                   </div>
                 ))}
                 <button
                   type="button"
                   className="btn btn-sm"
                   style={{ alignSelf: 'flex-start' }}
-                  onClick={() => setAttRoles(prev => [...prev, { roleName: 'user', loginUrl: project?.baseUrl || '', username: '', password: '' }])}
+                  onClick={() => setAttRoles(prev => [...prev, { roleName: `account-${crypto.randomUUID().slice(0, 8)}`, username: '', password: '' }])}
                 >
-                  + Thêm vai trò RBAC
+                  + Thêm tài khoản
                 </button>
               </div>
             )}

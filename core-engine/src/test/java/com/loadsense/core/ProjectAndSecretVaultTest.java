@@ -140,8 +140,14 @@ class ProjectAndSecretVaultTest {
             ));
             assertThat(chat1.assistantMessage().cardType()).isEqualTo("CLARIFICATION");
             assertThat(chat1.project().authRoles()).hasSize(1);
+            assertThat(projects.findById(created.id()).orElseThrow().authProfilesEnc)
+                .doesNotContain("UltraSecretPwd99");
+            assertThat(vault.decryptAuthRoles(projects.findById(created.id()).orElseThrow().authProfilesEnc))
+                .extracting(AuthRoleInput::username).containsExactly("admin@shop.local");
             String allMsgsJson = json.writeValueAsString(projSvc.getMessages(user.id, created.id()));
             assertThat(allMsgsJson).doesNotContain("UltraSecretPwd99").doesNotContain("ghp_topSecretPatValue");
+            TestProjectDetail afterDelete = projSvc.deleteAuthRole(user.id, created.id(), "admin");
+            assertThat(afterDelete.authRoles()).isEmpty();
 
             // Test explainCase sends "name" and NOT "caseName"
             TestSuite s = new TestSuite();

@@ -106,11 +106,12 @@ def classify_case_verdict(
 
     # 1. Role session bootstrap failed -> BLOCKED
     if auth_bootstrap_failed and role not in ("", "guest"):
+        sign_in_detail = next((str(s.get("detail")) for s in (step_logs or []) if s.get("detail")), "")
         return {
             "status": "BLOCKED",
             "verdictType": "BLOCKED",
             "blockReasonType": "SIGN_IN_BLOCKED",
-            "reason": f"Không thể đăng nhập tài khoản kiểm thử cho vai trò '{role}' trước khi chạy kịch bản.",
+            "reason": sign_in_detail or f"Không thể đăng nhập tài khoản kiểm thử cho vai trò '{role}' trước khi chạy kịch bản.",
         }
 
     failed_step = next((s for s in (step_logs or []) if s.get("status") == "FAILED"), None)

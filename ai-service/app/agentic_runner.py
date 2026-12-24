@@ -161,7 +161,7 @@ def run_agentic_test_case(
     try:
         bridge.start()
         if auth_profiles and role != "guest":
-            boot = bridge.call("bootstrap_roles", {"authProfiles": auth_profiles, "allowedHosts": host_list}, timeout_s=60.0)
+            boot = bridge.call("bootstrap_roles", {"authProfiles": auth_profiles, "allowedHosts": host_list, "baseUrl": base_url}, timeout_s=60.0)
             if role.lower() in {str(r).lower() for r in (boot.get("failedRoles") or [])}:
                 reason = (boot.get("failedRoleReasons") or {}).get(role.lower()) or f"Đăng nhập vai trò '{role}' thất bại."
                 return {
