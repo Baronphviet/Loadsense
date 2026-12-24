@@ -8,7 +8,8 @@
     "build": "vite build",
     "lint": "eslint .",
     "preview": "vite preview",
-    "test:e2e": "node ../scripts/browser-smoke.mjs"
+    "test:e2e": "node ../scripts/browser-smoke.mjs",
+    "test:workspace-split": "node workspace-split.e2e.mjs"
   },
   "dependencies": {
     "react": "^18.3.1",

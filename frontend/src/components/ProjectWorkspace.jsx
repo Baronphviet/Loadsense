@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
 import { api, apiUpload, date, resolveMediaUrl, statusLabels, suiteRunning } from '../api'
 import useSuiteStream from '../useSuiteStream'
+import useWorkspaceSplit from '../useWorkspaceSplit'
 import AgentActionGraph from './AgentActionGraph'
 import AiRunReportPanel from './AiRunReportPanel'
 import FindingEvidencePanel from './FindingEvidencePanel'
@@ -77,6 +78,8 @@ export default function ProjectWorkspace({
   const [mobilePane, setMobilePane] = useState('chat') // 'chat' | 'panel'
   const [openPageMenu, setOpenPageMenu] = useState(false)
   const [externalPrompt, setExternalPrompt] = useState(null)
+  const { containerRef, width: chatWidth, separatorProps } = useWorkspaceSplit()
+  const rightPanelId = useId()
 
   const [busy, setBusy] = useState(false)
   const [chatBusy, setChatBusy] = useState(false)
@@ -965,39 +968,46 @@ export default function ProjectWorkspace({
         </div>
       </div>
 
-      <div className={`workspace-split ${rightExpanded ? 'right-expanded' : ''} ${!rightVisible ? 'right-hidden' : ''} mobile-${mobilePane}`}>
-        {!rightExpanded && (
-          <ProjectAgentChat
-            project={project}
-            token={token}
-            username={username}
-            githubAccountsVersion={githubAccountsVersion}
-            onOpenSettings={onOpenSettings}
-            latestRun={activeSuite}
-            activeRun={activeSuite}
-            isRunning={isRunning}
-            externalPrompt={externalPrompt}
-            rightPanelVisible={rightVisible}
-            onToggleRightPanel={() => setRightVisible(true)}
-            onProjectUpdated={onProjectUpdated}
-            onRunStarted={started => {
-              setSelectedRunId(started.id)
-              setInitialSuite(started)
-              setRightInspectorTab('findings')
-              setRunSubTab('replay')
-              focusRightTab('runs')
-            }}
-            onSelectTab={t => focusRightTab(t)}
-            onApplyPlan={handleApplyPlan}
-            onRejectPlan={handleRejectPlan}
-            onNewSession={handleNewSession}
-            onCopyText={copyText}
-            onBusyChange={setChatBusy}
-          />
+      <div ref={containerRef} style={{ '--workspace-chat-width': `${chatWidth}px` }} className={`workspace-split ${rightExpanded ? 'right-expanded' : ''} ${!rightVisible ? 'right-hidden' : ''} mobile-${mobilePane}`}>
+        <ProjectAgentChat
+          project={project}
+          token={token}
+          username={username}
+          githubAccountsVersion={githubAccountsVersion}
+          onOpenSettings={onOpenSettings}
+          latestRun={activeSuite}
+          activeRun={activeSuite}
+          isRunning={isRunning}
+          externalPrompt={externalPrompt}
+          rightPanelVisible={rightVisible}
+          onToggleRightPanel={() => setRightVisible(true)}
+          onProjectUpdated={onProjectUpdated}
+          onRunStarted={started => {
+            setSelectedRunId(started.id)
+            setInitialSuite(started)
+            setRightInspectorTab('findings')
+            setRunSubTab('replay')
+            focusRightTab('runs')
+          }}
+          onSelectTab={t => focusRightTab(t)}
+          onApplyPlan={handleApplyPlan}
+          onRejectPlan={handleRejectPlan}
+          onNewSession={handleNewSession}
+          onCopyText={copyText}
+          onBusyChange={setChatBusy}
+        />
+
+        {rightVisible && !rightExpanded && (
+          <div
+            {...separatorProps}
+            className="workspace-separator"
+            aria-controls={rightPanelId}
+            title="Kéo hoặc dùng phím mũi tên để đổi độ rộng. Nhấp đúp để đặt lại."
+          ><span aria-hidden="true" /></div>
         )}
 
         {rightVisible && (
-          <section className="right-fixed-panel" aria-label="Khung Tài liệu và Công cụ Dự án">
+          <section id={rightPanelId} className="right-fixed-panel" aria-label="Khung Tài liệu và Công cụ Dự án">
             {/* TestSprite-Style Unified Tab Bar: 4 Pinned Agent Tabs | Closable Resource Tabs | Expand / Hide */}
             <header className="right-panel-tabbar">
               <div className="tabbar-groups">

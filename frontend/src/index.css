@@ -1936,7 +1936,7 @@ label.field-label {
 
 .workspace-split {
   display: flex;
-  gap: 12px;
+  gap: 0;
   align-items: stretch;
   min-width: 0;
   height: calc(100vh - 84px);
@@ -1949,8 +1949,13 @@ label.field-label {
   margin: 0 auto;
 }
 
+.workspace-split.right-expanded .agent-chat-rail {
+  display: none;
+}
+
 .agent-chat-rail {
-  width: clamp(350px, 38%, 450px);
+  width: var(--workspace-chat-width, clamp(350px, 38%, 450px));
+  min-width: 0;
   flex-shrink: 0;
   border: 1px solid var(--border-hairline);
   border-radius: var(--radius-lg);
@@ -1960,6 +1965,37 @@ label.field-label {
   height: 100%;
   min-height: 0;
   overflow: hidden;
+}
+
+.workspace-separator {
+  flex: 0 0 12px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: col-resize;
+  touch-action: none;
+  user-select: none;
+  border-radius: 6px;
+}
+
+.workspace-separator span {
+  width: 4px;
+  height: 36px;
+  border-radius: 4px;
+  background: var(--border-strong);
+}
+
+.workspace-separator:hover,
+.workspace-separator:focus-visible {
+  background: var(--bg-subtle);
+  outline: 2px solid var(--fg-secondary);
+  outline-offset: -2px;
+}
+
+body.workspace-resizing,
+body.workspace-resizing * {
+  cursor: col-resize !important;
+  user-select: none !important;
 }
 
 .agent-chat-head {
@@ -3178,6 +3214,9 @@ label.field-label {
 }
 
 @media (max-width: 1023px) {
+  .workspace-separator {
+    display: none;
+  }
   .mobile-pane-switch {
     display: block;
   }
