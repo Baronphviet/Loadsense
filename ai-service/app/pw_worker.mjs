@@ -1339,6 +1339,69 @@ async function bootstrapRoleSessions(browser, authProfiles, allowedHosts) {
   return { roleStates, failedRoles, failedRoleReasons }
 }
 
+async function captureBrowserCheck(browser, cmd) {
+  const target = new URL(cmd.url)
+  if (!['http:', 'https:'].includes(target.protocol) || target.username || target.password) {
+    return { ok: false }
+  }
+
+  const context = await browser.newContext({
+    viewport: { width: 1280, height: 760 },
+    serviceWorkers: 'block',
+    acceptDownloads: false,
+  })
+  try {
+    await context.routeWebSocket('**/*', socket => socket.close())
+    await context.route('**/*', async route => {
+      const request = route.request()
+      if (new URL(request.url()).origin !== target.origin || !['GET', 'HEAD'].includes(request.method())) {
+        await route.abort()
+        return
+      }
+      try {
+        const response = await route.fetch({ maxRedirects: 0, timeout: 8000 })
+        try {
+          if (response.status() >= 300 && response.status() < 400 && response.headers().location) {
+            await route.abort()
+          } else {
+            await route.fulfill({ response })
+          }
+        } finally {
+          await response.dispose()
+        }
+      } catch {
+        await route.abort().catch(() => {})
+      }
+    })
+
+    const page = await context.newPage()
+    const response = await page.goto(target.href, { waitUntil: 'domcontentloaded', timeout: 10000 })
+    const httpStatus = response?.status() ?? 0
+    const expected = cmd.expectedText || null
+    await settleFrames(page)
+    if (expected && httpStatus >= 200 && httpStatus < 300) {
+      await page.waitForFunction(
+        value => document.body?.innerText.includes(value),
+        expected,
+        { timeout: 2500 },
+      ).catch(error => {
+        if (error.name !== 'TimeoutError') throw error
+      })
+    }
+    const observation = await page.evaluate(value => {
+      const text = document.body?.innerText
+      return {
+        title: document.title.slice(0, 300),
+        observedText: (text || '').slice(0, 2000),
+        matched: value && typeof text === 'string' ? text.includes(value) : null,
+      }
+    }, expected)
+    return { ok: true, httpStatus, ...observation, screenshot: await takeShot(page) }
+  } finally {
+    await context.close()
+  }
+}
+
 async function runSession(cmd) {
   const { chromium } = await loadPlaywright()
   const executablePath = findChromeExecutable()
@@ -1349,6 +1412,10 @@ async function runSession(cmd) {
   })
 
   try {
+    if (cmd.action === 'browser_check') {
+      emit(await captureBrowserCheck(browser, cmd))
+      return
+    }
     if (cmd.action === 'observe') {
       const context = await browser.newContext({ viewport: { width: 1280, height: 760 }, ignoreHTTPSErrors: true })
       const page = await context.newPage()

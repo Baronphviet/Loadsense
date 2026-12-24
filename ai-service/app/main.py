@@ -13,6 +13,7 @@ from .auth_discovery import attempt_auto_signup_and_login
 from .browser_agent import stream_autonomous_browser_run
 from .functional_browser_agent import stream_functional_browser_run
 from .playwright_bridge import browser_ndjson
+from .browser_check import BrowserCheckRequest, capture_browser_check
 from .case_investigator import investigate_case
 from .context_engine import ContextIndex
 from .doc_chatbot import DocKnowledgeBase
@@ -434,6 +435,9 @@ class BrowserStreamingResponse(StreamingResponse):
             await super().__call__(scope, receive, send)
         finally:
             await self.body_iterator.aclose()
+@app.post("/browser-checks/capture")
+def browser_check(request: BrowserCheckRequest):
+    return capture_browser_check(request)
 
 
 @app.post("/browser-agent/run-stream")
